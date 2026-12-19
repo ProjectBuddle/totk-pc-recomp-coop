@@ -29,7 +29,7 @@ from the save just after the prologue (the wake spot on the Great Sky Island, to
 title. Host or guest, in any order; there is no save id to match. That profile is then remembered for the install, so later
 sessions (without --new-game) play it. Its beaten list starts empty. (--share, from before TASK-109, is accepted and ignored.)
 """
-import json, os, platform, shlex, shutil, signal, struct, subprocess, sys, threading, time
+import json, os, platform, shlex, shutil, signal, struct, subprocess, sys, tarfile, threading, time
 
 WIN = os.name == 'nt'
 # TASK-150: Windows keeps settings in %APPDATA% (Linux: ~/.config as before)
@@ -82,18 +82,36 @@ def make_profile(install, profile):
 # 342.8 2385.8 1756.1; checked in game by Saito). Continue at the title loads it. It is the only save the co-op ever puts in
 # a profile (TASK-090).
 NEW_START = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'new-start')
+NEW_START_ARCHIVE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'new-start.tar.gz')
 
 
 def start_from_template(profile):
     """Put the new-start save into the profile's first slot (the profile has none yet). Returns the slot, or None."""
     uid_path = os.path.join(profile, 'account.uid')
-    if not os.path.isdir(NEW_START) or not os.path.isfile(uid_path):
+    if not os.path.isfile(uid_path):
+        return None
+    has_dir = os.path.isdir(NEW_START)
+    has_arc = os.path.isfile(NEW_START_ARCHIVE)
+    if not has_dir and not has_arc:
         return None
     lo, hi = struct.unpack('<QQ', open(uid_path, 'rb').read(16))
     slot = os.path.join(profile, 'save', '%016x%016x' % (hi, lo), 'slot_00')
     os.makedirs(slot, exist_ok=True)
-    for f in os.listdir(NEW_START):
-        shutil.copy2(os.path.join(NEW_START, f), os.path.join(slot, f))
+    if has_dir:
+        for f in os.listdir(NEW_START):
+            shutil.copy2(os.path.join(NEW_START, f), os.path.join(slot, f))
+    else:
+        with tarfile.open(NEW_START_ARCHIVE, 'r:gz') as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                name = os.path.basename(member.name)
+                if not name:
+                    continue
+                src_f = tf.extractfile(member)
+                if src_f is not None:
+                    with src_f, open(os.path.join(slot, name), 'wb') as out_f:
+                        shutil.copyfileobj(src_f, out_f)
     now = time.time()
     os.utime(os.path.join(slot, 'progress.sav'), (now, now))
     return slot
