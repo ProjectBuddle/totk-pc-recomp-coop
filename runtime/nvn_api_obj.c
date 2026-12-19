@@ -18,6 +18,7 @@
 #include "nvn_hmap.h"
 #include "nvn_tex.h"
 #include "platform/platform.h"
+#include "vk_line_hooks.h"
 
 // ---------- Descriptor pools
 // NVNboolean nvnTexturePoolInitialize(NVNtexturePool *tp, const NVNmemoryPool *p, ptrdiff_t offset, int n)
@@ -250,6 +251,7 @@ NVN_API(nvnTextureCompare) {
 NVN_API(nvnTextureGetRawStorageClass) { ret_x(c, 1); }
 
 // ---------- Texture views
+#undef VW   // simd.h's VW (reached through vk_line_hooks.h since TASK-152) is not used here
 #define VW(c) ((view_t *)arg_p(c, 0))
 NVN_API(nvnTextureViewSetDefaults) { memset(arg_p(c, 0), 0, sizeof(view_t)); }
 NVN_API(nvnTextureViewSetLevels) {
@@ -719,6 +721,8 @@ NVN_API(nvnWindowAcquireTexture) {
 NVN_API(nvnQueuePresentTexture) {
     win_t *o = arg_p(c, 1);
     int idx = (int)arg_x(c, 2);
+    coop_tick(c);   // coop.c: shared-world co-op, between frames on the presenting guest thread
+    char_model_tick(c);   // char_model.c: the drawn character's clothing (single player and co-op)
     movie_tick(c);   // ov_movie.c: hand over decoded movie frames that are due; needs the core, so before the wait
     res_present(c);  // resolution.c: a DLSS mode change sets the game's render size again, between frames
     NVN_BLOCKING();
@@ -728,12 +732,15 @@ NVN_API(nvnQueuePresentTexture) {
     vk_reflex_marker(1, vk_reflex_frame());   // VK_LATENCY_MARKER_SIMULATION_END_NV
     const tex_t *t = (const tex_t *)o->tex[idx];
     uint64_t period = present_period(o), now = kern_now_ns();
-    uint64_t slot = now + pace(&o->pace, now, period);
+    uint64_t slot;
+    int vr_paced = vr_present_slot(&o->pace, now, period, &slot);   // VR: on the headset's frame clock (vr_pace.c)
+    if (!vr_paced) slot = now + pace(&o->pace, now, period);
     nvn_sync_ahead_present();
     nvn_inject_present();
     gfx_backend()->present(t, o->crop, slot);
     o->ticket[idx] = o->presents;
-    o->avail[idx] = cfg_bool("TOTK_FRAME_QUEUE") ? slot : slot + period;
+    o->avail[idx] = vr_paced || cfg_bool("TOTK_FRAME_QUEUE") ? slot : slot + period;
+    vr_pair_presented();   // vr_camera.c: the frame's eye (VR stereo pairs) ends here
     frame_step_present(slot, o->interval);   // frame_rate.c: the real-time step follows the display times
     rt_frame_presented(t, o->presents);
 }

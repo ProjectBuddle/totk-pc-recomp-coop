@@ -27,6 +27,7 @@
 #include "cheats.h"
 #include "host.h"
 #include "input.h"
+#include "line_hooks.h"
 #include "mods.h"
 #include "platform/platform.h"
 
@@ -591,6 +592,7 @@ static void rebuild_if_needed(const char *dir) {
         return;
     }
     prof_write();   // plat_exit runs no atexit handlers
+    vk_xr_shutdown();   // VR: end the OpenXR session before the threads die
     plat_exit(0);
 }
 

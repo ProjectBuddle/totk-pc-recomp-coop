@@ -474,3 +474,8 @@ int input_overlay_pad_gate(int enabled, int *held, uint64_t *buttons) {
     }
     return input_overlay_gate(held, buttons);
 }
+
+// Left stick click + Minus steps VR foveation (vr_fov_step; nothing without VR or with foveation off at start). The same latch.
+int input_fov_gate(int *held, uint64_t *buttons) {
+    return chord(held, buttons, 1ull << B_STICK_L | 1ull << B_MINUS);
+}
