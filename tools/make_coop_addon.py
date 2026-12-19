@@ -74,6 +74,11 @@ static const int rt_patch_set_defaults[] = {0};
 """
 
 SYNTH_ROMFS_CONFIG_H = """#pragma once
+#define ROMFS_MISSING 1
+#define ROMFS_IMAGE_SIZE 0ull
+#define ROMFS_IMAGE_SHA256 ""
+#define ROMFS_INDEX_SHA256 ""
+#define ROMFS_FILE_COUNT 0ull
 """
 
 
@@ -208,7 +213,7 @@ def compile_win_starters(upstream_setup, addon_dir):
     for src_name, exe_name, libs in starters:
         src = ADDON_SRC / 'win_starters' / src_name
         dst = addon_dir / exe_name
-        run([clang, '-O2', '-Wall', '-static', '-mwindows', src, *libs, '-o', dst])
+        run([clang, '-O2', '-Wall', '-static', '-mwindows', '-municode', src, *libs, '-o', dst])
 
 
 def runtime_sources_for_compile(rt_dir, target_os):
