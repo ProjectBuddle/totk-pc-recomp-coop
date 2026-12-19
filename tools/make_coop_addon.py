@@ -174,7 +174,7 @@ def compile_coop_server(target_os, upstream_setup, out_path, sniper_sysroot=None
             clang, '-O2', '-Wall', '-static',
             '-I', ROOT / 'runtime',
             src_server, src_relay,
-            '-lws2_32', '-o', out_path,
+            '-lws2_32', '-lbcrypt', '-o', out_path,
         ]
     else:
         clang = upstream_setup / 'llvm' / 'bin' / 'clang'

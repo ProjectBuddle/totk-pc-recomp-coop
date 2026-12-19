@@ -32,7 +32,7 @@ def main():
         '-I', str(ROOT / 'runtime'),
         str(ROOT / 'tools' / 'coop' / 'server' / 'totk_coop_server.c'),
         str(ROOT / 'runtime' / 'coop_relay.c'),
-        *(('-lws2_32',) if WIN else ('-lpthread',)),
+        *(('-lws2_32', '-lbcrypt') if WIN else ('-lpthread',)),
         '-o', str(out),
     ]
     print('build_coop_server:', ' '.join(cmd), flush=True)
