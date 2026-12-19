@@ -1,0 +1,219 @@
+name: Build and publish co-op releases
+
+on:
+  push:
+    tags:
+      - 'v*-coop.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.5.3-coop.1.1.5)'
+        required: true
+        default: 'v0.5.3-coop.1.1.5'
+      addon_version:
+        description: 'Add-on version string (e.g. 1.1.5-v0.5.3)'
+        required: true
+        default: '1.1.5-v0.5.3'
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: valentderah/totk-pc-recomp
+  UPSTREAM_TAG: v0.5.3
+  DEFAULT_ADDON_VERSION: 1.1.5-v0.5.3
+  SNIPER_URL: https://repo.steampowered.com/steamrt-images-sniper/snapshots/3.0.20261021.266025/com.valvesoftware.SteamRuntime.Sdk-amd64%2Ci386-sniper-sysroot.tar.gz
+  SNIPER_SHA256: 8f71947035f97925a311b2ed753f22efcf2f13d6f1631945b8e537f8903ce2cf
+  ASTCENC_TAG: 5.3.0
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run content guard and installer tests
+        run: |
+          python3 tools/check_content.py
+          python3 tests/installer_test.py -q
+
+      - name: Download official upstream v0.5.3 Linux AppImage
+        run: |
+          mkdir -p /tmp/upstream-linux
+          curl -fSL "https://github.com/${UPSTREAM_REPO}/releases/download/${UPSTREAM_TAG}/TotK-Setup-0.5.3-x86_64-pgo.AppImage" \
+            -o /tmp/upstream-linux/TotK-Setup.AppImage
+          chmod +x /tmp/upstream-linux/TotK-Setup.AppImage
+          (cd /tmp/upstream-linux && ./TotK-Setup.AppImage --appimage-extract >/dev/null)
+          cat /tmp/upstream-linux/squashfs-root/VERSION
+
+      - name: Fetch Steam Runtime 3 sniper sysroot (for missing Linux build headers & glibc 2.31 portability)
+        run: |
+          mkdir -p /tmp/sniper
+          curl -fSL "${SNIPER_URL}" -o /tmp/sniper/sysroot.tar.gz
+          echo "${SNIPER_SHA256}  /tmp/sniper/sysroot.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/sniper/sysroot.tar.gz -C /tmp/sniper \
+            usr/include usr/lib/x86_64-linux-gnu usr/lib/gcc/x86_64-linux-gnu lib/x86_64-linux-gnu lib64
+          python3 -c '
+          import os
+          from pathlib import Path
+          root = Path("/tmp/sniper")
+          for p in root.rglob("*"):
+              if p.is_symlink() and os.readlink(p).startswith("/"):
+                  target = root / os.readlink(p).lstrip("/")
+                  p.unlink()
+                  p.symlink_to(os.path.relpath(target, p.parent))
+          '
+
+      - name: Build ARM astcenc (Linux, sniper sysroot)
+        run: |
+          git clone --depth 1 --branch "${ASTCENC_TAG}" https://github.com/ARM-software/astc-encoder.git /tmp/astc-encoder
+          CC="/tmp/upstream-linux/squashfs-root/llvm/bin/clang"
+          CXX="/tmp/upstream-linux/squashfs-root/llvm/bin/clang++"
+          SYSROOT="/tmp/sniper"
+          cmake -S /tmp/astc-encoder -B /tmp/astc-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_FLAGS="--target=x86_64-linux-gnu --sysroot=$SYSROOT" \
+            -DCMAKE_CXX_FLAGS="--target=x86_64-linux-gnu --sysroot=$SYSROOT" \
+            -DCMAKE_EXE_LINKER_FLAGS="--target=x86_64-linux-gnu --sysroot=$SYSROOT -fuse-ld=lld -static-libstdc++ -static-libgcc" \
+            -DASTCENC_ISA_SSE41=ON -DASTCENC_CLI=ON -DASTCENC_UNITTEST=OFF
+          cmake --build /tmp/astc-build --target astcenc-sse4.1 -j"$(nproc)"
+          ls -lh /tmp/astc-build/Source/astcenc-sse4.1
+
+      - name: Build and verify Linux co-op add-on & server packages
+        run: |
+          ADDON_VER="${{ inputs.addon_version || env.DEFAULT_ADDON_VERSION }}"
+          python3 tools/make_coop_addon.py \
+            --os linux \
+            --upstream-setup /tmp/upstream-linux/squashfs-root \
+            --sniper-sysroot /tmp/sniper \
+            --astcenc /tmp/astc-build/Source/astcenc-sse4.1 \
+            --version "$ADDON_VER" \
+            --out dist \
+            --verify
+          ls -lh dist/*.zip dist/*.tar.gz
+
+      - name: Smoke-test Linux totk-coop-server
+        run: |
+          ADDON_VER="${{ inputs.addon_version || env.DEFAULT_ADDON_VERSION }}"
+          "dist/TotK-Recomp-Multiplayer-Server-${ADDON_VER}-linux/totk-coop-server" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/TotK-Recomp-Multiplayer-*-linux.zip
+            dist/TotK-Recomp-Multiplayer-Server-*-linux.tar.gz
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download official upstream v0.5.3 Windows setup
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path C:\upstream-win | Out-Null
+          curl.exe -fSL "https://github.com/${env:UPSTREAM_REPO}/releases/download/${env:UPSTREAM_TAG}/TotK-Setup-0.5.3-windows.zip" `
+            -o C:\upstream-win\TotK-Setup.zip
+          Expand-Archive -Path C:\upstream-win\TotK-Setup.zip -DestinationPath C:\upstream-win\setup -Force
+          $setup = (Get-ChildItem C:\upstream-win\setup -Recurse -Filter VERSION | Select-Object -First 1).DirectoryName
+          "UPSTREAM_SETUP=$setup" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-Content "$setup\VERSION"
+
+      - name: Build ARM astcenc.exe (Windows, llvm-mingw)
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "${env:ASTCENC_TAG}" https://github.com/ARM-software/astc-encoder.git C:\astc-encoder
+          $llvmBin = "$env:UPSTREAM_SETUP\llvm\bin"
+          $env:PATH = "$llvmBin;$env:UPSTREAM_SETUP\bin;$env:PATH"
+          cmake -S C:\astc-encoder -B C:\astc-build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER="$llvmBin\clang.exe" `
+            -DCMAKE_CXX_COMPILER="$llvmBin\clang++.exe" `
+            -DCMAKE_EXE_LINKER_FLAGS="-static" `
+            -DASTCENC_ISA_SSE41=ON -DASTCENC_CLI=ON -DASTCENC_UNITTEST=OFF
+          cmake --build C:\astc-build --target astcenc-sse4.1 -j
+          Get-Item C:\astc-build\Source\astcenc-sse4.1.exe
+
+      - name: Build and verify Windows co-op add-on & server packages
+        shell: pwsh
+        run: |
+          $addonVer = if ("${{ inputs.addon_version }}") { "${{ inputs.addon_version }}" } else { $env:DEFAULT_ADDON_VERSION }
+          python tools/make_coop_addon.py `
+            --os windows `
+            --upstream-setup "$env:UPSTREAM_SETUP" `
+            --astcenc C:\astc-build\Source\astcenc-sse4.1.exe `
+            --version "$addonVer" `
+            --out dist `
+            --verify
+          Get-ChildItem dist\*.zip
+
+      - name: Smoke-test Windows totk-coop-server.exe
+        shell: pwsh
+        run: |
+          $addonVer = if ("${{ inputs.addon_version }}") { "${{ inputs.addon_version }}" } else { $env:DEFAULT_ADDON_VERSION }
+          & "dist\TotK-Recomp-Multiplayer-Server-$addonVer-windows\totk-coop-server.exe" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/TotK-Recomp-Multiplayer-*-windows.zip
+            dist/TotK-Recomp-Multiplayer-Server-*-windows.zip
+
+  publish:
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          TAG="${{ inputs.tag || github.ref_name }}"
+          ADDON_VER="${{ inputs.addon_version || env.DEFAULT_ADDON_VERSION }}"
+          cat > /tmp/release-notes.md <<EOF
+          # TotK Recomp Multiplayer ${ADDON_VER} (on TotK Recomp v0.5.3)
+
+          Windows & Linux x86-64 add-on and standalone dedicated server releases of Josh & Saito's MIT-licensed **TotK Recomp Multiplayer v1.1.5** (protocol v9), forward-ported onto **\`valentderah/totk-pc-recomp\` \`v0.5.3\`** (\`0.5.3+63570a36\`).
+
+          > **No Nintendo game files, keys, or saves are included.** You must first install official [TotK Recomp v0.5.3](https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.5.3) with your own legally dumped **1.4.3** game files (co-op requires game version **1.4.3**).
+
+          ## What's Included
+          - **\`TotK-Recomp-Multiplayer-${ADDON_VER}-windows.zip\`** — Windows add-on installer, co-op launcher, server app, \`totk-coop-server.exe\`, and \`astcenc.exe\`.
+          - **\`TotK-Recomp-Multiplayer-${ADDON_VER}-linux.zip\`** — Linux x86-64 add-on installer (\`install.sh\`), launchers, glibc-portable \`totk-coop-server\`, \`astcenc\`, and bundled Linux sysroot headers needed to compile the co-op runtime from source.
+          - **\`TotK-Recomp-Multiplayer-Server-${ADDON_VER}-windows.zip\`** / **\`-linux.tar.gz\`** — Standalone dedicated co-op server (no game files required).
+
+          ## Changes for \`v0.5.3\` Compatibility
+          - Merged all \`v0.5.2 -> v0.5.3\` upstream improvements (draw distance actor heap, 2-arg \`VK_MEM_USE\`/\`VK_MEM_PICK\`, thread-safe SDL gamepad polling, in-game updater UI).
+          - Relocated \`HOST_DROP_SPAWN\` from \`RT_PATCH_PAGE+0xe30\` to \`+0xe40\` in \`runtime/coop_drops.c\` and \`recomp/patches-v143.d/coop.txt\` to avoid colliding with \`v0.5.3\`'s \`runtime/exit_buttons.c\`.
+          - Verified end-to-end compilation of every runtime source against the official \`v0.5.3\` Windows and Linux setups in GitHub Actions.
+          EOF
+
+          REPO="${{ github.repository }}"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --repo "$REPO" --clobber
+            gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" * --repo "$REPO" \
+              --title "TotK Recomp Multiplayer ${ADDON_VER} (TotK Recomp v0.5.3)" \
+              --notes-file /tmp/release-notes.md
+          fi

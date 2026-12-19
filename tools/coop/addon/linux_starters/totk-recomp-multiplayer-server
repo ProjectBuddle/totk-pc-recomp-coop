@@ -1,0 +1,17 @@
+#!/usr/bin/env sh
+# Launch TotK Recomp Multiplayer Server GUI on Linux (MIT).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+if [ ! -f "$here/install.txt" ]; then
+    echo "Not installed yet: run ./install.sh first." >&2
+    exit 1
+fi
+inst=$(head -n 1 "$here/install.txt" | tr -d '\r')
+setup="$inst/addons/setup"
+py="$setup/python/bin/python3"
+if [ ! -x "$py" ]; then
+    echo "Not installed yet: run ./install.sh first." >&2
+    exit 1
+fi
+cd "$setup/server"
+exec "$py" -I "$setup/server/coop_server_view.py" --app --folder "$setup/server" "$@"
