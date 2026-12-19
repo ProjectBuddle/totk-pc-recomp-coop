@@ -228,12 +228,25 @@ LLVM_LINK_LIBS = ['-lpsapi', '-lbcrypt', '-luser32', '-lgdi32', '-ldwmapi', '-li
 DEFAULT_DEPS = ROOT / 'toolchain' / 'deps-mingw'
 # Runtime sources compiled per install, not in the library: romfs.c includes romfs_config.h, patches.c and ov_zstd.c
 # the patches.h of the player's game version (its patch page is the page after that version's main; ov_zstd.c's host
-# functions sit on it). mouse_direct.c, ov_ability.c, freecam.c and exit_buttons.c also register host callbacks
-# relative to that version's patch page. plugin_init.c reads the install's own plugin records from patches.h (RT_PLUGINS, RT_PLUGIN_WRITES): a mod plugin
-# the rebuild built in. A library source that includes one of PER_VERSION_HEADERS stops the library build
-# (library_sources).
+# functions sit on it). mouse_direct.c, ov_ability.c, freecam.c, exit_buttons.c, qol.c, coop_hooks.c, vr_camera.c and
+# coop_drops.c also register host callbacks relative to that version's patch page; mem_vam.c gives memory.c set
+# vamgrow's page bytes. plugin_init.c reads the install's own plugin records from patches.h (RT_PLUGINS,
+# RT_PLUGIN_WRITES): a mod plugin the rebuild built in. A library source that includes one of PER_VERSION_HEADERS stops
+# the library build (library_sources).
 INSTALL_SIDE = {'romfs.c', 'patches.c', 'ov_zstd.c', 'mouse_direct.c', 'ov_ability.c', 'plugin_init.c', 'freecam.c',
-                'exit_buttons.c'}
+                'exit_buttons.c', 'qol.c', 'coop_hooks.c', 'vr_camera.c', 'coop_drops.c', 'mem_vam.c'}
+# (INSTALL_SIDE stays one literal set: tools/coop/rebuild_install_051.sh reads it with ast.literal_eval.)
+# The code lines a tree may lack (TASK-150/151/152, tools/coop/addon/modules.py): a build without VR, without co-op or
+# without Saito QoL. line -> (the runtime source whose presence marks it, the define a tree without it compiles with,
+# its INSTALL_SIDE sources, the Windows libraries it links besides the core's). vr_off.c, coop_off.c and RT_NO_QOL stand
+# in for a missing one; the menu and settings drop the rows of what is missing.
+LINES = {
+    'vr': ('vr_camera.c', 'RT_NO_VR', ('vr_camera.c',), ()),
+    'qol': ('qol.c', 'RT_NO_QOL', ('qol.c',), ()),
+    'coop': ('coop.c', 'RT_NO_COOP', ('coop_hooks.c', 'coop_drops.c'), ('-lws2_32',)),   # ws2_32: the sockets (coop_net.h)
+    'gyro': ('gyro.c', 'RT_NO_GYRO', (), ()),
+}
+OPTIONAL_INSTALL_SIDE = {n for _, _, names, _ in LINES.values() for n in names}
 PER_VERSION_HEADERS = ('"patches.h"', '"romfs_config.h"')
 LIB_NAME = 'libtotkrt.a'
 AR = UCRT / 'llvm-ar.exe' if WIN else on_path('llvm-ar')
@@ -1268,6 +1281,12 @@ def main():
     copy_romfs_patches(args.version, out)
     global RUNTIME
     RUNTIME = (args.runtime or RUNTIME).resolve()
+    for marker, absent, _, win_libs in LINES.values():   # the code lines this tree has (LINES)
+        if not (RUNTIME / marker).is_file():
+            RT_FLAGS.append(f'-D{absent}')
+        elif WIN:
+            for libs in (LINK_LIBS, LLVM_LINK_LIBS):
+                libs[libs.index('-lbcrypt') + 1:libs.index('-lbcrypt') + 1] = win_libs
     stale = stale_shaders(RUNTIME)
     if stale:
         sys.exit(f'{stale[0]}: its SPIR-V header no longer matches; run python tools/build_shaders.py')
@@ -1303,7 +1322,8 @@ def main():
     if runtime_lib and not runtime_lib.is_file():
         sys.exit(f'{runtime_lib} not found: build it with --make-runtime-lib')
     # The library leaves INSTALL_SIDE out, so a release that ships without one of them links with undefined symbols.
-    missing = sorted(n for n in INSTALL_SIDE - skip if not (RUNTIME / n).is_file())
+    # (the code lines' may be absent: LINES)
+    missing = sorted(n for n in INSTALL_SIDE - skip - OPTIONAL_INSTALL_SIDE if not (RUNTIME / n).is_file())
     if runtime_lib and missing:
         sys.exit(f'build_game: {", ".join(missing)} missing from {flag_path(RUNTIME)}: the release must ship every '
                  f'INSTALL_SIDE source beside {runtime_lib.name}')

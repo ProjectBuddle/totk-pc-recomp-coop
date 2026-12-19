@@ -101,6 +101,7 @@ void gfx_window_closed(void) {
     playtime_save();
     input_record_save();
     prof_write();   // plat_exit runs no atexit handlers
+    vk_xr_shutdown();   // VR: end the OpenXR session before the threads die
     if (restart) {
         plat_setenv("TOTK_REEXEC", NULL);   // the new process counts its own address-space retries (memory.c)
         if (!plat_restart()) rt_log("gfx: the restart could not start the game again");
@@ -1004,6 +1005,7 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
     VkImage dst = g_sc_img[idx];
     sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (general) vk_xr_capture(cb, src, fmt, (const int[4]){cx, cy, cw, ch});   // TOTK_VR (vk_xr.c): the frame into the headset's eye images; the window shows the plain frame
     const int rect[4] = {cx, cy, cw, ch};
     int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
     gfx_fit_rect(cw, ch, (int)g_sc_ext.width, (int)g_sc_ext.height, to);
@@ -1011,6 +1013,7 @@ static int present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w,
         for (int i = 0; i < 4; i++) g_pic[i] = (float)to[i] / (float)(i & 1 ? g_sc_ext.height : g_sc_ext.width);
         __atomic_store_n(&g_pic_ok, 1, __ATOMIC_RELEASE);
     }
+    coop_view_shown(w, h, cx, cy, cw, ch, to, (int)g_sc_ext.width, (int)g_sc_ext.height);   // co-op: for gfx_world_to_screen (coop_view.c)
     if (to[2] != (int)g_sc_ext.width || to[3] != (int)g_sc_ext.height) {   // black bars beside or above and below it
         VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
         VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};

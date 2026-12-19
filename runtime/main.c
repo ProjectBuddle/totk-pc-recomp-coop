@@ -32,6 +32,7 @@
 #include "fs.h"
 #include "host.h"
 #include "layout.h"
+#include "line_hooks.h"
 #include "loadwin.h"
 #include "platform/platform.h"
 #include "sha256.h"
@@ -672,7 +673,7 @@ static int probe_crash(int kind) {
 }
 
 static int usage(const char *argv0) {
-    fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
+    fprintf(stderr, "usage: %s [--vr] [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
                     "--probe-cfg | --probe-dpi | --probe-mods | --probe-playtime | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
                     "--probe-vkexec | --probe-astc | --probe-movie | --probe-crash-call | --probe-crash-null | "
@@ -714,6 +715,7 @@ static void portable_paths(RtConfig *c) {
 }
 
 int main(int argc, char **argv) {
+    vr_main_args(&argc, argv);   // VR line (vr_cfg.c): --vr; before mem_init: it reads totk.ini and sizes memory for the output resolution
     mem_init();   // first: claim the guest address space before anything else can land there; reads totk.ini
     // The build that wrote the log, at its top: an attached log from another install or version shows at a glance.
     rt_log("version: TotK Recomp %s, game %d.%d.%d", rt_port_version, rt_game_version / 100, rt_game_version / 10 % 10,

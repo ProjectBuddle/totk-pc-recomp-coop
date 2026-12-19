@@ -91,7 +91,7 @@ static size_t u24_at(const uint8_t *p, size_t off) {
 }
 
 // SARC member `name` of the archive p[0..n): its start and size; 0 when it is not there.
-static int sarc_member(const uint8_t *p, size_t n, const char *name, size_t *at, size_t *size) {
+static int dd_sarc_member(const uint8_t *p, size_t n, const char *name, size_t *at, size_t *size) {
     uint32_t data;
     uint16_t head, count, bom;
     if (n < 0x14 || memcmp(p, "SARC", 4)) return 0;
@@ -332,7 +332,7 @@ int draw_distance_pack_build(const char *rel, int is_actor, const void *in, size
     size_t dic_at, dic_n;
     if (dn == ZSTD_CONTENTSIZE_UNKNOWN || dn == ZSTD_CONTENTSIZE_ERROR || dn > MAX_RAW || !(dics = malloc((size_t)dn)) ||
         ZSTD_decompress(dics, (size_t)dn, zsdic, zsdic_n) != dn ||
-        !sarc_member(dics, (size_t)dn, dic_name, &dic_at, &dic_n)) {
+        !dd_sarc_member(dics, (size_t)dn, dic_name, &dic_at, &dic_n)) {
         rt_log("draw_distance: no %s in %s; distances stay the game's", dic_name, ZSDIC);
         goto done;
     }

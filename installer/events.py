@@ -26,7 +26,9 @@ PROGRESS_EVERY = 0.5   # seconds between two progress events of one phase
 
 
 def load_catalog(path=CATALOG):
-    return json.loads(path.read_text(encoding='utf-8'))
+    """The English catalog, with the code lines' English texts merged in (installer/lines texts)."""
+    from . import lines
+    return {**json.loads(path.read_text(encoding='utf-8')), **(lines.texts('en') if path == CATALOG else {})}
 
 
 GAME_EXE = 'totk.exe' if os.name == 'nt' else 'totk'   # {game_exe} in the catalogs

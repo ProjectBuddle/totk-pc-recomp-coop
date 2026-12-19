@@ -19,6 +19,7 @@
 #include "input_sdl.h"
 #include "input_wsys.h"
 #include "gameplay_tweaks.h"
+#include "line_hooks.h"   // the gyro line's mouse hook (TASK-152)
 #include "platform/platform.h"
 
 static SDL_Window *win;
@@ -273,6 +274,7 @@ void input_sdl_event(const SDL_Event *e) {
         break;
     }
     case SDL_EVENT_MOUSE_MOTION: {
+        if (gyro_mouse_motion(e->motion.xrel, e->motion.yrel)) break;   // gyro line (gyro.c): the mouse is a gyro
         // The travel counts any motion, captured or not, as the Win32 back end's raw input does: it is what makes a
         // moved mouse the device used last, so the menu pointer appears without a click or a key.
         travel_rem += fabsf(e->motion.xrel) + fabsf(e->motion.yrel);

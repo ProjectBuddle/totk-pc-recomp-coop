@@ -148,6 +148,7 @@ void mem_init(void);                                       // reserve every regi
                                                            // (up to 20 times, TOTK_REEXEC), then fatal
 const RtGuestLayout *mem_layout(void);
 uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr);                      // 0x01
+void mem_heap_range(uint64_t *base, uint64_t *size);                            // the heap now (game_gear.c's search)
 uint32_t mem_set_permission(uint64_t a, uint64_t n, uint32_t perm);             // 0x02
 extern int mem_plugin_writes;   // plugin_init.c plugins_start: a mod plugin is on; read-only module data stays writable
                                 // on the host (mem_set_permission)
@@ -304,6 +305,7 @@ void account_uid(uint64_t out[2]);                         // the local user's n
                                                            // <profile>/account.uid; fs_host.c names save data after it
 
 // ---- movies (ov_movie.c)
+void coop_tick(Cpu *c);                                    // coop.c: shared-world co-op (TOTK_COOP), at every present
 void movie_tick(Cpu *c);                                   // at every present, on the presenting guest thread: hands
                                                            // decoded movie frames over when due, signals their events
 // ---- camera speed (camera_speed.c): TOTK_STICK_SENS
@@ -313,6 +315,8 @@ int cam_pack_build(const void *in, size_t n, const void *zsdic, size_t zsdic_n, 
                                                            // Pack/Actor/PlayerCamera.pack.zs with the camera speeds
                                                            // multiplied, malloc'd; 0 = factor 1 or cannot (logged)
 void cam_pack_served(void);                                // romfs.c serves the multiplied pack
+int sarc_member(const uint8_t *p, size_t n, const char *name, size_t *at, size_t *size);
+                                                           // a SARC archive's member: its start and size; 0 absent
 // ---- game resolution (resolution.c): TOTK_OUTPUT_RES, TOTK_RENDER_SCALE
 uint64_t res_grass_heap_extra_kib(void);                   // TOTK_GRASS_RANGE: added to the HeapDef grass heap; 0 = none
 uint64_t res_grass_heap_extra_bytes(void);                 // the same, added to the application pool, 2 MiB steps
@@ -328,6 +332,9 @@ int draw_distance_patch_lod_pack(void *data, size_t n, int preset);   // --probe
 int probe_draw_distance(void);                             // --probe-draw-distance
 uint64_t res_heap_extra_bytes(void);                       // added to the application pool (mem_init), 2 MiB steps
 uint64_t res_heap_extra_kib(void);                         // added to the HeapDef texture heap and its parent; 0 = none
+uint64_t res_coop_pool_extra_bytes(void);                  // co-op: room in the application pool per other player
+uint64_t res_actor_heap_extra_kib(void);                   // co-op: added to the HeapDef "Actor" and "ActorInstanceHeap"
+uint64_t res_actor_heap_extra_bytes(void);                 // the same, added to the application pool and the heap cap
 uint64_t res_tex_heap_extra_bytes(void);                   // TOTK_TEX_HEAP_EXTRA_MB: added to the application pool and
                                                            // the heap cap (mem_init), 2 MiB steps; 0 = none
 int res_heapdef_tex_grown(const void *in, size_t n);       // the HeapDef table (.byml.zs) grows TextureHeap over the
@@ -354,6 +361,7 @@ int romfs_shaped_prompts_ready(const char *folder, unsigned w, unsigned h);   //
                                                            // prompts' folder (romfs-patches-xbox, -xbox-label, -pc)
 void res_wanted(unsigned out[2]);                          // the output size TOTK_OUTPUT_RES asks for
 void res_asked(unsigned out[2]);                           // the same before a missing shaped layout made it 16:9
+int vk_xr_world(void);                                     // VR is on (TOTK_VR / --vr, vk_xr.c)
 void res_fov_live(void);                                   // TOTK_FOV to the camera (set fov); on a settings change
 void res_dynres_live(void);                                // TOTK_DYNAMIC_RES to the game (set fixres); on a settings change
 // ---- code patches (patches.c) and the frame step (frame_rate.c)
@@ -388,6 +396,22 @@ void frame_step_init(void);                                // after rt_patches_i
 int frame_step_realtime(void);                             // the real-time step is on: presents ignore the interval
 uint64_t frame_step_cap_ns(void);                          // with the real-time step: the shortest frame in ns
 double frame_step_limit_hz(void);                         // the frame rate the limit gives (overlay); 0 unknown
+uint32_t fs_save_commit_count(void);                           // fs_host.c: save commits with changes so far (the game saved)
+uint32_t fs_save_load_count(void);                             // fs_host.c: the game's reads of a slot's progress.sav so far (a load)
+int gfx_world_to_screen(const float world[3], float out[2], float *dist);   // a world position (metres) on the window
+                                                           // as fractions of its width and height, from the game's
+                                                           // camera of the latest frame; dist: metres from the camera.
+                                                           // 0 behind the camera or without one (gfx_present.c)
+int gfx_view(float view_proj[16], float eye[3], float map[4]);   // the game camera's row-major view-projection and
+                                                           // position, and the window mapping of NDC: x = map[0] +
+                                                           // map[1] * ndc_x, y = map[2] + map[3] * ndc_y (fractions);
+                                                           // 0 without a camera (gfx_present.c)
+int gfx_camera_ground_axes(float right[2], float fwd[2]);  // the game camera's right and forward on the ground (x, z),
+                                                           // unit length; 0 without a camera (gfx_present.c)
+int gfx_hud_to_screen(float from_right, float from_bottom, float out[2], float *height);   // a point of the game image
+                                                           // given from its bottom right corner in image heights, as
+                                                           // fractions of the window; height: window pixels one image
+                                                           // height spans (gfx_present.c)
 int64_t frame_step_world_us(void);                         // game time since the loaded save's first frame, -1 before
                                                            // (TOTK_FPS_LIMIT, live)
 double frame_step_now_s(void);                             // the step the game reads now (s): the one the frame being presented ran with

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "line_hooks.h"
 #include "ov.h"
 #include "platform/platform.h"
 #include "ui_text.h"
@@ -262,6 +263,7 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_OPERATION_MODE] = "Console mode",
     [UI_MENU_OPERATION_MODE_DESC] = "Whether the game thinks it runs docked or handheld.",
     [UI_MENU_MODE_DOCKED] = "Docked", [UI_MENU_MODE_HANDHELD] = "Handheld",
+    [UI_MENU_TAB_GAMEMODS] = "Game modifications",
     [UI_MENU_ASSUME_FOCUS] = "Keep running out of focus",
     [UI_MENU_ASSUME_FOCUS_DESC] = "On (the default), the game keeps running while you are in another window, and the "
                                   "keyboard stays quiet until the window is in front again. Off, it pauses when its "
@@ -980,6 +982,7 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_OPERATION_MODE] = "Режим консоли",
     [UI_MENU_OPERATION_MODE_DESC] = "Игра считает, что консоль в док-станции или в портативном режиме.",
     [UI_MENU_MODE_DOCKED] = "В док-станции", [UI_MENU_MODE_HANDHELD] = "Портативный",
+    [UI_MENU_TAB_GAMEMODS] = "Модификации игры",
     [UI_MENU_ASSUME_FOCUS] = "Работать без фокуса",
     [UI_MENU_ASSUME_FOCUS_DESC] = "Включено (по умолчанию): игра идёт, пока вы в другом окне, а клавиатура не "
                                   "действует, пока окно не вернётся на передний план. Выключено: игра встаёт на паузу, "
@@ -1604,6 +1607,7 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_FPS_72] = "72 FPS",
     [UI_MENU_FPS_80] = "80 FPS",
     [UI_MENU_FPS_90] = "90 FPS", [UI_MENU_FPS_120] = "120 FPS", [UI_MENU_FPS_144] = "144 FPS",
+    [UI_MENU_TAB_GAMEMODS] = "Modificações do jogo",
     [UI_MENU_ASSUME_FOCUS] = "Continuar rodando fora de foco",
     [UI_MENU_ASSUME_FOCUS_DESC] = "Ligado (o padrão), o jogo continua rodando enquanto você está em outra janela, e o "
                                   "teclado fica sem efeito até a janela voltar para a frente. Desligado, ele pausa quando "
@@ -2423,6 +2427,7 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_OPERATION_MODE_DESC] = "游戏认为自己处于底座模式还是掌机模式。",
     [UI_MENU_MODE_DOCKED] = "底座模式",
     [UI_MENU_MODE_HANDHELD] = "掌机模式",
+    [UI_MENU_TAB_GAMEMODS] = "游戏修改",
     [UI_MENU_ASSUME_FOCUS] = "后台保持运行",
     [UI_MENU_ASSUME_FOCUS_DESC] = "开启（默认）时，切到其他窗口游戏仍会继续运行，"
                                   "但键盘要等窗口回到前台才会响应。关闭时，"
@@ -3045,8 +3050,6 @@ static const char *const text_zh_hans[UI_TEXT_COUNT] = {
 
 // German
 static const char *const text_de[UI_TEXT_COUNT] = {
-    SWKBD("Texteingabe", "Gib einen Namen ein", "Pferd", "OK", "Abbrechen", "Controller: A = OK, B = Abbrechen"),
-
     [UI_MENU_TITLE] = "Einstellungen",
     [UI_MENU_TAB_SCREEN] = "Bild",
     [UI_MENU_TAB_GAME] = "Spiel",
@@ -4012,12 +4015,11 @@ static const char *const text_de[UI_TEXT_COUNT] = {
     [UI_LW_COPIED] = "Kopiert",
     [UI_LW_CLOSE] = "Schließen und Spiel beenden",
     [UI_LW_THOUSANDS] = ".",
+    SWKBD("Texteingabe", "Gib einen Namen ein", "Pferd", "OK", "Abbrechen", "Controller: A = OK, B = Abbrechen"),
 };
 
 // French
 static const char *const text_fr[UI_TEXT_COUNT] = {
-    SWKBD("Saisie de texte", "Entrez un nom", "Cheval", "OK", "Annuler", "Manette : A = OK, B = Annuler"),
-
     [UI_MENU_TITLE] = "Paramètres",
     [UI_MENU_TAB_SCREEN] = "Écran",
     [UI_MENU_TAB_GAME] = "Jeu",
@@ -5006,12 +5008,11 @@ static const char *const text_fr[UI_TEXT_COUNT] = {
     [UI_LW_COPIED] = "Copié",
     [UI_LW_CLOSE] = "Fermer et quitter le jeu",
     [UI_LW_THOUSANDS] = " ",
+    SWKBD("Saisie de texte", "Entrez un nom", "Cheval", "OK", "Annuler", "Manette : A = OK, B = Annuler"),
 };
 
 // Spanish
 static const char *const text_es[UI_TEXT_COUNT] = {
-    SWKBD("Introducir texto", "Introduce un nombre", "Caballo", "Aceptar", "Cancelar", "Mando: A = Aceptar, B = Cancelar"),
-
     [UI_MENU_TITLE] = "Ajustes",
     [UI_MENU_TAB_SCREEN] = "Pantalla",
     [UI_MENU_TAB_GAME] = "Juego",
@@ -5984,12 +5985,11 @@ static const char *const text_es[UI_TEXT_COUNT] = {
     [UI_LW_COPIED] = "Copiado",
     [UI_LW_CLOSE] = "Cerrar y salir del juego",
     [UI_LW_THOUSANDS] = ".",
+    SWKBD("Introducir texto", "Introduce un nombre", "Caballo", "Aceptar", "Cancelar", "Mando: A = Aceptar, B = Cancelar"),
 };
 
 // Italian
 static const char *const text_it[UI_TEXT_COUNT] = {
-    SWKBD("Inserimento testo", "Inserisci un nome", "Cavallo", "OK", "Annulla", "Controller: A = OK, B = Annulla"),
-
     [UI_MENU_TITLE] = "Impostazioni",
     [UI_MENU_TAB_SCREEN] = "Schermo",
     [UI_MENU_TAB_GAME] = "Gioco",
@@ -6963,12 +6963,11 @@ static const char *const text_it[UI_TEXT_COUNT] = {
     [UI_LW_COPIED] = "Copiato",
     [UI_LW_CLOSE] = "Chiudi ed esci dal gioco",
     [UI_LW_THOUSANDS] = ".",
+    SWKBD("Inserimento testo", "Inserisci un nome", "Cavallo", "OK", "Annulla", "Controller: A = OK, B = Annulla"),
 };
 
 // Dutch
 static const char *const text_nl[UI_TEXT_COUNT] = {
-    SWKBD("Tekstinvoer", "Voer een naam in", "Paard", "OK", "Annuleren", "Controller: A = OK, B = Annuleren"),
-
     [UI_MENU_TITLE] = "Instellingen",
     [UI_MENU_TAB_SCREEN] = "Scherm",
     [UI_MENU_TAB_GAME] = "Spel",
@@ -7924,12 +7923,11 @@ static const char *const text_nl[UI_TEXT_COUNT] = {
     [UI_LW_COPIED] = "Gekopieerd",
     [UI_LW_CLOSE] = "Sluiten en spel afsluiten",
     [UI_LW_THOUSANDS] = ".",
+    SWKBD("Tekstinvoer", "Voer een naam in", "Paard", "OK", "Annuleren", "Controller: A = OK, B = Annuleren"),
 };
 
 // Japanese
 static const char *const text_ja[UI_TEXT_COUNT] = {
-    SWKBD("文字入力", "名前を入力してください", "ウマ", "OK", "キャンセル", "コントローラー: A = OK、B = キャンセル"),
-
     [UI_MENU_TITLE] = "設定",
     [UI_MENU_TAB_SCREEN] = "画面",
     [UI_MENU_TAB_GAME] = "ゲーム",
@@ -8734,12 +8732,11 @@ static const char *const text_ja[UI_TEXT_COUNT] = {
     [UI_LW_COPIED] = "コピーしました",
     [UI_LW_CLOSE] = "閉じてゲームを終了",
     [UI_LW_THOUSANDS] = ",",
+    SWKBD("文字入力", "名前を入力してください", "ウマ", "OK", "キャンセル", "コントローラー: A = OK、B = キャンセル"),
 };
 
 // Korean
 static const char *const text_ko[UI_TEXT_COUNT] = {
-    SWKBD("문자 입력", "이름을 입력하세요", "말", "확인", "취소", "컨트롤러: A 확인, B 취소"),
-
     [UI_MENU_TITLE] = "설정",
     [UI_MENU_TAB_SCREEN] = "화면",
     [UI_MENU_TAB_GAME] = "게임",
@@ -9547,6 +9544,7 @@ static const char *const text_ko[UI_TEXT_COUNT] = {
     [UI_LW_COPIED] = "복사됨",
     [UI_LW_CLOSE] = "닫고 게임 종료",
     [UI_LW_THOUSANDS] = ",",
+    SWKBD("문자 입력", "이름을 입력하세요", "말", "확인", "취소", "컨트롤러: A 확인, B 취소"),
 };
 
 // Vietnamese: the software keyboard and the whole menu, so the menu and the overlay read Vietnamese when the menu
@@ -10317,14 +10315,23 @@ static const Row *find_row(const char *lang) {
     return NULL;
 }
 
+// Row r's text of id: the catalog's own, else a line's (line_hooks.h: vr_text.c, coop_text.c, qol_text.c), NULL none.
+static const char *row_text(const Row *r, UiTextId id) {
+    const char *s = r->text[id];
+    if (!s) s = vr_ui_text(r->lang, id);
+    if (!s) s = coop_ui_text(r->lang, id);
+    if (!s) s = qol_ui_text(r->lang, id);
+    return s;
+}
+
 int ui_text_defined(const char *lang, UiTextId id) {
     const Row *r = find_row(lang);
-    return (unsigned)id < UI_TEXT_COUNT && r && r->text[id] && *r->text[id];
+    return (unsigned)id < UI_TEXT_COUNT && r && row_text(r, id) && *row_text(r, id);
 }
 
 const char *ui_text_in(const char *lang, UiTextId id) {
     if ((unsigned)id >= UI_TEXT_COUNT) return "";
-    return ui_text_defined(lang, id) ? find_row(lang)->text[id] : rows[0].text[id];
+    return ui_text_defined(lang, id) ? row_text(find_row(lang), id) : row_text(&rows[0], id);
 }
 
 const char *ui_text(UiTextId id) { return ui_text_in(ui_text_lang(ov_language()), id); }
@@ -10335,7 +10342,7 @@ void ui_text_visit(const char *lang, void (*visit)(void *ctx, const char *text),
     const Row *r = find_row(lang);
     if (!r) return;
     for (int id = 0; id < (int)UI_TEXT_COUNT; id++)
-        if (r->text[id] && *r->text[id]) visit(ctx, r->text[id]);
+        if (row_text(r, (UiTextId)id) && *row_text(r, (UiTextId)id)) visit(ctx, row_text(r, (UiTextId)id));
 }
 
 // The menu language, re-read when cfg_version changes. TOTK_MENU_LANG names a catalog language ("en", "ru", "pt-BR",

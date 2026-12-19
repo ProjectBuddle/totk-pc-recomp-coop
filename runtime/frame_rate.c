@@ -54,6 +54,7 @@
 #include "host.h"
 #include "layout.h"
 #include "platform/platform.h"
+#include "vk_line_hooks.h"
 
 #define STEP_SAMPLES 5
 #define STEP_MAX_S (1.0 / 15.0)    // longest step; a longer frame slows the game down
@@ -64,6 +65,19 @@
 static _Atomic uint64_t *step_word;   // patch page +0: ratio (low float), seconds (high float)
 static double step_now = STEP_FIRST_S;   // the step the patch page holds: what the game steps each frame
 static _Atomic uint32_t *step_interval;   // patch page +8: seconds * 60 (patches-v143.txt realtime)
+// patch page +0x18: the hair/cloth clock (set cloth), ratio (low float), seconds (high float). The game step, except in
+// VR stereo pairs: there a left frame steps the pair's time and a right frame the shortest step, and the cloth solver
+// (velocity kept as position minus last position) went wild with steps changing ~10x every frame (Zora
+// ears, glider ribbons); it gets the even step instead (half the pair's time on every frame).
+static _Atomic uint64_t *cloth_word;
+static void cloth_store(float seconds) {
+    if (!cloth_word) return;
+    float ratio = seconds * 30.0f;
+    uint32_t lo, hi;
+    memcpy(&lo, &ratio, 4);
+    memcpy(&hi, &seconds, 4);
+    atomic_store_explicit(cloth_word, (uint64_t)lo | (uint64_t)hi << 32, memory_order_release);
+}
 static uint64_t last_ns;
 static double samples[STEP_SAMPLES];
 static unsigned sample_count, sample_next;
@@ -77,6 +91,7 @@ static void step_store(float seconds) {
     memcpy(&iv, &interval, 4);
     atomic_store_explicit(step_word, (uint64_t)lo | (uint64_t)hi << 32, memory_order_release);
     atomic_store_explicit(step_interval, iv, memory_order_release);
+    cloth_store(seconds);
 }
 
 static void frame_limit_live(void);
@@ -99,6 +114,7 @@ void frame_step_init(void) {
     if (rt_patch_enabled(realtime)) {
         step_word = (_Atomic uint64_t *)rt_patch_page();
         step_interval = (_Atomic uint32_t *)((uint8_t *)rt_patch_page() + 8);
+        cloth_word = (_Atomic uint64_t *)((uint8_t *)rt_patch_page() + 0x18);
         step_store((float)STEP_FIRST_S);
     }
     frame_limit_live();   // TOTK_FPS_LIMIT decides the set fps60 from the start
@@ -177,6 +193,8 @@ static double monitor_locked_hz(int limit) {
 
 uint64_t frame_step_cap_ns(void) {
     frame_limit_live();
+    uint64_t vr_ns;
+    if (frame_step_realtime() && vr_step_cap(&vr_ns)) return vr_ns;   // VR: the headset's frame rate is the limit (vr_pace.c)
     double hz = limit_hz ? monitor_locked_hz(limit_hz) : gfx_window_refresh_hz();
     if (hz < LIMIT_MIN_HZ * 0.995) hz = 60;   // display rate unknown (no window yet)
     if (hz > LIMIT_MAX_HZ) hz = LIMIT_MAX_HZ;
@@ -234,6 +252,8 @@ static int player_pos(float xyz[3]) {
     }
     return 0;
 }
+
+int vr_player_pos(float xyz[3]) { return player_pos(xyz); }   // (vr_camera.c anchors the level lock on Link)
 
 static void speed_report(uint64_t now, double step, int interval) {
     if (!win_t0) {
@@ -314,7 +334,9 @@ void frame_step_present(uint64_t display_ns, int interval) {
             for (unsigned i = 0; i < sample_count; i++) sum += samples[i];
             double step = sum / sample_count;
             if (step < STEP_MIN_S) step = STEP_MIN_S;
-            step_store((float)step);
+            double vs = vr_pair_frame_step(step, STEP_MIN_S);   // VR stereo pairs: a left frame the pair's time, a right one the shortest step
+            step_store((float)vs);
+            if (vs != step) cloth_store(vr_pair_cloth_step(step, vs, STEP_MIN_S));   // hair and cloth in pairs (vr_pace.c)
         }
     }
     last_ns = display_ns;

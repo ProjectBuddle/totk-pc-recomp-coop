@@ -52,7 +52,7 @@ KIT = 'build-kit'   # the build kit's folder in the install folder
 # What the build kit holds of a release folder (tools/make_release.py writes them): all but TotK-Setup.exe. licenses/
 # and THIRD_PARTY_NOTICES.md go along with the binaries they cover.
 KIT_ITEMS = ('python', 'llvm', 'runtime', 'bin', 'recomp', 'tools', 'data', 'installer', 'licenses',
-             'THIRD_PARTY_NOTICES.md', 'totk.ini.example', 'VERSION')
+             'THIRD_PARTY_NOTICES.md', 'totk.ini.example', 'totk.ini.d', 'VERSION')
 # The temp folder inside the install folder, for a layout that names none (every release); the check step does not
 # count it when it requires an empty install folder. Linux keeps the name its installs already use.
 TEMP_IN_DEST = Path('build-cache', 'work') if WIN else Path('.setup-temp')
@@ -96,7 +96,14 @@ class Layout:
         lib = self.runtime_lib_v2 if cpu == 'v2' else self.runtime_lib
         if lib and lib.is_file():
             return lib
-        return None if self.dev else lib
+        return None if self.dev or self.full_runtime_sources else lib
+
+    @property
+    def full_runtime_sources(self):
+        """True for a release setup that ships the whole runtime's sources instead of its prebuilt libraries (the add-on
+        setups, TASK-151: compiled on the player's PC for the installed modules). Upstream's release ships only the
+        install-side sources; cfg.c is one of the runtime's own."""
+        return (self.runtime / 'cfg.c').is_file()
 
     def pgo(self, version):
         """The execution profile build_game.py --pgo compiles the update's code with, None without one (the game is

@@ -43,6 +43,7 @@
 #include "mods.h"
 #include "ov.h"
 #include "platform/platform.h"
+#include "vk_line_hooks.h"
 
 static void vert_plus_init(double ratio_over_16x9);
 
@@ -194,7 +195,7 @@ static double dlss_share(const char *m) {
 static void shape_fallback(void) {
     const char *own = cfg_get("TOTK_ROMFS_PATCHES");
     unsigned out[2] = {R.ow, R.oh};
-    if (own || !res_wants_wide_overlay(out) || romfs_shaped_ready(R.ow, R.oh)) return;
+    if (own || vk_xr_world() || !res_wants_wide_overlay(out) || romfs_shaped_ready(R.ow, R.oh)) return;   // VR: its own shape
     unsigned h = R.oh, w = R.ow;
     if ((uint64_t)w * 9 <= (uint64_t)h * 16) h = (unsigned)((uint64_t)w * 9 / 16) & ~1u;
     w = (unsigned)((uint64_t)h * 16 / 9) & ~1u;
@@ -330,10 +331,22 @@ static uint64_t cfg_tex_heap_kib(void) {
 // The larger of TOTK_TEX_HEAP_EXTRA_MB and what an enabled mod's own HeapDef adds to the texture heap (mod_tex_heap_kib).
 static uint64_t tex_heap_extra_kib(void) {
     uint64_t c = cfg_tex_heap_kib(), m = mod_tex_heap_kib();
-    return c > m ? c : m;
+    uint64_t r = c > m ? c : m;
+    return r + coop_tex_heap_kib(r, TEX_HEAP_KIB);   // co-op: room for the other players' areas, on top (coop_heap.c)
 }
 
 uint64_t res_tex_heap_extra_bytes(void) { return ((tex_heap_extra_kib() << 10) + 0x1fffff) & ~0x1fffffull; }
+
+// Hotfix 2026-12-04 (Dani, U-037, 3-player session): the game printed "MSFB" and started its panic Blood Moon. Cause B
+// (bit 0x1 of the shortage causes, main 0x1fd3774) is set when an actor's own heap cannot be made: the create job
+// (main 0x3d4210) gets no heap from 0x3d475c, result 5 (0x3d4590), and the actor's result handler (0x630a94) flags the
+// actor manager [main+0x3ad6d80]+0x43c bit 0. Actor heaps come out of "ActorInstanceHeap" (child of "Actor", looked up by
+// name at 0xba9410), sized for one area; co-op keeps each other player's area loaded too. Co-op adds room on top
+// (coop_heap.c coop_actor_heap_kib); the pool and the heap cap grow by the same amount (memory.c mem_init). System RAM,
+// committed only as actors are made.
+#define ACTOR_HEAP_KIB 385024u   // ActorInstanceHeap, shipped (1.4.3)
+uint64_t res_actor_heap_extra_kib(void) { return coop_actor_heap_kib(ACTOR_HEAP_KIB); }
+uint64_t res_actor_heap_extra_bytes(void) { return ((res_actor_heap_extra_kib() << 10) + 0x1fffff) & ~0x1fffffull; }
 
 // ---- the HeapDef table. BYML version 2..7, little endian ("YB"): a hash node is {u8 0xC1, u24 count} and count
 // entries {u24 key index, u8 type, u32 value}; an int (type 0xD1) is stored in the entry, so a size changes in place.
@@ -464,7 +477,8 @@ int res_heapdef_plain(const void *in, size_t n) {
 int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n, int *actor_grown) {
     *actor_grown = 0;
     uint64_t extra = res_heap_extra_kib(), tex = tex_heap_extra_kib(), grass = res_grass_heap_extra_kib();
-    uint64_t actor_extra = draw_distance_actor_heap_extra_kib();
+    uint64_t draw_actor = draw_distance_actor_heap_extra_kib(), coop_actor = res_actor_heap_extra_kib();
+    uint64_t actor_extra = draw_actor + coop_actor;
     *out = NULL;
     if (!extra && !tex && !grass && !actor_extra) return 0;
     Byml b;
@@ -518,7 +532,7 @@ int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n, int *
             rt_log("resolution: the HeapDef table has no grass heap; grass_range may run out of grass memory");
     }
     if (actor_extra) {
-        // ActorInstanceHeap and its parent Actor
+        // ActorInstanceHeap and its parent Actor (draw_distance and/or co-op)
         size_t ai_at = heap_size_field(&b, heaps, "ActorInstanceHeap");
         size_t a_at = heap_size_field(&b, heaps, "Actor");
         int32_t ai = 0, a = 0;
@@ -531,10 +545,11 @@ int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n, int *
             memcpy(b.p + ai_at, &ai2, 4);
             memcpy(b.p + a_at, &a2, 4);
             *actor_grown = 1;
-            rt_log("resolution: HeapDef ActorInstanceHeap %d -> %d KiB, Actor %d -> %d KiB (TOTK_DRAW_DISTANCE)",
-                   ai, ai2, a, a2);
+            rt_log("resolution: HeapDef ActorInstanceHeap %d -> %d KiB, Actor %d -> %d KiB (%s)",
+                   ai, ai2, a, a2, draw_actor && coop_actor ? "TOTK_DRAW_DISTANCE + co-op"
+                                 : draw_actor ? "TOTK_DRAW_DISTANCE" : "co-op");
         } else
-            rt_log("resolution: cannot grow ActorInstanceHeap and Actor for draw_distance");
+            rt_log("resolution: cannot grow ActorInstanceHeap and Actor for draw_distance/co-op");
     }
     size_t cap = ZSTD_compressBound(b.n);
     void *z = malloc(cap);
@@ -752,6 +767,7 @@ static void vert_plus_init(double ratio_over_16x9) {
 
 void res_fov_live(void) {
     static int set = -2, shown = 100, shown_vp = 0;   // the game's own view: nothing to write until one changes
+    if (vk_xr_world()) return;   // VR sets the view angle itself (vk_xr.c publish_views)
     if (set == -2) set = rt_patch_set("fov");
     int pct = cfg_int("TOTK_FOV");
     pct = pct < FOV_MIN ? FOV_MIN : pct > FOV_MAX ? FOV_MAX : pct;

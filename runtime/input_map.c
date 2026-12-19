@@ -440,3 +440,8 @@ int input_menu_gate(int *held, int menu_open, uint64_t *buttons, int32_t sticks[
 int input_overlay_gate(int *held, uint64_t *buttons) {
     return chord(held, buttons, 1ull << B_STICK_L | 1ull << B_STICK_R);
 }
+
+// Left stick click + Minus steps VR foveation (vr_fov_step; nothing without VR or with foveation off at start). The same latch.
+int input_fov_gate(int *held, uint64_t *buttons) {
+    return chord(held, buttons, 1ull << B_STICK_L | 1ull << B_MINUS);
+}

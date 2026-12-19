@@ -754,14 +754,17 @@ void rc_vkCmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
 
 void rc_vkCmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri) {
     if (!OWNED(cb)) { vkCmdBeginRendering(cb, ri); return; }
-    int chained = ri->pNext != NULL || (ri->pDepthAttachment && ri->pDepthAttachment->pNext) ||
+    const VkRenderingFragmentShadingRateAttachmentInfoKHR *fsr = ri->pNext;   // VR foveation's rate image: copied too
+    if (fsr && (fsr->sType != VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR || fsr->pNext)) fsr = NULL;
+    int chained = (ri->pNext != NULL && !fsr) || (ri->pDepthAttachment && ri->pDepthAttachment->pNext) ||
                   (ri->pStencilAttachment && ri->pStencilAttachment->pNext);
     for (uint32_t i = 0; i < ri->colorAttachmentCount; i++) chained |= ri->pColorAttachments[i].pNext != NULL;
     if (chained) { FALLBACK(); vkCmdBeginRendering(cb, ri); return; }
     size_t c = sizeof *ri->pColorAttachments * ri->colorAttachmentCount, one = sizeof(VkRenderingAttachmentInfo);
-    VkRenderingInfo *a = put(R_BeginRendering, sizeof *a + A8(c) + 2 * A8(one));
+    VkRenderingInfo *a = put(R_BeginRendering, sizeof *a + A8(c) + 2 * A8(one) + A8(sizeof *fsr));
     uint8_t *at = (uint8_t *)(a + 1);
     *a = *ri;
+    if (fsr) a->pNext = tail_copy(&at, fsr, sizeof *fsr);
     a->pColorAttachments = tail_copy(&at, ri->pColorAttachments, c);
     a->pDepthAttachment = ri->pDepthAttachment ? tail_copy(&at, ri->pDepthAttachment, one) : NULL;
     a->pStencilAttachment = ri->pStencilAttachment ? tail_copy(&at, ri->pStencilAttachment, one) : NULL;

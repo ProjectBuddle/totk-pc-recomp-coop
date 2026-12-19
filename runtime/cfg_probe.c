@@ -10,6 +10,7 @@
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
+#include "line_hooks.h"
 #include "platform/platform.h"
 
 static int fails;
@@ -384,6 +385,7 @@ int probe_cfg(void) {
     CHECK(!cfg_shape_size(1920, 1080, sz) && !cfg_shape_size(2560, 1440, sz) && !cfg_shape_size(1280, 1024, sz) &&
               !cfg_shape_size(1080, 1920, sz) && !cfg_shape_size(7680, 1440, sz),
           "shape: none for 16:9, narrower than 4:3, portrait and wider than 32:9");
+    fails += vr_probe_cfg();   // VR line (vr_cfg.c): its shapes (a square output, a headset's own shape)
     // romfs.c shaped_name: the exact size's folder (an older setup wrote every size) wins, else the shape's
     {
         char dir[1100], f[1200];

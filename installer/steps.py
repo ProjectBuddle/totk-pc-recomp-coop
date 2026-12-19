@@ -94,6 +94,22 @@ class TextFile:
         self.path = Path(path)
 
 
+def joined_patches(ctx, plain):
+    """The code patch table with the patch sets of the code lines in this setup (TASK-152: recomp/patches-v143.d/<line>.txt
+    beside patches-v143.txt, e.g. vr.txt, coop.txt) joined after it, in name order, as one file in the temp folder; the
+    table itself when there are none. The lift's key covers them (it takes all of recomp/)."""
+    parts = sorted(plain.with_suffix('.d').glob('*.txt')) if plain.with_suffix('.d').is_dir() else []
+    if not parts:
+        return plain
+    out = ctx.temp / f'{plain.stem}-lines.txt'
+    text = plain.read_text(encoding='utf-8')
+    for f in parts:
+        text = text.rstrip('\n') + '\n\n' + f.read_text(encoding='utf-8')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding='utf-8')
+    return out
+
+
 def fingerprint(*parts):
     """SHA-256 over strings and the contents of files and directory trees (a missing path counts as missing)."""
     h = hashlib.sha256()
@@ -1399,7 +1415,7 @@ class Lift(Step):
         # (tools/cheats.py, tools/exefs_patches.py); their status files tell the runtime what the build has. Both are
         # the player's downloads, so files the tools refuse cost those cheats or patches, not the install: the game is
         # built without them and the setup warns.
-        plain = layout.patches(game_version(ctx))
+        plain = joined_patches(ctx, layout.patches(game_version(ctx)))
         # (tool, patch file it writes, its outputs for the runtime: the status first, then the data file, the files it
         # reads, the warning when it fails)
         stages = [('cheats.py', 'patches-cheats.txt', [cheats_status(ctx)], cheat_files(ctx), 'warn.cheats_skipped'),
@@ -1820,7 +1836,7 @@ class Shapes(Step):
 
     def wanted(self, ctx):
         if not hasattr(ctx, 'shapes_wanted'):
-            ctx.shapes_wanted = screens.wanted(ctx.dest)
+            ctx.shapes_wanted = screens.wanted(ctx.dest, options=getattr(ctx, 'options', None))
         return ctx.shapes_wanted
 
     def key(self, ctx):
@@ -2061,6 +2077,18 @@ class Fsr(Step):
 
 # ---- 9. clean up
 
+def remove_retired(ctx):
+    """Takes out what steps of an older setup left that the game no longer reads (the code lines' RETIRED_STEPS, step id
+    -> its folder in the install, installer/lines): their folders and their records in totk-install.json, on every
+    install and rebuild, so an updated install carries none of it."""
+    from . import lines
+    for step_id, rel in {k: v for d in lines.collect('RETIRED_STEPS') for k, v in d.items()}.items():
+        if (ctx.dest / rel).exists():
+            ctx.reporter.log(f'{rel}: left by an older setup\'s {step_id} step, which this one no longer has; removed')
+            remove(ctx.dest / rel)
+        ctx.state.setdefault('steps', {}).pop(step_id, None)
+
+
 class Cleanup(Step):
     id = 'cleanup'
     always = True
@@ -2077,6 +2105,7 @@ class Cleanup(Step):
         rep.progress('cleanup', 'temp', force=True)
         for stale in [*dest.glob('update-merge-*'), *stale_parts(dest)]:
             remove(stale)
+        remove_retired(ctx)
         for name in ('check', 'unpacked', 'shader_list.tsv', 'shared-fonts'):   # gen/ and build/ stay for the next rebuild
             remove(ctx.temp / name)
         romfs_problem(dest / 'romfs', expected_update(ctx))
@@ -2141,5 +2170,8 @@ def romfs_problem(romfs, expected):
 
 
 def all_steps():
-    return [Check(), Kit(), Fonts(), Extract(), Lift(), Compile(), Prepare(), PcPrompts(), Shapes(), Dlss(), Fsr(),
-            Cleanup()]
+    """The steps in their order: the core's and the code lines' (installer/lines STEPS)."""
+    from . import lines
+    core = [Check, Kit, Fonts, Extract, Lift, Compile, Prepare, PcPrompts, Shapes, Dlss, Fsr, Cleanup]
+    found = {c.id: c for c in core + lines.step_classes()}
+    return [found[i]() for i in lines.step_order(c.id for c in core)]

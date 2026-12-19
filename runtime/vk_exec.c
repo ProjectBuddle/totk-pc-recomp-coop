@@ -28,6 +28,7 @@
 #include "vk.h"
 #include "vk_dlaa.h"
 #include "vk_exec.h"
+#include "vk_exec_int.h"   // the accessors the line files use (TASK-152)
 
 #define WEAK __attribute__((weak))
 #define CALL_DEPTH 8
@@ -328,6 +329,7 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
     o->tex = t;
     if (!t) return;
     const VkTexImage *img = scan ? vk_texture_revive(t, scan->pos) : vk_texture_get(t);
+    if (img && !scan) img = vk_xr_walk2_target(img);   // the HUD replay: its layer
     if (scan && !img) {
         if (t->mem) scan_hold(HOLD_TEX);
         return;
@@ -377,6 +379,7 @@ static void resolve_target(const tex_t *t, const view_t *v, int has_v, int depth
         else warn_once(W_VIEW_FORMAT, "render target view format %#x of a format %#x texture: texture format used",
                        v->format, t->d.format);
     }
+    if (vk_xr_is_layer(img)) fmt = img->format, nvn_fmt = NVN_FORMAT_RGBA16F;   // the VR HUD replay's layer
     o->image = img->image;
     o->img = img;
     o->scale = img->scale ? img->scale : 1;
@@ -676,6 +679,8 @@ static void barrier_to(VkExec *ex, const VkImage *want, const VkImageAspectFlags
 
 void vk_exec_barrier(VkExec *ex) { barrier_to(ex, NULL, NULL, 0); }
 
+VkImageView vk_exec_attach_view(VkExec *ex, const VkExecTarget *t) { return view_of(ex, t); }
+
 // TOTK_NULL_ATTACH=1 (null_attach, default 0; vk_caps.null_attach): colour slots of a pass that hold no target get a
 // view of a dummy image instead of VK_NULL_HANDLE. Leaving a slot's imageView null is valid Vulkan, but Intel's legacy
 // Windows driver for 6th-10th generation graphics (HD 520, UHD 620; driver 101.21xx, Vulkan 1.3.215) faulted inside
@@ -755,8 +760,99 @@ static VkImageView null_attach_view(uint32_t w, uint32_t h, uint32_t layers, uin
     return a.view;
 }
 
+// ---- TOTK_PASSPROF=1 (test): GPU time per kind of render pass. A timestamp (all earlier commands done) at every pass
+// start; the time to the next one is that pass and the copies/dispatches after it. Kinds: render area, layers, colour
+// count, first colour format and depth format. Read back four frames later; logged every 600 frames (ms per frame).
+#define PP_FR 6
+#define PP_N 1024
+#define PP_K 256
+static struct {
+    int on;
+    VkQueryPool pool;
+    double tsp;
+    unsigned cur_frame;
+    int slot, used[PP_FR];
+    uint16_t sig[PP_FR][PP_N];
+    uint32_t kw[PP_K], kh[PP_K], kl[PP_K], kn[PP_K], kc[PP_K], kd[PP_K];
+    uint64_t kns[PP_K], kcount[PP_K];
+    int nk;
+    unsigned frames, lost;
+} PP = {.on = -1, .slot = -1};
+static PlatMutex pp_m = PLAT_MUTEX_INIT;
+static void pp_read(VkCtx *c, int sl) {
+    int n = PP.used[sl];
+    if (n < 2) return;
+    uint64_t t[PP_N];
+    if (vkGetQueryPoolResults(c->device, PP.pool, (uint32_t)sl * PP_N, (uint32_t)n, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        PP.lost++;
+        return;
+    }
+    for (int i = 0; i + 1 < n; i++) {
+        uint64_t d = (uint64_t)((double)(t[i + 1] - t[i]) * PP.tsp);
+        if (d > 50000000ull) continue;
+        PP.kns[PP.sig[sl][i]] += d, PP.kcount[PP.sig[sl][i]]++;
+    }
+    if (++PP.frames % 600 == 0) {
+        int ord[PP_K];
+        uint64_t tot = 0;
+        for (int k = 0; k < PP.nk; k++) ord[k] = k, tot += PP.kns[k];
+        for (int a = 0; a < PP.nk; a++)
+            for (int b = a + 1; b < PP.nk; b++)
+                if (PP.kns[ord[b]] > PP.kns[ord[a]]) { int x = ord[a]; ord[a] = ord[b]; ord[b] = x; }
+        char buf[4096];
+        int o = snprintf(buf, sizeof buf, "passprof: %u frames (%u lost), %.2f ms per frame timed:", PP.frames, PP.lost, tot / 1e6 / 600);
+        for (int a = 0; a < PP.nk && a < 18 && o < (int)sizeof buf - 160; a++) {
+            int k = ord[a];
+            o += snprintf(buf + o, sizeof buf - o, " | %ux%u L%u c%u f%u d%u: %.3f ms (%.1f/fr)", PP.kw[k], PP.kh[k], PP.kl[k], PP.kn[k], PP.kc[k],
+                          PP.kd[k], PP.kns[k] / 1e6 / 600, PP.kcount[k] / 600.0);
+        }
+        rt_log("%s", buf);
+        for (int k = 0; k < PP.nk; k++) PP.kns[k] = 0, PP.kcount[k] = 0;
+        PP.lost = 0;
+    }
+}
+static void pp_mark(VkExec *ex) {
+    if (PP.on == 0) return;
+    VkCtx *c = vk_ctx();
+    plat_mutex_lock(&pp_m);
+    if (PP.on < 0) {
+        { const char *e = getenv("TOTK_PASSPROF"); PP.on = e && *e && *e != '0'; }   // getenv: no settings row (cfg_bool of a name without one is fatal)
+        if (PP.on) {
+            VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = PP_FR * PP_N};
+            if (vkCreateQueryPool(c->device, &qi, NULL, &PP.pool) != VK_SUCCESS) PP.on = 0;
+            PP.tsp = c->props.limits.timestampPeriod;
+            rt_log("passprof: %s", PP.on ? "on (GPU time per render pass kind, every 600 frames)" : "no query pool");
+        }
+        if (!PP.on) { plat_mutex_unlock(&pp_m); return; }
+    }
+    unsigned f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    if (PP.slot < 0 || f != PP.cur_frame) {
+        PP.cur_frame = f;
+        PP.slot = (PP.slot + 1) % PP_FR;
+        pp_read(c, PP.slot);
+        vkCmdResetQueryPool(ex->cb, PP.pool, (uint32_t)PP.slot * PP_N, PP_N);
+        PP.used[PP.slot] = 0;
+    }
+    int sl = PP.slot;
+    if (PP.used[sl] < PP_N) {
+        uint32_t w = ex->pass_w, h = ex->pass_h, l = ex->pass_layers, n = ex->pass_ncolor,
+                 cf = n && ex->color[0].image ? (uint32_t)ex->color[0].format : 0, df = ex->depth.image ? (uint32_t)ex->depth.format : 0;
+        int k = 0;
+        for (; k < PP.nk; k++)
+            if (PP.kw[k] == w && PP.kh[k] == h && PP.kl[k] == l && PP.kn[k] == n && PP.kc[k] == cf && PP.kd[k] == df) break;
+        if (k == PP.nk && PP.nk < PP_K) PP.kw[k] = w, PP.kh[k] = h, PP.kl[k] = l, PP.kn[k] = n, PP.kc[k] = cf, PP.kd[k] = df, PP.nk++;
+        if (k < PP_K) {
+            vkCmdWriteTimestamp2(ex->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, PP.pool, (uint32_t)sl * PP_N + (uint32_t)PP.used[sl]);
+            PP.sig[sl][PP.used[sl]++] = (uint16_t)k;
+        }
+    }
+    plat_mutex_unlock(&pp_m);
+}
+
 void vk_exec_pass_begin(VkExec *ex) {
     if (ex->in_pass) return;
+    pp_mark(ex);
+    vk_occl_before_pass(ex);   // the G-buffer depth is complete once a pass on another depth target begins
     resolve_rt(ex);
     vk_contact_pass_begin(ex);
     vk_dlaa_pass(ex);   // DLAA runs before the bloom chain's first pass (vk_dlaa.c)
@@ -808,6 +904,10 @@ void vk_exec_pass_begin(VkExec *ex) {
         if (d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) da = a;
         if (d->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) sa = a;
     }
+    // VR foveation: the pass's shading rate image (its upload goes before the pass, outside the mark)
+    VkRenderingFragmentShadingRateAttachmentInfoKHR fsr = {.sType = VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR};
+    if (vk_ctx()->has_fsr && (fsr.imageView = vk_xr_fsr_view(ex)))
+        fsr.imageLayout = VK_IMAGE_LAYOUT_GENERAL, fsr.shadingRateAttachmentTexelSize = (VkExtent2D){vk_ctx()->fsr_tw, vk_ctx()->fsr_th};
     // The start mark goes between the barrier and vkCmdBeginRendering, its end right after vkCmdEndRendering
     // (vk_exec_pass_end): outside the pass, and without breaking it.
     VkPassMark *m = ex->mark = vk_pass_mark_begin(ex->cb, VK_MARK_PASS, ex->fence);
@@ -827,6 +927,7 @@ void vk_exec_pass_begin(VkExec *ex) {
                           .pColorAttachments = ca,
                           .pDepthAttachment = ex->pass_depth ? &da : NULL,
                           .pStencilAttachment = ex->pass_stencil ? &sa : NULL};
+    if (fsr.imageView) ri.pNext = &fsr;
     vkCmdBeginRendering(ex->cb, &ri);
     ex->fr.passes++;
     ex->recorded++;
@@ -851,6 +952,9 @@ void vk_exec_pass_end(VkExec *ex) {
         if (ex->color[i].image && ex->color[i].img && ex->color[i].img->image != ex->color[i].image)
             bc_copy_back(ex, &ex->color[i]);
     if (vk_dump_armed) vk_dump_pass_end(ex);
+    // The VR HUD replay drew into its layers, not into these textures: noting them as written would make them the newest
+    // writers of their (aliased, pooled) storage.
+    if (vk_exec_walk2()) return;
     uint64_t stamp = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) + 1;
     for (int i = 0; i < 8; i++)
         if (ex->color[i].image) vk_texture_gpu_written(ex->color[i].tex), tfr_note(&ex->color[i], stamp);
@@ -889,12 +993,26 @@ VkBuffer vk_exec_inline_buffer(VkDeviceSize size) {
     return t->b;
 }
 
+__thread int vk_exec_dry_draw;   // the next draw is prepared but draws nothing (empty scissor; stereo pairs' panel HUD, walk)
 VkRect2D vk_exec_scissor(const VkExec *ex) {
+    if (vk_exec_dry_draw) return (VkRect2D){{0, 0}, {0, 0}};
     int64_t w = ex->pass_w, h = ex->pass_h;
-    if (!ex->has_scissor) return (VkRect2D){{0, 0}, {(uint32_t)w, (uint32_t)h}};
+    if (!ex->has_scissor) {
+        int64_t r[4] = {0, 0, w, h};
+        vk_xr_scissor_clip(ex, r);
+        if (r[2] <= r[0] || r[3] <= r[1]) return (VkRect2D){{0, 0}, {0, 0}};
+        return (VkRect2D){{(int32_t)r[0], (int32_t)r[1]}, {(uint32_t)(r[2] - r[0]), (uint32_t)(r[3] - r[1])}};
+    }
     int64_t k = ex->pass_scale > 1 ? ex->pass_scale : 1;
     int64_t x0 = ex->scissor.x * k, y0 = ex->scissor.y * k;
     int64_t x1 = x0 + (int64_t)ex->scissor.w * k, y1 = y0 + (int64_t)ex->scissor.h * k;
+    float sdx, sdy;
+    if (vk_exec_hud_shift(ex, &sdx, &sdy)) x0 += (int64_t)sdx, x1 += (int64_t)sdx, y0 += (int64_t)sdy, y1 += (int64_t)sdy;   // the stamina wheel moved
+    {   // VR: only the part of the eye picture the headset shows
+        int64_t r[4] = {x0, y0, x1, y1};
+        vk_xr_scissor_clip(ex, r);
+        x0 = r[0], y0 = r[1], x1 = r[2], y1 = r[3];
+    }
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > w) x1 = w;
@@ -1226,9 +1344,12 @@ static int walk(VkExec *ex, const op_hdr *h, int depth, const op_hdr *stop) {
             if (depth >= CALL_DEPTH) rt_fatal("vk: command buffer calls nested deeper than %d", CALL_DEPTH);
             if (nvn_maincopy_checking) nvn_maincopy_replay_check(((const p_jump *)a)->target);
             if (nvn_endhand_checking) nvn_endhand_replay_check(((const p_jump *)a)->target);
-            walk(ex, nvn_op_first(((const p_jump *)a)->target), depth + 1, NULL);
+            if (walk(ex, nvn_op_first(((const p_jump *)a)->target), depth + 1, stop)) return 1;   // a stop inside the call
             break;
-        case OP_SET_RT: set_rt(ex, a); break;
+        case OP_SET_RT:
+            vk_xr_walk_set_rt(ex, h, a);   // VR: scene segments and the HUD's (vk_xr_exec.c)
+            set_rt(ex, a);
+            break;
         case OP_CLEAR_COLOR: clear_color(ex, a); break;
         case OP_CLEAR_DS: clear_ds(ex, a); break;
         case OP_BARRIER:
@@ -1242,19 +1363,26 @@ static int walk(VkExec *ex, const op_hdr *h, int depth, const op_hdr *stop) {
                 for (int i = 0; i < 8; i++) ex->fr.barrier_bit[i] += (uint32_t)((const p_barrier *)a)->bits >> i & 1;
             vk_exec_barrier(ex);
             break;
+        case OP_VIEW_MARK:   // render stage markers
+            vk_xr_walk_view_mark(ex, h, a);   // VR (vk_xr_exec.c)
+            break;
         case OP_DRAW: case OP_DRAW_IDX: case OP_DISPATCH: case OP_UPDATE_UB: case OP_DRAW_IDX_IND: case OP_DISPATCH_IND:
             if (h->op == OP_DRAW || h->op == OP_DRAW_IDX || h->op == OP_DRAW_IDX_IND) ex->fr.draws_seen++, ex->split_draws++;
             if (h->op == OP_DISPATCH || h->op == OP_DISPATCH_IND) ex->fr.dispatches++, ex->split_draws++;
         case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF:
         case OP_BIND_UBO: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_SAMP: case OP_BIND_IMG:
+            if (vk_xr_walk_draw(ex, h, a)) break;   // VR: the HUD replay's and stereo pairs' rules (vk_xr_exec.c)
             vk_exec_op_draw(ex, h->op, a);
+            vk_xr_walk_drawn(ex, h);
             break;
         case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_TEX:
+            if (vk_xr_walk_skips(h->op)) break;   // VR: left out by the HUD replay
             if (h->op != OP_CLEAR_TEX) ex->fr.copies++;
             if (vk_dump_armed) vk_dump_copy(ex, h->op, a);
             // fall through
         case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_RENDER_ENABLE: case OP_RENDER_COND:
         case OP_CLEAR_BUF:
+            if (vk_xr_walk_xfer(ex, h, a)) break;   // VR: the HUD replay's render conditions (vk_xr_exec.c)
             vk_exec_op_xfer(ex, h->op, a);
             break;
         default:
@@ -1382,6 +1510,12 @@ static void copy_state(VkExec *dst, const VkExec *src) {
 }
 
 static int draw_op(uint32_t op) { return op == OP_DRAW || op == OP_DRAW_IDX || op == OP_DRAW_IDX_IND; }
+
+// The replay's own steps for the line files (vk_exec_int.h).
+void vk_exec_copy_state(VkExec *dst, const VkExec *src) { copy_state(dst, src); }
+int vk_exec_draw_op(uint32_t op) { return draw_op(op); }
+int vk_exec_walk(VkExec *ex, const op_hdr *h, int depth, const op_hdr *stop) { return walk(ex, h, depth, stop); }
+void vk_exec_resolve_rt(VkExec *ex) { resolve_rt(ex); }
 
 static void check_op(const op_hdr *h) {
     if (h->size < sizeof *h || (h->size & 7) || h->op >= OP_COUNT_)
@@ -1960,8 +2094,14 @@ int vk_exec_record(VkCommandBuffer cb, const uint64_t *handles, int n, uint64_t 
         record_chunks(ex, handles, n, &cnt);
     } else {
         if (n) vk_mem_mirror_begin(), vk_usnap_begin(handles, n, fence);
-        for (int i = 0; i < n; i++) walk(ex, nvn_op_first(handles[i]), 0, NULL);
+        vk_xr_record_begin();   // VR (vk_xr_exec.c)
+        for (int i = 0; i < n; i++) {
+            vk_xr_list_open(ex, nvn_op_first(handles[i]));
+            walk(ex, nvn_op_first(handles[i]), 0, NULL);
+            vk_xr_list_close(ex);
+        }
     }
+    vk_xr_record_end(ex);
     vk_exec_pass_end(ex);
     // frame generation after the frame's window texture (vk_dlaa.c); after a chunked replay every chunk is recorded
     // and submitted, and this goes into the submission's last part

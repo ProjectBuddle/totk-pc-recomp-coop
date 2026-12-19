@@ -16,6 +16,7 @@
 #include "cfg.h"
 #include "host.h"
 #include "input_map.h"
+#include "line_hooks.h"
 #include "platform/platform.h"
 
 #define PREFIX "TOTK_"
@@ -104,6 +105,7 @@ static const char *const known[] = {
     "CONSOLE",
     "CONTACT_DEBUG",
     "CONTACT_SHADOWS",
+    "COOP_CHARACTER",
     "CORE_DIAG",
     "CRIT",
     "CRIT_OUT",
@@ -165,6 +167,7 @@ static const char *const known[] = {
     "FPS_LIMIT",
     "FRAGSKIP",
     "FRAME_GEN",
+    "FRAME_GYRO",
     "FRAME_QUEUE",
     "FREECAM_KEY",
     "FREECAM_PAD",
@@ -254,6 +257,8 @@ static const char *const known[] = {
     "MODS_WITHOUT_CODE",
     "MOD_LAYOUT",
     "MOTION",
+    "MOTION_MOUSE",
+    "MOTION_MOUSE_SCALE",
     "MOUSE_AIM_SCALE",
     "MOUSE_DIRECT_PATCH",
     "MOUSE_MODE",
@@ -320,6 +325,20 @@ static const char *const known[] = {
     "PROMPTS",
     "PUSH_SKIP",
     "PUSH_STAGE",
+    "QOL",
+    "QOL_ANIMAL_DROPS",
+    "QOL_BLUPEE",
+    "QOL_CONTAINER_DROPS",
+    "QOL_DISPENSER_CAPSULES",
+    "QOL_DISPENSER_POUCH",
+    "QOL_ENEMY_DROPS",
+    "QOL_GET_WINDOW_ONCE",
+    "QOL_LOG",
+    "QOL_LOOT_ENEMIES",
+    "QOL_LOOT_OBJECTS",
+    "QOL_ORE_DROPS",
+    "QOL_PLANT_PICKS",
+    "QOL_POT_RUPEES",
     "QUICKLOAD_KEY",
     "QUICKSAVE",
     "QUICKSAVE_KEY",
@@ -430,9 +449,85 @@ static const char *const known[] = {
     "VOLUME_MUSIC",
     "VOLUME_SFX",
     "VOLUME_VOICE",
+    "VR",
     "VRAM_HEADROOM",
     "VRAM_LIMIT_FRAMES",
     "VRAM_LIMIT_MIB",
+    "VR_ASYNCUP",
+    "VR_CADENCE",
+    "VR_CAM_HEIGHT",
+    "VR_CHASEGATE",
+    "VR_CLOTHMIN",
+    "VR_CLOTHPAIR",
+    "VR_COLLIDE",
+    "VR_DRYBLIT",
+    "VR_DRYDEPTH",
+    "VR_DRYSKIP",
+    "VR_EV3D",
+    "VR_EV3D_DELAY",
+    "VR_FADEHUD",
+    "VR_FORCE_RENDER",
+    "VR_FOVEATION",
+    "VR_FOVEATION_STRENGTH",
+    "VR_FRAMEPAD",
+    "VR_GYRO_INVERT",
+    "VR_HEADLOCK",
+    "VR_HEAD_AIM",
+    "VR_HEAD_AIM_HOLD",
+    "VR_HEAD_POSITION",
+    "VR_HUD",
+    "VR_HUDADD",
+    "VR_HUDOUTSIZE",
+    "VR_HUDSCREEN",
+    "VR_HUDSHADOW",
+    "VR_HUD_ASPECT",
+    "VR_HUD_DISTANCE",
+    "VR_HUD_FOLLOW",
+    "VR_HUD_SIZE",
+    "VR_LEVEL",
+    "VR_LINKANCHOR",
+    "VR_LOCKALL",
+    "VR_LOCKLABEL",
+    "VR_LVLGUARD",
+    "VR_MARGIN",
+    "VR_MARKERS3D",
+    "VR_MARKER_MAX",
+    "VR_MARKER_MIN",
+    "VR_MARKER_REF",
+    "VR_MOVIE_DARK",
+    "VR_NEARVIEW",
+    "VR_NOSCENE_MS",
+    "VR_NOSCENE_PACE",
+    "VR_NUDGE",
+    "VR_ONEPOSE",
+    "VR_OWNQUEUE",
+    "VR_PACE",
+    "VR_PAD",
+    "VR_PAIRDEC",
+    "VR_PAIRGAME",
+    "VR_PAIRHUD",
+    "VR_PAIRLAG",
+    "VR_PINCAM",
+    "VR_PINGPONG",
+    "VR_RAGFREE",
+    "VR_RAGLOCK",
+    "VR_RAINBAND",
+    "VR_RCAM",
+    "VR_RCAMNEAR",
+    "VR_RCAMROT",
+    "VR_RENDER_SCALE",
+    "VR_RETHEAD",
+    "VR_RETICLE_MAX",
+    "VR_RSLOT",
+    "VR_RTEARLY",
+    "VR_SCALE",
+    "VR_SCENEANY",
+    "VR_STAMINA_MOVE",
+    "VR_STAMINA_POS",
+    "VR_STRIPHOLD",
+    "VR_VIEWFINDER",
+    "VR_WORLDHUD",
+    "VR_WORLDHUD_DIST",
     "VS_OUTS",
     "WALK_KEY",
     "WALK_SCALE",
@@ -507,6 +602,96 @@ static const struct { const char *key, *section; } sections[] = {
     {"FXAA", "display"},
     {"DEVICE_PROFILE", "display"},
     {"ASSUME_FOCUS", "display"},
+    {"COOP_CHARACTER", "game modifications"},
+    {"QOL_LOOT_ENEMIES", "game modifications"},
+    {"QOL_LOOT_OBJECTS", "game modifications"},
+    {"QOL_ENEMY_DROPS", "game modifications"},
+    {"QOL_ORE_DROPS", "game modifications"},
+    {"QOL_CONTAINER_DROPS", "game modifications"},
+    {"QOL_ANIMAL_DROPS", "game modifications"},
+    {"QOL_PLANT_PICKS", "game modifications"},
+    {"QOL_POT_RUPEES", "game modifications"},
+    {"QOL_BLUPEE", "game modifications"},
+    {"QOL_DISPENSER_POUCH", "game modifications"},
+    {"QOL_DISPENSER_CAPSULES", "game modifications"},
+    {"QOL_GET_WINDOW_ONCE", "game modifications"},
+    {"QOL_LOG", "game modifications"},
+    {"VR", "vr"},
+    {"VR_RENDER_SCALE", "vr"},
+    {"VR_CAM_HEIGHT", "vr"},
+    {"VR_HEAD_AIM", "vr"},
+    {"VR_HEAD_AIM_HOLD", "vr"},
+    {"VR_LEVEL", "vr"},
+    {"VR_HEAD_POSITION", "vr"},
+    {"VR_SCALE", "vr"},
+    {"VR_MARGIN", "vr"},
+    {"VR_HUD", "vr"},
+    {"VR_HUD_SIZE", "vr"},
+    {"VR_HUD_ASPECT", "vr"},
+    {"VR_HUD_DISTANCE", "vr"},
+    {"VR_HUD_FOLLOW", "vr"},
+    {"VR_WORLDHUD", "vr"},
+    {"VR_WORLDHUD_DIST", "vr"},
+    {"VR_MARKERS3D", "vr"},
+    {"VR_MARKER_REF", "vr"},
+    {"VR_MARKER_MIN", "vr"},
+    {"VR_MARKER_MAX", "vr"},
+    {"VR_STAMINA_MOVE", "vr"},
+    {"VR_STAMINA_POS", "vr"},
+    {"VR_VIEWFINDER", "vr"},
+    {"VR_PAD", "vr"},
+    {"VR_GYRO_INVERT", "vr"},
+    {"VR_FRAMEPAD", "vr"},
+    {"VR_PACE", "vr"},
+    {"VR_RSLOT", "vr"},
+    {"VR_ONEPOSE", "vr"},
+    {"VR_LINKANCHOR", "vr"},
+    {"VR_PINCAM", "vr"},
+    {"VR_CHASEGATE", "vr"},
+    {"VR_LOCKALL", "vr"},
+    {"VR_LVLGUARD", "vr"},
+    {"VR_COLLIDE", "vr"},
+    {"VR_NUDGE", "vr"},
+    {"VR_RCAM", "vr"},
+    {"VR_RCAMNEAR", "vr"},
+    {"VR_RCAMROT", "vr"},
+    {"VR_NEARVIEW", "vr"},
+    {"VR_RAGLOCK", "vr"},
+    {"VR_RAGFREE", "vr"},
+    {"VR_HEADLOCK", "vr"},
+    {"VR_EV3D", "vr"},
+    {"VR_EV3D_DELAY", "vr"},
+    {"VR_PAIRDEC", "vr"},
+    {"VR_PAIRLAG", "vr"},
+    {"VR_PAIRGAME", "vr"},
+    {"VR_LOCKLABEL", "vr"},
+    {"VR_RETHEAD", "vr"},
+    {"VR_RETICLE_MAX", "vr"},
+    {"VR_FOVEATION", "vr"},
+    {"VR_FOVEATION_STRENGTH", "vr"},
+    {"VR_CLOTHMIN", "vr"},
+    {"VR_CLOTHPAIR", "vr"},
+    {"VR_PAIRHUD", "vr"},
+    {"VR_RTEARLY", "vr"},
+    {"VR_HUDOUTSIZE", "vr"},
+    {"VR_FADEHUD", "vr"},
+    {"VR_DRYDEPTH", "vr"},
+    {"VR_DRYBLIT", "vr"},
+    {"VR_DRYSKIP", "vr"},
+    {"VR_HUDSCREEN", "vr"},
+    {"VR_HUDADD", "vr"},
+    {"VR_HUDSHADOW", "vr"},
+    {"VR_RAINBAND", "vr"},
+    {"VR_SCENEANY", "vr"},
+    {"VR_STRIPHOLD", "vr"},
+    {"VR_NOSCENE_PACE", "vr"},
+    {"VR_MOVIE_DARK", "vr"},
+    {"VR_OWNQUEUE", "vr"},
+    {"VR_ASYNCUP", "vr"},
+    {"VR_CADENCE", "vr"},
+    {"VR_PINGPONG", "vr"},
+    {"VR_NOSCENE_MS", "vr"},
+    {"VR_FORCE_RENDER", "vr"},
     {"DISCORD_RPC", "discord"},
     {"DISCORD_APP_ID", "discord"},
     {"DISCORD_IMAGE", "discord"},
@@ -534,6 +719,9 @@ static const struct { const char *key, *section; } sections[] = {
     {"AUDIO_CHANNELS", "audio"},
     {"AUDIO_DEVICE", "audio"},
     {"MOTION", "input"},
+    {"FRAME_GYRO", "input"},
+    {"MOTION_MOUSE", "input"},
+    {"MOTION_MOUSE_SCALE", "input"},
     {"GYRO_CALIBRATION", "input"},
     {"GYRO_AUTO_BIAS", "input"},
     {"RUMBLE_STRENGTH", "input"},
@@ -750,6 +938,41 @@ static const CfgMeta metas[] = {
     {"LANG", "", "ja|en-US|fr|de|it|es|zh-CN|ko|nl|pt|ru|zh-TW|en-GB|fr-CA|es-419|zh-Hans|zh-Hant|pt-BR", RESTART},
     {"OPERATION_MODE", "docked", "docked|handheld", RESTART},
     {"ASSUME_FOCUS", "1", "0|1", LIVE},   // read on every focus change (ov_system.c)
+    // Game modifications
+    {"COOP_CHARACTER", "link", "link|zelda|zelda_dress|riju|tulin|purah|teba|yona|mineru", LIVE},   // char_model.c (the game draws it), coop_player.c my_char
+    // Saito QoL drops (runtime/qol.c, local build): read at every drop
+    {"QOL_LOOT_ENEMIES", "0", "0|1", LIVE}, {"QOL_LOOT_OBJECTS", "0", "0|1", LIVE},
+    {"QOL_ENEMY_DROPS", "1", "1..5", LIVE}, {"QOL_ORE_DROPS", "1", "1..5", LIVE}, {"QOL_CONTAINER_DROPS", "1", "1..5", LIVE},
+    {"QOL_ANIMAL_DROPS", "1", "1..5", LIVE}, {"QOL_PLANT_PICKS", "1", "1..5", LIVE},
+    {"QOL_POT_RUPEES", "0", "0|1", LIVE}, {"QOL_BLUPEE", "0", "0|1", LIVE}, {"QOL_DISPENSER_POUCH", "0", "0|1", LIVE},
+    {"QOL_DISPENSER_CAPSULES", "1", "1..5", LIVE}, {"QOL_GET_WINDOW_ONCE", "0", "0|1", LIVE}, {"QOL_LOG", "0", "0|1", LIVE},
+    // VR (--vr, vk_xr.c / vr_camera.c): the headset view, HUD panel and controllers
+    {"VR", "0", "0|1", RESTART}, {"VR_RENDER_SCALE", "100", "50|67|75|100|125|150|200", RESTART}, {"VR_CAM_HEIGHT", "0", "-2..3", LIVE}, {"VR_HEAD_AIM", "1", "0|1", LIVE},
+    {"VR_HEAD_AIM_HOLD", "400", "0..5000", RESTART}, {"VR_LEVEL", "1", "0|1", LIVE}, {"VR_HEAD_POSITION", "0", "0|1", LIVE},
+    {"VR_SCALE", "1", "0.1..10", LIVE}, {"VR_MARGIN", "5", "0..20", LIVE}, {"VR_HUD", "1", "0|1", RESTART}, {"VR_HUD_SIZE", "2", "0.2..10", LIVE},
+    {"VR_HUD_ASPECT", "0", "0..4", LIVE}, {"VR_HUD_DISTANCE", "2", "0.3..20", LIVE}, {"VR_HUD_FOLLOW", "25", "0..90", LIVE},
+    {"VR_WORLDHUD", "1", "0|1", LIVE}, {"VR_WORLDHUD_DIST", "4", "0.3..100", LIVE}, {"VR_MARKERS3D", "1", "0|1", LIVE},
+    {"VR_MARKER_REF", "4", "0.5..50", LIVE}, {"VR_MARKER_MIN", "0.05", "0.01..1", LIVE}, {"VR_MARKER_MAX", "2", "1..5", LIVE},
+    {"VR_STAMINA_MOVE", "1", "0|1", RESTART}, {"VR_STAMINA_POS", "0.725,0.94", NULL, RESTART},
+    {"VR_VIEWFINDER", "CameraPointer_00,Scope_00", NULL, RESTART}, {"VR_PAD", "1", "0|1", RESTART}, {"VR_GYRO_INVERT", "0", "0|1", LIVE},
+    {"VR_FRAMEPAD", "0", "0|1", RESTART}, {"VR_PACE", "1", "0|1", LIVE}, {"VR_RETICLE_MAX", "10", "0..300", LIVE},
+    {"VR_FOVEATION", "off", "off|fixed|eye", RESTART}, {"VR_FOVEATION_STRENGTH", "balanced", "light|balanced|strong", LIVE},
+    // VR troubleshooting: each one turns a VR fix off (or tunes it); the defaults are the values tested in the headset
+    {"VR_RSLOT", "1", "0|1", LIVE}, {"VR_ONEPOSE", "1", "0|1", LIVE}, {"VR_LINKANCHOR", "1", "0|1", LIVE}, {"VR_PINCAM", "1", "0|1", LIVE},
+    {"VR_CHASEGATE", "1", "0|1", RESTART}, {"VR_LOCKALL", "1", "0|1", RESTART}, {"VR_LVLGUARD", "1", "0|1", RESTART},
+    {"VR_COLLIDE", "1", "0|1", RESTART}, {"VR_NUDGE", "0.05", "0..1", RESTART}, {"VR_RCAM", "1", "0|1", LIVE},
+    {"VR_RCAMNEAR", "3", "0..50", RESTART}, {"VR_RCAMROT", "0.3", "0..4", RESTART}, {"VR_NEARVIEW", "3", "0..50", LIVE},
+    {"VR_RAGLOCK", "1", "0|1", RESTART}, {"VR_RAGFREE", "", NULL, RESTART}, {"VR_HEADLOCK", "1", "0|1", RESTART}, {"VR_EV3D", "1", "0|1", RESTART},
+    {"VR_EV3D_DELAY", "3", "0..60", RESTART}, {"VR_PAIRDEC", "1", "0|1", RESTART}, {"VR_PAIRLAG", "1", "0..2", RESTART},
+    {"VR_PAIRGAME", "1", "0|1", RESTART}, {"VR_LOCKLABEL", "1", "0|1", RESTART}, {"VR_RETHEAD", "1", "0|1", RESTART},
+    {"VR_CLOTHMIN", "0.0167", "0..0.1", RESTART}, {"VR_CLOTHPAIR", "1", "0|1", RESTART}, {"VR_PAIRHUD", "31", "0..31", RESTART}, {"VR_RTEARLY", "1", "0|1", RESTART},
+    {"VR_HUDOUTSIZE", "1", "0|1", RESTART}, {"VR_FADEHUD", "1", "0|1", RESTART}, {"VR_DRYDEPTH", "1", "0|1", RESTART},
+    {"VR_DRYBLIT", "1", "0|1", RESTART}, {"VR_DRYSKIP", "1", "0|1", RESTART}, {"VR_HUDSCREEN", "1", "0|1", RESTART},
+    {"VR_HUDADD", "1", "0|1", RESTART}, {"VR_HUDSHADOW", "0", "0|1", RESTART}, {"VR_RAINBAND", "0", "0|1", RESTART},
+    {"VR_SCENEANY", "1", "0|1", RESTART}, {"VR_STRIPHOLD", "1", "0|1", RESTART}, {"VR_NOSCENE_PACE", "1", "0|1", RESTART},
+    {"VR_MOVIE_DARK", "1", "0|1", RESTART}, {"VR_NOSCENE_MS", "400", "0..5000", RESTART},
+    {"VR_OWNQUEUE", "1", "0|1", RESTART}, {"VR_ASYNCUP", "1", "0|1", RESTART}, {"VR_CADENCE", "1", "0|1", RESTART}, {"VR_PINGPONG", "1", "0|1", RESTART},
+    {"VR_FORCE_RENDER", "-1", "-1..60", RESTART},
     // Sound, Controls, Menu
     {"VOLUME", "100", "0..100", LIVE},
     {"VOLUME_MUSIC", "100", "0..100", LIVE},
@@ -760,6 +983,11 @@ static const CfgMeta metas[] = {
     {"MOTION", "1", "0|1", LIVE},
     {"GYRO_CALIBRATION", "1", "0|1", LIVE},
     {"GYRO_AUTO_BIAS", "0", "0|1", LIVE},
+    // gyro line (runtime/gyro.c, Saito's solo build): TOTK_FRAME_GYRO = IPv4[:port] of a Steam Frame running frame-gyro, ""
+    // off; the mouse as the controller's gyro
+    {"FRAME_GYRO", "", NULL, LIVE},
+    {"MOTION_MOUSE", "0", "0|1", LIVE},
+    {"MOTION_MOUSE_SCALE", "4", "0.1..50", LIVE},
     {"RUMBLE_STRENGTH", "130", "0..300", LIVE},
     {"RUMBLE_CURVE", "0.6", "0.2..1.5", LIVE},
     // Written by the Calibrate gyro row (motion_fusion.c save_bias), not by hand; read by input.c pad_bias_select when a
@@ -919,6 +1147,7 @@ static int is_known(const char *key) {
 static void clear(void) {
     for (int i = 0; i < n_entries; i++) free(entries[i].key), free(entries[i].value);
     n_entries = 0;
+    __atomic_add_fetch(&version, 1, __ATOMIC_RELEASE);   // cfg_get's lookup cache: these values are gone
 }
 
 static char *trim(char *s) {
@@ -993,6 +1222,7 @@ int cfg_load(const char *path) {
     }
     free(data);
     migrate();
+    __atomic_add_fetch(&version, 1, __ATOMIC_RELEASE);   // cfg_get's lookup cache: new values
     return 1;
 }
 
@@ -1113,6 +1343,7 @@ static const unsigned SHAPED[][2] = {
     {1920, 1280}, {2160, 1440}, {2256, 1504}, {2880, 1920}, {3000, 2000}, // 3:2
     {1440, 1080}, {1600, 1200}, {2048, 1536}, {2732, 2048},             // 4:3 (CRT monitors, iPads)
     {2340, 1080}, {3120, 1440}, {2400, 1080}, {3200, 1440},             // 19.5:9 and 20:9 (phones, streamed)
+    {2048, 2048},                                                       // 1:1: VR eye images and the HUD panel (TOTK_VR)
 };
 
 // The shapes a UI layout can be made for (tools/ultrawide_layout.py works on any aspect ratio between these): from 4:3
@@ -1139,6 +1370,7 @@ int cfg_shape_size(unsigned w, unsigned h, unsigned out[2]) {
         out[0] = SHAPED[best][0], out[1] = SHAPED[best][1];
         return 1;
     }
+    if (vr_shape_size(r, out)) return 1;   // VR line (vr_cfg.c): a headset's own shape
     if (r < SHAPE_MIN || r > SHAPE_MAX) return 0;
     out[0] = w, out[1] = h;
     return 1;
@@ -1191,7 +1423,7 @@ int cfg_screen_size(unsigned out[2]) {
     return 1;
 }
 
-const char *cfg_get(const char *name) {
+static const char *cfg_get_uncached(const char *name) {
     const char *v = raw_get(name);
     if (strncmp(name, PREFIX, PREFIX_LEN)) return v;
     if (!v || !*v) {   // an unset group: its metas[] default, for every member (GROUPS)
@@ -1206,6 +1438,23 @@ const char *cfg_get(const char *name) {
     for (size_t i = 0; i < sizeof DECK / sizeof *DECK; i++)
         if (!strcasecmp(DECK[i].key, name + PREFIX_LEN)) return DECK[i].value;
     return NULL;
+}
+
+// Lookup cache: cfg_get is called by name in per-draw paths (VR work); raw_get scans the environment
+// and the entries with string compares each time (~6% of the replay thread in a profile). Per thread, keyed by the name's
+// pointer and checked against its text; any cfg_set / plat_setenv bumps the version and empties every thread's cache.
+void cfg_env_changed(void) { __atomic_add_fetch(&version, 1, __ATOMIC_RELEASE); }
+const char *cfg_get(const char *name) {
+    enum { N = 256 };
+    static __thread struct { const char *ptr; unsigned ver; char key[48]; const char *val; } C[N];
+    size_t len = strlen(name);
+    if (len >= sizeof C[0].key) return cfg_get_uncached(name);
+    unsigned ver = __atomic_load_n(&version, __ATOMIC_ACQUIRE);
+    unsigned h = (unsigned)(((uintptr_t)name >> 3) * 2654435761u) % N;
+    if (C[h].ptr == name && C[h].ver == ver && !memcmp(C[h].key, name, len + 1)) return C[h].val;
+    const char *v = cfg_get_uncached(name);
+    if (__atomic_load_n(&version, __ATOMIC_ACQUIRE) == ver) C[h].ptr = name, C[h].ver = ver, memcpy(C[h].key, name, len + 1), C[h].val = v;
+    return v;
 }
 
 // Whether name's value comes from the player (the environment or totk.ini), not a profile or the table.
@@ -1282,7 +1531,19 @@ void cfg_each_active(void (*cb)(const char *key, const char *value, int from_env
     }
 }
 
-const CfgMeta *cfg_meta(const char *key) {
+static const CfgMeta *cfg_meta_uncached(const char *key);
+const CfgMeta *cfg_meta(const char *key) {   // the rows never change: cached per thread by the key's pointer and text
+    enum { N = 256 };
+    static __thread struct { const char *ptr; char key[48]; const CfgMeta *m; } C[N];
+    size_t len = strlen(key);
+    if (len >= sizeof C[0].key) return cfg_meta_uncached(key);
+    unsigned h = (unsigned)(((uintptr_t)key >> 3) * 2654435761u) % N;
+    if (C[h].ptr == key && !memcmp(C[h].key, key, len + 1)) return C[h].m;
+    const CfgMeta *m = cfg_meta_uncached(key);
+    C[h].ptr = key, memcpy(C[h].key, key, len + 1), C[h].m = m;
+    return m;
+}
+static const CfgMeta *cfg_meta_uncached(const char *key) {
     char k[64];
     snprintf(k, sizeof k, "%s", key);
     const char *name = norm_key(k);
@@ -1577,6 +1838,7 @@ static void load_ini(void) {
 
 void cfg_init(void) {
     load_ini();
+    vr_cfg_defaults();   // VR line (vr_cfg.c): --vr's display settings, before anything sizes memory or the window
     if (!profile_of()) screen_default();
     if (profile_of())
         rt_log("cfg: device profile Steam Deck: defaults for the keys totk.ini does not set (TOTK_DEVICE_PROFILE=desktop "

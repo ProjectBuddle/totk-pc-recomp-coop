@@ -6,7 +6,8 @@ version starts with the form filled in.
 Absolute paths only. The keys entry is the path of the keys file, never its contents.
 
 Windows: %LOCALAPPDATA%\TotK Recomp\setup.json; elsewhere $XDG_STATE_HOME/totk-recomp/setup.json (default
-~/.local/state/totk-recomp/setup.json). TOTK_SETUP_RECENT names another file (tests, --selftest). Nothing else is
+~/.local/state/totk-recomp/setup.json). TOTK_SETUP_RECENT names another file (tests, --selftest); a setup with
+ADDON-SETUP.json (the multiplayer add-on's, TASK-150) uses addon-recent.json beside its folder. Nothing else is
 stored: the language comes from the install's own totk-install.json. A file of format 0 (only "dest") still loads.
 """
 import json
@@ -23,10 +24,15 @@ SOURCES = FILES + ('firmware',)
 FIELDS = ('dest',) + SOURCES
 
 
+ADDON_MARKER = Path(__file__).resolve().parent.parent / 'ADDON-SETUP.json'
+
+
 def path():
     override = os.environ.get(ENV)
     if override:
         return Path(override)
+    if ADDON_MARKER.is_file():   # the TotK Recomp Multiplayer add-on's setup (TASK-150): its own file beside the setup folder
+        return ADDON_MARKER.parent.parent / 'addon-recent.json'
     if sys.platform == 'win32':
         base = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local')
         return Path(base) / 'TotK Recomp' / 'setup.json'

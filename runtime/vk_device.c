@@ -143,7 +143,7 @@ void vk_validation_summary(char out[64], long errors) {
 
 static int create_instance(void) {
     mesa_cache_beside_exe();
-    const char *ext[12];
+    const char *ext[32];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 7);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     int validate = cfg_bool("TOTK_VK_VALIDATION");
@@ -159,6 +159,7 @@ static int create_instance(void) {
     if (vk_hdr_wanted() && instance_ext_present(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))   // HDR10 surface formats
         ext[n_ext++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
     vk_dlaa_instance_exts(ext, &n_ext, 12);
+    vk_xr_instance_exts(ext, &n_ext, 32);   // TOTK_VR: starts OpenXR and adds its instance extensions (vk_xr.c)
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "TotK Recomp",
                              .pEngineName = "TotK Recomp", .apiVersion = VK_API_VERSION_1_3};
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
@@ -258,6 +259,9 @@ static int pick_device(void) {
         free(pd);
         return 0;
     }
+    VkPhysicalDevice xp = vk_xr_physical(g_vk.instance);   // TOTK_VR: the GPU SteamVR renders on
+    for (uint32_t i = 0; xp && i < n; i++)
+        if (pd[i] == xp && (int)i != best) rt_log("vr: using gpu %u, the one the VR runtime renders on", i), best = (int)i;
     g_vk.phys = pd[best];
     g_vk.device_index = best;
     free(pd);
@@ -306,6 +310,7 @@ typedef struct {
     VkPhysicalDeviceShaderFloat8FeaturesEXT f8;          // FSR 4 (vk_ffx.c)
 #endif
     VkPhysicalDeviceAntiLagFeaturesAMD al;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr;
 } FeatureChain;
 
 static int create_device(void) {
@@ -313,7 +318,7 @@ static int create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[52];
+    const char *ext[72];
     uint32_t n_ext = 0;
     for (size_t i = 0; i < sizeof k_required_ext / sizeof *k_required_ext; i++) ext[n_ext++] = k_required_ext[i];
     // VK_EXT_external_memory_host is optional: without it (or with TOTK_VK_NO_HOST_IMPORT=1, which tests that path on
@@ -343,6 +348,9 @@ static int create_device(void) {
     OPTIONAL_EXT(has_transform_feedback, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, xfb, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT);
     OPTIONAL_EXT(has_provoking_vertex, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, pv, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT);
     OPTIONAL_EXT(has_robustness2, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, rob2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT);
+    // Fragment shading rate attachments only for VR foveation (vk_xr_fsr_wanted): every pipeline then takes the rate
+    if (vk_xr_fsr_wanted())
+        OPTIONAL_EXT(has_fsr, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME, fsr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR);
     OPTIONAL_EXT(has_device_fault, VK_EXT_DEVICE_FAULT_EXTENSION_NAME, fault, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT);
     // Ryujinx's SPIR-V declares fragment shader interlock whenever the host reports it (vk_pipeline.c spirv_fixup).
     OPTIONAL_EXT(has_fragment_shader_interlock, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, fsi,
@@ -447,7 +455,20 @@ static int create_device(void) {
     else if (!h->geometryShader) miss = "geometryShader";
     else if (!h->textureCompressionBC) miss = "textureCompressionBC";
     if (miss) { rt_log("vk: required feature missing on %s: %s", g_vk.props.deviceName, miss); free(c); return 0; }
-    if (!c->fault.deviceFault) g_vk.has_device_fault = 0;   // vkGetDeviceFaultInfoEXT needs the feature, not just the extension
+    if (!c->fault.deviceFault) g_vk.has_device_fault = 0;
+    if (g_vk.has_fsr) {   // attachment rates only (primitive rates stay off: no shader writes one)
+        c->fsr.primitiveFragmentShadingRate = 0;
+        VkPhysicalDeviceFragmentShadingRatePropertiesKHR fp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &fp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        g_vk.fsr_tw = fp.minFragmentShadingRateAttachmentTexelSize.width < 8 ? 8 : fp.minFragmentShadingRateAttachmentTexelSize.width;
+        g_vk.fsr_th = fp.minFragmentShadingRateAttachmentTexelSize.height < 8 ? 8 : fp.minFragmentShadingRateAttachmentTexelSize.height;
+        if (g_vk.fsr_tw > fp.maxFragmentShadingRateAttachmentTexelSize.width) g_vk.fsr_tw = fp.maxFragmentShadingRateAttachmentTexelSize.width;
+        if (g_vk.fsr_th > fp.maxFragmentShadingRateAttachmentTexelSize.height) g_vk.fsr_th = fp.maxFragmentShadingRateAttachmentTexelSize.height;
+        g_vk.has_fsr = c->fsr.attachmentFragmentShadingRate && c->fsr.pipelineFragmentShadingRate && g_vk.fsr_tw && g_vk.fsr_th;
+        rt_log("vk: fragment shading rate attachments %s (texel %ux%u, max fragment %ux%u)", g_vk.has_fsr ? "on (VR foveation)" : "not supported",
+               g_vk.fsr_tw, g_vk.fsr_th, fp.maxFragmentSize.width, fp.maxFragmentSize.height);
+    }   // vkGetDeviceFaultInfoEXT needs the feature, not just the extension
     // Vulkan 1.3 requires the feature, and the chain goes to vkCreateDevice as the driver filled it, so it is enabled
     // wherever reported; vk_pipeline.c spirv_demote emits OpDemoteToHelperInvocation only when it is.
     vk_caps.demote = c->f13.shaderDemoteToHelperInvocation;
@@ -479,7 +500,7 @@ static int create_device(void) {
     }
 
     float prio = 1.0f;
-    VkDeviceQueueCreateInfo qi[2] = {
+    VkDeviceQueueCreateInfo qi[3] = {
         {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.gfx_family, .queueCount = 1,
          .pQueuePriorities = &prio}};
     uint32_t nqi = 1;
@@ -488,6 +509,27 @@ static int create_device(void) {
                                           .queueFamilyIndex = g_vk.xfer_family, .queueCount = 1, .pQueuePriorities = &prio};
         nqi = 2;
     }
+    {   // VR (vk_xr.c TOTK_VR_OWNQUEUE): a compute queue of its own for the VR runtime (SteamVR waits on the queue it is
+        // given; on the game's queue every headset frame waited behind the game's GPU work)
+        int vk_xr_own_queue_wanted(void);
+        g_vk.xr_family = UINT32_MAX, g_vk.xr_queue = VK_NULL_HANDLE;
+        if (vk_xr_own_queue_wanted()) {
+            uint32_t nf = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nf, NULL);
+            VkQueueFamilyProperties qf[16];
+            if (nf > 16) nf = 16;
+            vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nf, qf);
+            for (uint32_t i = 0; i < nf && g_vk.xr_family == UINT32_MAX; i++)
+                if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(qf[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && i != g_vk.xfer_family &&
+                    i != g_vk.gfx_family && qf[i].queueCount >= 1)
+                    g_vk.xr_family = i;
+            if (g_vk.xr_family != UINT32_MAX)
+                qi[nqi++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                                                      .queueFamilyIndex = g_vk.xr_family, .queueCount = 1, .pQueuePriorities = &prio};
+            rt_log("vr: the VR runtime's own queue: %s", g_vk.xr_family != UINT32_MAX ? "compute family" : "none found (the game's queue)");
+        }
+    }
+    vk_xr_device_exts(ext, &n_ext, 72);   // TOTK_VR: the VR runtime's device extensions
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &c->f2, .queueCreateInfoCount = nqi,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     VkResult r = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.device);
@@ -496,6 +538,7 @@ static int create_device(void) {
     vkGetDeviceQueue(g_vk.device, g_vk.gfx_family, 0, &g_vk.gfx_queue);
     if (g_vk.xfer_family != g_vk.gfx_family) vkGetDeviceQueue(g_vk.device, g_vk.xfer_family, 0, &g_vk.xfer_queue);
     else { g_vk.xfer_queue = g_vk.gfx_queue; g_vk.xfer_shared = 1; }
+    if (g_vk.xr_family != UINT32_MAX) vkGetDeviceQueue(g_vk.device, g_vk.xr_family, 0, &g_vk.xr_queue);
 
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -562,7 +605,7 @@ int vk_init(void) {
     if (!g_ready) {
         memset(&g_vk, 0, sizeof g_vk);
         if (create_instance() && pick_device() && create_device())
-            g_ready = 1, vk_mem_host_probe(), vk_upload_pools_init(), vk_headroom_start(), vk_dlaa_init(), vk_fg_init();
+            g_ready = 1, vk_mem_host_probe(), vk_upload_pools_init(), vk_headroom_start(), vk_dlaa_init(), vk_fg_init(), vk_xr_start();
         else destroy_all();
     }
     int ok = g_ready;

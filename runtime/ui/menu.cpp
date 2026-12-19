@@ -43,6 +43,7 @@ extern "C" {
 #include "input.h"
 #include "input_map.h"
 #include "input_wsys.h"
+#include "line_hooks.h"
 #include "mods.h"
 #include "perfmon.h"
 #include "platform/platform.h"
@@ -417,7 +418,7 @@ extern "C" void menu_vk_release(void) {
 // TOTK_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (TOTK_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. totk.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
-enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_ADVANCED, TAB_MODS, TAB_CHEATS, TAB_COUNT };
+enum { TAB_SCREEN, TAB_GAME, TAB_GAMEMODS, TAB_VR, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_ADVANCED, TAB_MODS, TAB_CHEATS, TAB_COUNT };
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
@@ -1026,6 +1027,28 @@ static void row_audio_device(void) {
                     cur);
 }
 
+static void tab_gamemods(float scale) {
+    opt_begin("##gamemods", scale);
+    coop_menu_rows();   // co-op line (ui/coop_menu.cpp): who the others see this player as
+    qol_menu_rows();    // QoL line (qol_menu.c): a build without qol.c (TASK-150: the public add-on) has no QoL rows
+    opt_end();
+}
+
+// ---- VR (--vr): comfort settings, every row live
+static void tab_vr(float scale) {
+    opt_begin("##vr", scale);
+    vr_menu_rows();   // VR line (vr_menu.c)
+    opt_end();
+}
+
+// C entry points to the option rows (ui/option_rows.h) for the lines' rows written in C (line_hooks.h: vr_menu.c,
+// qol_menu.c); true when the row changed its setting this frame.
+extern "C" int menu_opt_toggle(const char *key, UiTextId label, UiTextId desc) { return opt_toggle(key, label, desc); }
+extern "C" int menu_opt_slider(const char *key, UiTextId label, float lo, float hi, UiTextId desc, float step,
+                               const char *fmt) {
+    return opt_slider(key, label, lo, hi, desc, step, fmt);
+}
+
 static void tab_sound(float scale) {
     opt_begin("##sound", scale);
     opt_slider("TOTK_VOLUME", UI_MENU_VOLUME, 0, 100, UI_MENU_VOLUME_DESC, 5, "%.0f %%");
@@ -1481,9 +1504,17 @@ static void tab_advanced(float scale) {
     }
 }
 
-static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN,   UI_MENU_TAB_GAME,   UI_MENU_TAB_SOUND,
-                                              UI_MENU_TAB_CONTROLS, UI_MENU_TAB_AMIIBO, UI_MENU_TAB_ADVANCED,
-                                              UI_MENU_TAB_MODS,     UI_MENU_TAB_CHEATS};
+// The VR tab shows only while VR is on (--vr / vr = 1 and OpenXR started: vk_xr.c); everyone else's menu is unchanged.
+static bool tab_shown(int k) { return k != TAB_VR || vk_xr_world(); }
+static int tab_step(int from, int step) {   // the next shown tab in that direction
+    int k = from;
+    do k = (k + step + TAB_COUNT) % TAB_COUNT;
+    while (!tab_shown(k) && k != from);
+    return k;
+}
+static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN,   UI_MENU_TAB_GAME,   UI_MENU_TAB_GAMEMODS, UI_MENU_TAB_VR, UI_MENU_TAB_SOUND,
+                                              UI_MENU_TAB_CONTROLS, UI_MENU_TAB_AMIIBO,
+                                              UI_MENU_TAB_ADVANCED, UI_MENU_TAB_MODS,   UI_MENU_TAB_CHEATS};
 static int g_tab;               // the tab shown
 static int g_tab_request = -1;  // select this tab at the next layout; -1 none
 static int g_focus_page = -1;   // this tab's first row takes the cursor once it is shown; -1 none
@@ -1661,7 +1692,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale, const updates::Stat
              : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false) ? -1
                                                                                                          : 0;
     g_modal = false;   // each open confirmation sets it again, including the footer on any tab
-    if (step) g_tab_request = (g_tab + step + TAB_COUNT) % TAB_COUNT;
+    if (step) g_tab_request = tab_step(g_tab, step);
     if (g_tab_request >= 0) g_focus_page = g_tab_request;   // the new page's first row takes the cursor
 
     const ImGuiStyle &st = ImGui::GetStyle();
@@ -1670,6 +1701,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale, const updates::Stat
     if (save_failed) bottom += ImGui::GetTextLineHeightWithSpacing();
     if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons)) {
         for (int k = 0; k < TAB_COUNT; k++) {
+            if (!tab_shown(k)) continue;
             char label[128];
             bool badge = k == TAB_GAME && u.phase == updates::Available;
             snprintf(label, sizeof label, "  %s%s  ###tab%d", menu_text(kTabNames[k]), badge ? "   " : "", k);
@@ -1696,6 +1728,8 @@ static void layout_menu(uint32_t w, uint32_t h, float scale, const updates::Stat
             switch (k) {
             case TAB_SCREEN: tab_screen(scale); break;
             case TAB_GAME: tab_game(scale, u); break;
+            case TAB_GAMEMODS: tab_gamemods(scale); break;
+            case TAB_VR: tab_vr(scale); break;
             case TAB_MODS: tab_mods(scale); break;
             case TAB_SOUND: tab_sound(scale); break;
             case TAB_CONTROLS: tab_controls(scale); break;
@@ -2131,6 +2165,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         if (u.phase == updates::Failed) g_installing.store(false);
         if (u.phase == updates::Ready && !fs_save_busy()) gfx_window_request_close();
     }
+    int coop_shown = coop_menu_overlay_begin();   // co-op line (ui/coop_menu.cpp): name tags or the respawn fade to draw
     if (!open) {
         // closed: the last change goes to totk.ini now, and the folders it needs start being made
         if (g_save_pending) g_save_pending = opt_save_tick(1) | folders_tick(true);
@@ -2140,7 +2175,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = 0;
             set_open(1);
             open = true;
-        } else if (!g_perf_mode && !toast_live() && notice_left <= 0) {
+        } else if (!g_perf_mode && !coop_shown && !toast_live() && notice_left <= 0) {
             return 0;
         }
     }
@@ -2196,6 +2231,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     ImGui::NewFrame();
     int folders_wait = open ? folders_tick(false) : 0;   // before the rows, whose notes it sets
     if (open) layout_menu(t->width, t->height, scale, u);
+    coop_menu_overlay_draw(t->width, t->height, scale, shot);   // co-op line: the name tags, the respawn fade
     perf_draw(t, scale);
     if (notice_left > 0) update_notice(t, scale, u.version);
     toast_draw(t, scale);
@@ -2207,7 +2243,9 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         const char *dir = cfg_get("TOTK_MENU_TEST_DIR");
         snprintf(path, sizeof path, "%s/menu-test-%llu-%d.png", dir ? dir : ".", (unsigned long long)frame, g_test.page);
         *shot = path;
-        if (++g_test.page == TAB_COUNT) {
+        do ++g_test.page;
+        while (g_test.page < TAB_COUNT && !tab_shown(g_test.page));
+        if (g_test.page == TAB_COUNT) {
             g_test.page = -1;
             set_open(0);   // the next frame lays out nothing
         } else {

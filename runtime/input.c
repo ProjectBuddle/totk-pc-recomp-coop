@@ -29,6 +29,7 @@
 #include "vk.h"
 #include "platform/platform.h"
 #include "gameplay_tweaks.h"
+#include "line_hooks.h"
 
 enum { STICK_MAX = 32767, STICK_DIR = 16384, TRIGGER_ON = 16384, RESCAN_MS = 1000 };
 
@@ -481,6 +482,7 @@ static float stick_dead_get(int s) {
     }
     return stick_dead[s];
 }
+float input_stick_dead(int s) { return stick_dead_get(s); }   // line_hooks.h (vr_input.c)
 
 // One gamepad stick through the dead zone; SDL's Y grows downwards, the Switch's upwards. Under lock.
 static void stick(SDL_GamepadAxis ax, SDL_GamepadAxis ay, float dead, int32_t out[2]) {
@@ -594,6 +596,7 @@ static void scan_pads(void) {
     for (int pass = 0; pass < 2 && !pad; pass++)
         for (int i = 0; ids && i < n && !pad; i++)
             if (steam_hidden_id(ids[i]) == pass) {
+                if (vr_pad_skip(SDL_GetGamepadNameForID(ids[i]))) continue;   // VR line (vr_input.c): the Frame's mirror
                 // The controller motion_source holds for its sensors serves as the pad too: one open handle
                 if (motion_extra && SDL_GetGamepadID(motion_extra) == ids[i]) { pad = motion_extra; motion_extra = NULL; }
                 else pad = SDL_OpenGamepad(ids[i]);
@@ -928,18 +931,25 @@ static int16_t trigger_seen[2];
 
 static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     uint8_t pd[PAD_COUNT] = {0};
-    if (!pad_physical(pd)) {
+    int have = state == 1 && pad_physical(pd);   // SDL's pad; the VR controllers below also without SDL
+    if (have) {
+        memcpy(pad_seen, pd, sizeof pd);
+        pad_seen[PAD_GUIDE] = pad_now.pd[PAD_GUIDE];
+        trigger_seen[0] = pad_now.axis[SDL_GAMEPAD_AXIS_LEFT_TRIGGER];
+        trigger_seen[1] = pad_now.axis[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER];
+    } else {
         memset(pad_seen, 0, sizeof pad_seen);
         memset(trigger_seen, 0, sizeof trigger_seen);
-        return 0;
     }
-    memcpy(pad_seen, pd, sizeof pd);
-    pad_seen[PAD_GUIDE] = pad_now.pd[PAD_GUIDE];
-    trigger_seen[0] = pad_now.axis[SDL_GAMEPAD_AXIS_LEFT_TRIGGER];
-    trigger_seen[1] = pad_now.axis[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER];
+    int32_t xa[6];
+    int xr = vr_pad_merge(pd, have, pad, xa);   // VR line (vr_input.c): the VR controllers as a second pad, into pd
+    if (!have && !xr) return 0;
     *b |= input_map_pad_buttons(pd, pad_layout_get());
-    stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, stick_dead_get(0), sl);
-    stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, stick_dead_get(1), sr);
+    if (have) {
+        stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, stick_dead_get(0), sl);
+        stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, stick_dead_get(1), sr);
+    }
+    if (xr) vr_pad_sticks(xa, sl, sr);   // VR line: the stick pushed further wins
     return 1;
 }
 
@@ -1084,9 +1094,10 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
     plat_mutex_lock(&lock);
     if (!state) start();
+    if (state < 0) binds_refresh(), pad_read(&b, sl, sr);   // TOTK_INPUT=none: only the VR controllers, when a SteamVR session reads them
     if (state > 0) {
         binds_refresh();
-        if (state == 1) pad_read(&b, sl, sr);
+        pad_read(&b, sl, sr);
         int pad_used = b || abs(sl[0]) > PAD_USED || abs(sl[1]) > PAD_USED || abs(sr[0]) > PAD_USED ||
                        abs(sr[1]) > PAD_USED, kbm_used = 0;
         if (ikb_foreground()) {
@@ -1201,11 +1212,14 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     int32_t st[4] = {sl[0], sl[1], sr[0], sr[1]};
     int toggle = input_menu_gate(&combo_held, menu_is_open(), &b, st);
     if (toggle || g_menu || g_block) overlay = 0;
+    static int fov_held;       // L3+Minus step VR foveation (vk_xr.c vr_fov_step)
+    int fov = input_fov_gate(&fov_held, &b);
     sl[0] = st[0], sl[1] = st[1], sr[0] = st[2], sr[1] = st[3];
     freecam_gate(&b, sl, sr);   // TOTK_FREECAM_PAD steps the free camera, which takes the pad while moving (freecam.c)
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();
+    if (fov) vr_fov_step();
     stick_bits(&b, sl[0], sl[1], B_SL_LEFT);
     stick_bits(&b, sr[0], sr[1], B_SR_LEFT);
     __atomic_store_n(&g_buttons_last, b, __ATOMIC_RELAXED);
@@ -1282,6 +1296,21 @@ void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int
     poll_merged(buttons, lx, ly, rx, ry);
 }
 
+// The script's buttons held now, read only (no logging, no one-shots): the in-game overlay sees them too, so its
+// prompts can be answered by a test script (coop-tests 128). Under lock.
+static uint64_t script_held(void) {
+    if (!script_state) script_load();
+    uint64_t b = 0, tick = frame_step_ticks();
+    int64_t w = frame_step_world_us();
+    for (int i = 0; i < script_n; i++) {
+        const ScriptEv *e = &script_ev[i];
+        if (e->stick || (e->timed ? w < 0 : script_mixed && w >= 0)) continue;
+        uint64_t now = e->timed ? (uint64_t)w : tick;
+        if (now >= e->at && now < e->at + e->hold) b |= 1ull << e->bit;
+    }
+    return b;
+}
+
 int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
@@ -1289,6 +1318,8 @@ int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     if (!state) start();
     if (state > 0) binds_refresh();
     int ok = state == 1 && pad_read(&b, sl, sr);
+    uint64_t sb = script_held();
+    if (sb) b |= sb, ok = 1;
     plat_mutex_unlock(&lock);
     *buttons = b;
     *lx = sl[0];
@@ -1372,7 +1403,8 @@ static void rumble_write(uint16_t low, uint16_t high, uint32_t ms) {
     SDL_Gamepad *g = NULL;
     int triggers = input_rumble_triggers_enabled();
     plat_mutex_lock(&sdl_lock);
-    if (state == 1 && pad && pad_rumble) g = SDL_OpenGamepad(SDL_GetGamepadID(pad));
+    int pad_ok = state == 1 && pad && pad_rumble;
+    if (!vr_pad_rumble(low, high, ms, pad_ok) && pad_ok) g = SDL_OpenGamepad(SDL_GetGamepadID(pad));   // VR line: or the VR controllers
     plat_mutex_unlock(&sdl_lock);
     if (!g) return;
     SDL_RumbleGamepad(g, low, high, ms);
@@ -1610,7 +1642,9 @@ static void pad_main(void *arg) {
         pad_now_on = on;
         motion = motion_want;
         plat_mutex_unlock(&lock);
-        if (have && input_motion_enabled()) {
+        if (vr_motion_feed(have)) {
+            gyro_drain();
+        } else if (!gyro_motion_feed() && have && input_motion_enabled()) {
             double acc[3], gyro[3];
             input_motion_axes(a, g, acc, gyro);
             motion_feed(motion_global(), acc, gyro, kern_now_ns());

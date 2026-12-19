@@ -18,6 +18,7 @@
 #include "cheats.h"
 #include "fs.h"
 #include "input.h"
+#include "line_hooks.h"
 #include "gfx.h"
 #include "loadwin.h"
 #include "mods.h"
@@ -391,6 +392,7 @@ void rt_boot(void) {
     gameplay_tweaks_init();
     res_init();
     cheats_init();   // after the patch sets: a cheat's set follows its setting
+    hit_hook_init();   // duels (TOTK_COOP_DUEL=1): another player's strike through the game's own damage step
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);

@@ -15,6 +15,10 @@
 #include "cfg.h"
 #include "host.h"
 #include "layout.h"
+#include "mem_vam.h"
+uint8_t *mem_vam_slots(void);   // mem_vam.c (install-side): patch page +0xe60 (request), +0xe61 (panic byte); NULL without
+#define VAM_REQ (mem_vam_slots())
+#define VAM_BIT (mem_vam_slots() + 1)
 #include "platform/platform.h"
 
 #define PAGE 0x1000ull
@@ -53,6 +57,12 @@ static uint64_t mods_lo, mods_hi;   // fixed module window
 static uint64_t low_size = LOW_BASE;
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint64_t heap_size, alias_bytes;
+static MemVam vam;          // lock: the game's virtual address memory budget, grown live (mem_vam.h, TASK-158)
+static int vam_set = -2;    // patch set vamgrow (-2 not looked up yet)
+// Test switch (getenv, no settings row): TOTK_VAM_TEST_SHORT_MB=<n> tells the game n MiB less total than vam.told from the
+// first SetHeapSize on, so a plain load runs the resource allocator short and the growth path runs (tests/mem_vam_check.py
+// covers the policy; this covers the patched sites and the answer in the real game). Boot heap sizing is unchanged.
+static uint64_t vam_short;
 static uint8_t *alias_pages;        // 1 per mapped 4 KiB page of the alias region
 typedef struct { uint64_t dst, src, size; } StackMap;
 static StackMap stack_maps[MAX_STACK_MAPS];
@@ -349,7 +359,7 @@ void mem_init(void) {
 
     // Stack and heap block, then the alias region above it, both searched below the module window.
     uint64_t low = 0, alias = 0;
-    low_size = LOW_BASE + align_up(res_tex_heap_extra_bytes(), GiB);
+    low_size = LOW_BASE + align_up(res_tex_heap_extra_bytes() + res_actor_heap_extra_bytes() + draw_distance_actor_heap_extra_bytes(), GiB);
     for (uint64_t at = LOW_SEARCH_FROM; at + low_size <= mods_lo && !low; at += GiB)
         if (reserve_at(at, low_size, 1)) low = at;
     if (!low) {
@@ -373,12 +383,14 @@ void mem_init(void) {
     L = (RtGuestLayout){
         .aslr = {low, RT_ADDRESS_LIMIT - low},
         .stack = {low + STACK_OFF, STACK_SIZE},
-        .heap = {low + HEAP_OFF, HEAP_CAP + res_tex_heap_extra_bytes() + res_grass_heap_extra_bytes() + draw_distance_actor_heap_extra_bytes()},
+        .heap = {low + HEAP_OFF, HEAP_CAP + res_tex_heap_extra_bytes() + res_grass_heap_extra_bytes() +
+                                     draw_distance_actor_heap_extra_bytes() + res_actor_heap_extra_bytes()},
         .alias = {alias, ALIAS_SIZE},
         .kernel = {RT_KERNEL_BASE, RT_KERNEL_SIZE},
         .hostfn = {RT_HOSTFN_BASE, RT_HOSTFN_SIZE},
         .pool = pool ? strtoull(pool, NULL, 0)
-                     : DEFAULT_POOL + res_heap_extra_bytes() + res_tex_heap_extra_bytes() + res_grass_heap_extra_bytes() + draw_distance_actor_heap_extra_bytes(),
+                     : DEFAULT_POOL + res_heap_extra_bytes() + res_tex_heap_extra_bytes() + res_grass_heap_extra_bytes() +
+                           draw_distance_actor_heap_extra_bytes() + res_actor_heap_extra_bytes() + res_coop_pool_extra_bytes(),
     };
     if (!L.pool) rt_fatal("memory: TOTK_APP_POOL is 0");
     if (heap_lazy && !(lazy_map = calloc(L.heap.size / LAZY_CHUNK + 1, 1)))
@@ -411,6 +423,46 @@ static uint64_t image_bytes(void) {
 static int overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) { return a < b + m && b < a + n; }
 static int inside(uint64_t a, uint64_t n, RtRange r) { return a >= r.base && n <= r.size && a - r.base <= r.size - n; }
 
+void mem_heap_range(uint64_t *base, uint64_t *size) {
+    *base = L.heap.base;
+    *size = heap_size;
+}
+
+// ---- live growth of the game's virtual address memory (mem_vam.h)
+static int vam_on(void) {   // set vamgrow is on (its page slots exist)
+    if (vam_set == -2) vam_set = rt_patch_set("vamgrow");
+    return rt_patch_enabled(vam_set) && rt_patch_page() && mem_vam_slots();
+}
+
+static int vam_arm(void) {   // under lock, after a SetHeapSize
+    if (!vam_on() || !mem_vam_arm(&vam, L.pool - res_coop_pool_extra_bytes(), heap_size, image_bytes())) return 0;
+    const char *t = getenv("TOTK_VAM_TEST_SHORT_MB");
+    if (t && *t) vam_short = strtoull(t, NULL, 0) << 20;
+    if (vam_short >= vam.step) vam_short = vam.step / 2;
+    __atomic_store_n(VAM_BIT, mem_vam_bit(&vam), __ATOMIC_RELAXED);
+    return 1;
+}
+
+// GetInfo 6/21: the game's shortage check reads the total right after it, so a request it left is answered here.
+// Returns 1 grown, -1 capped now, 0 nothing to do; *mapped is what the game has mapped (for the log line).
+static int vam_poll(uint64_t *old_told, uint64_t *mapped) {
+    if (!vam.told || !__atomic_load_n(VAM_REQ, __ATOMIC_RELAXED)) return 0;   // told != 0: vam_on() held at arming
+    plat_mutex_lock(&lock);
+    int r = 0;
+    if (__atomic_exchange_n(VAM_REQ, 0, __ATOMIC_RELAXED)) {   // two threads: one answers
+        uint64_t commit_room, phys_room;
+        plat_mem_room(&commit_room, &phys_room);
+        if (commit_room < phys_room) phys_room = commit_room;
+        int was_capped = vam.capped;
+        *old_told = vam.told;
+        *mapped = alias_bytes;
+        r = mem_vam_grow(&vam, phys_room) ? 1 : was_capped ? 0 : -1;
+        __atomic_store_n(VAM_BIT, mem_vam_bit(&vam), __ATOMIC_RELAXED);
+    }
+    plat_mutex_unlock(&lock);
+    return r;
+}
+
 // ---- 0x01 SetHeapSize
 uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
     plat_mutex_lock(&lock);
@@ -434,7 +486,12 @@ uint32_t mem_set_heap_size(uint64_t size, uint64_t *addr) {
         decommit(L.heap.base + size, heap_size - size, "heap");
     }
     heap_size = size;
+    int armed = vam_arm();
     plat_mutex_unlock(&lock);
+    if (armed)
+        rt_log("mem: virtual address memory %llu MiB, grows by that while the host keeps %llu MiB free (set vamgrow)%s",
+               (unsigned long long)(vam.step >> 20), (unsigned long long)(MEM_VAM_RESERVE >> 20),
+               vam_short ? "; test: told less by TOTK_VAM_TEST_SHORT_MB" : "");
     if (addr) *addr = L.heap.base;
     return R_OK;
 }
@@ -640,7 +697,12 @@ static uint32_t alias_map(int unmap, uint64_t a, uint64_t n) {
     } else {
         uint64_t fresh = 0;
         for (uint64_t i = 0; i < count; i++) fresh += !alias_pages[first + i];
-        if (fresh * PAGE + alias_bytes + heap_size + image_bytes() > L.pool) {
+        uint64_t after = fresh * PAGE + alias_bytes + heap_size + image_bytes(), commit_room = 0, phys_room = 0;
+        if (after > L.pool + vam.grown) {   // past what the game was given: the host's RAM decides (rare)
+            plat_mem_room(&commit_room, &phys_room);
+            if (commit_room < phys_room) phys_room = commit_room;
+        }
+        if (!mem_vam_map_ok(after, L.pool, vam.grown, fresh * PAGE, phys_room)) {
             r = R_LIMIT_REACHED;   // the SDK maps LimitReached to its recoverable out-of-memory result
             goto out;
         }
@@ -781,10 +843,30 @@ int mem_info(uint32_t id, uint64_t *out) {
     case 3: v = L.alias.size; break;
     case 4: v = L.heap.base; break;
     case 5: v = L.heap.size; break;
-    case 6: case 21: v = L.pool; break;
+    // Co-op's pool room (res_coop_pool_extra_bytes) is left out of the total the game is told: the game sizes its heap from
+    // that total (heap = total - ~1.1 GiB it keeps for mapped memory; U-029 first build: the heap asked for grew by the room and
+    // past the heap limit, so the start failed in SetHeapSize). The room stays in L.pool, where MapPhysicalMemory checks it.
+    // With set vamgrow the total grows by a step each time the game unloads its whole resource cache and is still short
+    // (mem_vam.h): vam.told, from the first SetHeapSize on.
+    case 6: case 21: {
+        uint64_t old = 0, mapped = 0;
+        int g = vam_poll(&old, &mapped);
+        if (g > 0)
+            rt_log("mem: virtual address memory %llu -> %llu MiB (the game unloaded its whole resource cache and was still "
+                   "short; mapped %llu MiB)", (unsigned long long)(old >> 20), (unsigned long long)(vam.told >> 20),
+                   (unsigned long long)(mapped >> 20));
+        else if (g < 0)
+            rt_log("mem: virtual address memory stays %llu MiB: the host would keep under %llu MiB free; the game's "
+                   "memory-shortage Blood Moon is allowed (mapped %llu MiB)", (unsigned long long)(old >> 20),
+                   (unsigned long long)(MEM_VAM_RESERVE >> 20), (unsigned long long)(mapped >> 20));
+        plat_mutex_lock_shared(&lock);
+        v = vam.told ? vam.told - vam_short : L.pool - res_coop_pool_extra_bytes();
+        plat_mutex_unlock_shared(&lock);
+        break;
+    }
     case 7: case 22:
         plat_mutex_lock_shared(&lock);
-        v = image_bytes() + heap_size + alias_bytes;
+        v = mem_vam_used(&vam, image_bytes() + heap_size + alias_bytes + vam_short) - vam_short;   // clamp to the told total
         plat_mutex_unlock_shared(&lock);
         break;
     case 12: v = L.aslr.base; break;

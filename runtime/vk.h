@@ -26,6 +26,8 @@ typedef struct VkCtx {
     VkQueue gfx_queue;                      // graphics + present
     VkQueue xfer_queue;                     // equals gfx_queue when xfer_shared
     int xfer_shared;                        // 1: no separate queue; serialise with gfx_queue
+    uint32_t xr_family;                     // VR (TOTK_VR_OWNQUEUE): a compute family for the VR runtime's own queue, else UINT32_MAX
+    VkQueue xr_queue;                       // that queue (VK_NULL_HANDLE when none)
     VmaAllocator vma;
     VkSemaphore timeline;                   // one timeline semaphore; values are issued by vk_sync.c
     VkDebugUtilsMessengerEXT messenger;
@@ -39,7 +41,10 @@ typedef struct VkCtx {
         has_calibrated,                     // VK_KHR/EXT_calibrated_timestamps (GPU idle split in the perf line)
         has_hdr_metadata,                   // VK_EXT_hdr_metadata (vk_hdr.c vk_hdr_metadata)
         has_nv_reflex,                      // VK_NV_low_latency2 (NVIDIA Reflex Low Latency)
-        has_amd_antilag;                    // VK_AMD_anti_lag (AMD Anti-Lag 2)
+        has_amd_antilag,                    // VK_AMD_anti_lag (AMD Anti-Lag 2)
+        has_fsr;                            // VK_KHR_fragment_shading_rate attachments, enabled for VR foveation
+                                            // (vk_xr_fsr_wanted): every graphics pipeline takes the attachment's rate
+    uint32_t fsr_tw, fsr_th;                // the rate attachment's texel size (pixels per rate texel)
     // Feedback loops (maxwell.md 1.9, vk_exec_draw.c feedback_prepare): a draw samples a target of its open pass that
     // an earlier draw of the pass wrote. TOTK_FEEDBACK=0: VK_FEEDBACK_OFF (sampled in GENERAL without a barrier, the
     // old behaviour); VK_FEEDBACK_LAYOUT with VK_EXT_attachment_feedback_loop_layout and dynamicRenderingLocalRead
@@ -943,10 +948,14 @@ PFN_vkUpdateDescriptorSetWithTemplate vk_pipeline_update_tpl_fn(void);
 int vk_pipeline_set_indep(int on);
 typedef struct { uint64_t graphics, compute, failures, hits, layouts, push_layouts, async_built, pending_skips; } VkPipeStats;
 void vk_pipeline_stats(VkPipeStats *s);
+// Pipelines queued or being built in the background right now (any thread; a racy read, for display).
+uint32_t vk_pipeline_building(void);
 void vk_pipeline_save(void);               // writes the VkPipelineCache to pipeline-cache.bin next to totk.exe
 void vk_pipeline_autosave(void);           // vk_pipeline_save in the background, about every 30 min (autosave_once)
 void vk_pipeline_shutdown(void);           // waits for background builds, saves, destroys pipelines, layouts and the
                                            // cache; before vk_shutdown
 int vk_pipeline_selftest(void);            // one graphics and one compute pipeline from census shaders; 0 on success
 
+#define VK_LINE_HOOKS_VK   // vk_line_hooks.h with the renderer's hooks (TASK-152: the calls into VR, co-op, QoL)
+#include "vk_line_hooks.h"
 #include "vk_rec.h"   // last: its macros route the vkCmd* calls of every file that includes vk.h

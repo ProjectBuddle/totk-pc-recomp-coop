@@ -621,6 +621,44 @@ int menu_ui_open(const char *layout) {
     return 0;
 }
 
+// The screen of that layout while it is open, else 0 (game thread). The game keeps its screens, so the one found is
+// remembered in *cache and checked by its layout name at each call; a reload that built the screens again forgets it.
+// Until found, the screen list is read at most every 60 calls (a frame each: about a second).
+uint64_t menu_ui_screen(const char *layout, uint64_t *cache) {
+    main_range();
+    uint64_t scr = *cache;
+    char nm[48];
+    if (scr) {
+        if (game_object(scr, SCR_REQUEST + 1)) {
+            layout_name(scr, nm, sizeof nm);
+            if (!strcmp(nm, layout)) return rd8(scr + SCR_STATE) == SCR_OPENED ? scr : 0;
+        }
+        *cache = scr = 0;
+    }
+    // TASK-145: one skip counter per caller (its cache): a shared one with two callers alternating every frame always let the
+    // same one scan (the counter's even calls), so the other layout was never found
+    static struct { uint64_t *cache; unsigned n; } skips[16];
+    unsigned *skip = NULL;
+    for (int i = 0; i < 16 && !skip; i++)
+        if (skips[i].cache == cache || !skips[i].cache) skips[i].cache = cache, skip = &skips[i].n;
+    if (!skip) return 0;
+    if ((*skip)++ % 60) return 0;
+    uint64_t sm = screen_mgr();
+    if (!sm) return 0;
+    int32_t n = (int32_t)rd32(sm + SM_COUNT);
+    uint64_t arr = rd64(sm + SM_SCREENS);
+    if (n <= 0 || n > 1024 || !ok_at(arr, 8ull * (uint64_t)n)) return 0;
+    for (int32_t i = 0; i < n; i++) {
+        uint64_t s = rd64(arr + 8ull * (uint64_t)i);
+        if (!game_object(s, SCR_REQUEST + 1)) continue;
+        layout_name(s, nm, sizeof nm);
+        if (strcmp(nm, layout)) continue;
+        *cache = s;
+        return rd8(s + SCR_STATE) == SCR_OPENED ? s : 0;
+    }
+    return 0;
+}
+
 int menu_ui_focus(char *screen, size_t n, uint64_t *node) {
     main_range();
     Focus f = focus_now();

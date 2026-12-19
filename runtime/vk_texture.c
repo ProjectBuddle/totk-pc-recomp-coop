@@ -28,6 +28,7 @@
 #include "vk.h"
 #include "vk_dlaa.h"
 #include "vk_exec.h"
+#include "vk_exec_int.h"   // vk_texture_companion, VK_TEX_COMPANIONS
 #include "platform/platform.h"
 
 typedef struct {
@@ -72,6 +73,9 @@ typedef struct Tex {
     uint64_t use_seq;             // order of the last creation or take-back among all entries
     uint64_t rel_seq;             // while released: use_seq of the newest entry placed before this release; an entry
                                   // with a later use_seq on overlapping storage replaced this one's bytes
+    VkImageCreateInfo ci;         // the creation info, and the companion images made from it (vk_texture_companion)
+    VkTexImage comp[VK_TEX_COMPANIONS];
+    VmaAllocation comp_alloc[VK_TEX_COMPANIONS];
 } Tex;
 
 // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the
@@ -498,6 +502,8 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
     if (fb_usage) ci.usage = usage |= VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     Tex *e = calloc(1, sizeof *e);
     if (!e) rt_fatal("vk: out of memory for a texture");
+    e->ci = ci;
+    e->ci.pNext = NULL;
     e->key = *k;
     e->t = *t;
     e->f = f;
@@ -695,6 +701,8 @@ static void destroy_tex(Tex *e) {
     }
     vk_exec_image_gone(e->pub.image);
     vk_defer_image(e->pub.image, e->alloc);
+    for (int i = 0; i < VK_TEX_COMPANIONS; i++)
+        if (e->comp[i].image) e->comp[i].gone = 1, vk_exec_image_gone(e->comp[i].image), vk_defer_image(e->comp[i].image, e->comp_alloc[i]);
     free(e->snap);
     e->snap = NULL;
     vk_defer_free(e);
@@ -3294,4 +3302,40 @@ void vk_texture_shutdown(void) {
     rel_head = rel_tail = NULL;
     if (sinfo) memset(sinfo, 0, sizeof *sinfo << 20), memset(sepoch, 0, sizeof *sepoch << 20);   // no slot is registered: tokens 0
     unlock();
+}
+
+// A companion image of an entry (vk_exec_int.h): the entry's size, format fmt, one level and layer, memory of its own,
+// made on first use (with cb) in GENERAL and dropped with the entry. *made: 1 when this call made it.
+const VkTexImage *vk_texture_companion(const VkTexImage *img, VkCommandBuffer cb, int slot, VkFormat fmt, int *made) {
+    *made = 0;
+    if (!img || img->gone || slot < 0 || slot >= VK_TEX_COMPANIONS) return NULL;
+    lock();
+    Tex *e = (Tex *)img;   // pub is the first member
+    VkTexImage *ly = &e->comp[slot];
+    VmaAllocation *ly_alloc = &e->comp_alloc[slot];
+    if (!ly->image && e->ci.sType == VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO && cb) {
+        VkImage im = VK_NULL_HANDLE;
+        VmaAllocation al = NULL;
+        VkImageCreateInfo ci = e->ci;
+        ci.format = fmt, ci.pNext = NULL, ci.mipLevels = 1, ci.arrayLayers = 1,
+        ci.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        if (vk_texture_image(&ci, &im, &al) == VK_SUCCESS) {
+            *ly = e->pub;
+            ly->format = ci.format, ly->levels = 1, ly->layers = 1, ly->block_views = 0, ly->alpha_one = 0;
+            ly->image = im, ly->mirrored = 0, ly->gpu_owned = 1, ly->bound = 0, ly->gone = 0;
+            *ly_alloc = al;
+            VkImageMemoryBarrier2 ib = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+                                        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                        .image = im, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+            VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+            vkCmdPipelineBarrier2(cb, &di);
+            *made = 1;
+        }
+    }
+    const VkTexImage *r = ly->image ? ly : NULL;
+    unlock();
+    return r;
 }

@@ -305,6 +305,7 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
 
 // The sequential replay's hooks; a chunk leaves the marches to the scan.
 void vk_contact_pass_begin(VkExec *ex) {
+    vk_xr_contact_pass(ex);   // VR: the aim tracker (vk_xr_contact.c)
     VkExecJob j;
     if (!ex->chunked && vk_contact_plan(ex, 1, &j)) vk_contact_exec(ex, &j);
 }

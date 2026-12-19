@@ -43,6 +43,7 @@
 #include "input.h"
 #include "input_map.h"
 #include "layout.h"
+#include "line_hooks.h"
 #include "gfx.h"
 #include "platform/platform.h"
 #include "ui/menu.h"
@@ -93,6 +94,7 @@ int quicksave_on(void) {
     if (v == seen) return on;
     int was = on, want = cfg_bool("TOTK_QUICKSAVE");
     static int told;
+    want = coop_quicksave_want(want);   // co-op line (coop_quicksave.c): never in co-op
     seen = v, on = RT_V143 && want;
     // The game's addresses below are 1.4.3's: on 1.1.0 and 1.2.1 the setting is refused once, and no call is made
     if (want && !RT_V143 && !told) told = 1, rt_log("quicksave: game 1.4.3 only; quick save and quick load stay off");

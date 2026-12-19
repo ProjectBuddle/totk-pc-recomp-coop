@@ -1721,8 +1721,8 @@ class FontsTest(unittest.TestCase):
 
     def test_all_steps_order(self):
         self.assertEqual([s.id for s in steps.all_steps()],
-                         ['check', 'kit', 'fonts', 'extract', 'lift', 'compile', 'prepare', 'pc_prompts', 'shapes', 'dlss',
-                          'fsr', 'cleanup'])
+                         ['check', 'kit', 'fonts', 'extract', 'lift', 'compile', 'prepare', 'pc_prompts', 'shapes',
+                          'char_models', 'coop_peer', 'dlss', 'fsr', 'vr', 'launcher_entry', 'cleanup'])
 
     def test_extracts_into_the_install_folder(self):
         self.fake_tool()

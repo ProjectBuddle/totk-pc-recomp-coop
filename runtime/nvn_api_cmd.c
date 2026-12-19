@@ -25,6 +25,7 @@
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "platform/platform.h"
+#include "vk_line_hooks.h"
 
 #define CMD_MAGIC MAGIC('C', 'M', 'D', 'B')
 #define COPY_MAGIC 0x59504f43444d43ull     // "CMDCOPY": prefix of a live recording copy
@@ -283,7 +284,11 @@ static void hw_fix(cmd_t *o, size_t bytes) {
 }
 
 // A zeroed payload of one record.
+static __thread cmd_t *last_rec_cmd;   // the command buffer this thread last recorded into (nvn_view_mark)
+__thread int nvn_marks_pending;        // begin markers waiting for this thread's next command (VR: vr_marks.c nvn_view_mark)
 static void *rec(cmd_t *o, uint32_t op, size_t payload) {
+    if (nvn_marks_pending && op != OP_VIEW_MARK) vr_marks_put(o);
+    last_rec_cmd = o;
     uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7);
     uint8_t *p = cmd_alloc(o, sz);
     put_hdr(p, op, sz);
@@ -2105,8 +2110,14 @@ const char *nvn_op_name(uint32_t op) {
         "BIND_VSTREAM", "BIND_VBUF", "BIND_UBO", "BIND_SSBO", "BIND_TEX", "BIND_SAMP", "STENCIL", "POLY_OFFSET", "DRAW",
         "DRAW_IDX", "DISPATCH", "BARRIER", "SET_TEX_POOL", "SET_SAMP_POOL", "COPY_B2T", "COPY_STRIDE", "BLEND_COLOR",
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
-        "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "FENCE_SYNC",
+        "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "FENCE_SYNC", "VIEW_MARK",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";
 }
+
+// The recorder's own steps for vr_marks.c (vk_line_hooks.h): a record of op in o, the last command buffer this
+// thread recorded into, and hw_fix.
+void *nvn_cmd_rec(cmd_t *o, uint32_t op, size_t payload) { return rec(o, op, payload); }
+cmd_t *nvn_cmd_last(void) { return last_rec_cmd; }
+void nvn_cmd_hw_fix(cmd_t *o, size_t bytes) { hw_fix(o, bytes); }
