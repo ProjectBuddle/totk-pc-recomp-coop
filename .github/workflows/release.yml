@@ -41,6 +41,7 @@ jobs:
       - name: Run content guard and installer tests
         run: |
           python3 tools/check_content.py
+          python3 -m pip install -q -r tools/requirements-installer.txt
           python3 tests/installer_test.py -q
 
       - name: Download official upstream v0.5.3 Linux AppImage
@@ -73,6 +74,14 @@ jobs:
       - name: Build ARM astcenc (Linux, sniper sysroot)
         run: |
           git clone --depth 1 --branch "${ASTCENC_TAG}" https://github.com/ARM-software/astc-encoder.git /tmp/astc-encoder
+          python3 -c '
+          from pathlib import Path
+          for p in Path("/tmp/astc-encoder").rglob("*cmake*"):
+              if p.is_file():
+                  p.write_text(p.read_text(encoding="utf-8", errors="replace").replace("-Werror", ""), encoding="utf-8")
+          for p in Path("/tmp/astc-encoder").rglob("CMakeLists.txt"):
+              p.write_text(p.read_text(encoding="utf-8", errors="replace").replace("-Werror", ""), encoding="utf-8")
+          '
           CC="/tmp/upstream-linux/squashfs-root/llvm/bin/clang"
           CXX="/tmp/upstream-linux/squashfs-root/llvm/bin/clang++"
           SYSROOT="/tmp/sniper"
@@ -135,7 +144,13 @@ jobs:
       - name: Build ARM astcenc.exe (Windows, llvm-mingw)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           git clone --depth 1 --branch "${env:ASTCENC_TAG}" https://github.com/ARM-software/astc-encoder.git C:\astc-encoder
+          python -c "from pathlib import Path
+          for pat in ('*cmake*', 'CMakeLists.txt'):
+              for p in Path(r'C:\astc-encoder').rglob(pat):
+                  if p.is_file():
+                      p.write_text(p.read_text(encoding='utf-8', errors='replace').replace('-Werror', ''), encoding='utf-8')"
           $llvmBin = "$env:UPSTREAM_SETUP\llvm\bin"
           $env:PATH = "$llvmBin;$env:UPSTREAM_SETUP\bin;$env:PATH"
           cmake -S C:\astc-encoder -B C:\astc-build -G Ninja -DCMAKE_BUILD_TYPE=Release `
@@ -149,6 +164,7 @@ jobs:
       - name: Build and verify Windows co-op add-on & server packages
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $addonVer = if ("${{ inputs.addon_version }}") { "${{ inputs.addon_version }}" } else { $env:DEFAULT_ADDON_VERSION }
           python tools/make_coop_addon.py `
             --os windows `
@@ -162,6 +178,7 @@ jobs:
       - name: Smoke-test Windows totk-coop-server.exe
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $addonVer = if ("${{ inputs.addon_version }}") { "${{ inputs.addon_version }}" } else { $env:DEFAULT_ADDON_VERSION }
           & "dist\TotK-Recomp-Multiplayer-Server-$addonVer-windows\totk-coop-server.exe" --version
 
