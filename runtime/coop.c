@@ -834,8 +834,9 @@ typedef struct {
     uint8_t ai_req[5][0x60];   // the host's last request per slot (Y lines), pointers replaced on replay
     const char *ai_str[5];     // its variation string (interned: the game keeps the pointer)
     int ai_req_have[5];
-    const char *ai_form_set;   // the form last set on the copy (through the game's setter)
-    int ai_brain_set;          // the brain verb last set on the copy (brain mode), -1 none yet
+    const char *ai_form_set;   // the owner's form last taken here
+    int ai_brain_set;          // the owner's brain verb last taken here (brain mode), -1 none yet
+    double ai_form_off, ai_brain_off;   // since when the copy is in another form / on another brain verb than its owner's (rule_ai_ask)
     const char *ai_form;       // the host's form key (Giant/UFO/Cube...: a Construct's commands are "<form>_<verb>"), interned
     int ai_tr[3], ai_tr_have;  // the host's PrevTransformType, NextTransformType, RequestTransformType (blackboard ints)
 } Mirror;
@@ -3840,6 +3841,9 @@ static void mirror_unbind(Mirror *m) {
     m->local = 0, m->ours = 0, m->spawned_at = 0, m->near_since = 0, m->far_said = 0, m->bound_at = 0;
     memset(&m->body, 0, sizeof m->body), m->body_tried = 0;
     m->life_set = -1, m->defeat_noted = 0, m->hit_at = 0, m->frames = m->moving = 0;
+    m->pin_at = 0, m->pin_said = 0;
+    m->ai_form_set = NULL, m->ai_brain_set = -1, m->ai_held = 0, m->ai_form_off = m->ai_brain_off = 0;
+    for (int k = 0; k < 5; k++) m->ai_done[k] = -2;
 }
 static void mirrors_unbind_all(const char *why) {
     int n = 0;
@@ -5062,7 +5066,6 @@ static void kill_self_tick(double t) {
     again = ok ? t + KILL_SELF_AGAIN_S : -1;
 }
 
-static void ai_follow(Cpu *c, Mirror *m);   // below (TASK-046)
 static void flux_follow_tick(double t);   // below (PROP-005)
 // The other players' hits on enemies this game owns ("H", queued by the network threads in g_hits; TASK-047: on every game, a
 // guest too, for the enemies its player reached first).
@@ -7924,7 +7927,6 @@ static void mirrors_tick(Cpu *c, double t) {
                                             pin_hits(m->local) == m->pin_hits ? " (this kind does not pass it: only its body is held)" : "");
             } else m->pin_at = 0;
             mirror_life(m, t);
-            ai_follow(c, m);   // TASK-046 (TOTK_COOP_AI_SYNC=1)
             continue;
         }
         if (!have_me || d > MIRROR_NEAR_M) {
@@ -8060,19 +8062,32 @@ static void enemy_scan(double t) {
 // read of the code, confirmed live on a Flux Construct: coop-tests 184) has three layers: a brain picks a BrainVerb
 // (u32 bsa+0x58; bsa = [[actor+0x228]+0x158]), a scheduler runs an action sequence for it, and five action slots each run an
 // ActionVerb (Link's verb list; u32 [bsa+0x1f0+slot*8]+0x4c, 0x11c = none). The host sends its enemy's brain verb and slot
-// verbs with each E line; a guest copy with TOTK_COOP_AI_SYNC=1 has its own brain held at 0 (the scheduler then picks
+// verbs with each E line; a copy in slots mode (coop_ai_step) has its own brain held at 0 (the scheduler then picks
 // nothing: main+0xad9844(bsa, 0, force 1)) and is asked for each host slot verb when it changes, through the game's own
 // request (main+0x50ad74(bsa, ActionVerbArgs*, force 1), as the AI nodes ExecuteBSASetActionVerb* do; args as the native
-// example main+0x185d22c). Copying the AI's memory is not possible (process-local pointers, timers); requests are.
+// example main+0x185d22c). Copying the AI's memory is not possible (process-local pointers, timers); requests are. Brain mode (the default) sends less far: the copy takes the owner's brain verb and form, and its own scheduler
+// picks the same kind of action.
 #define BSA_BRAIN_SET 0x7000ad9844ull
 #define BSA_VERB_SET 0x700050ad74ull
 #define FORM_SET 0x700088d524ull     // (bsa+0x1a88, const char **key, 1): the game's form change
 #define FORM_APPLY 0x700088d794ull   // (bsa): the form's brain/action verb attributes
 #define VERB_TRANSFORM 117   // ActionVerb Transform (Flux Constructs)
 #define VERB_NONE 0x11c
+#define BRAIN_VERBS 1024     // above every brain verb: a number past it is no verb
 static uint64_t ai_bsa(uint64_t a) {
     uint64_t comps = 0, bsa = 0;
     return rd(a + 0x228, &comps, 8) && comps && rd(comps + 0x158, &bsa, 8) ? bsa : 0;
+}
+// The form key an AI is in ([bsa+0x2628], a string), "" when it can't be read. A Horriblin's are Creeping, Hanging and
+// HangingUpsideDown, with the game's own default (cReservedDefaultFormChangeKey) for on its feet: the FormChangeActionSeqContainers
+// of its BSA/SchedulerParam. So the form is also whether it clings, and its copy gets the ceiling's actions with it.
+static void ai_form_key(uint64_t bsa, char out[48]) {
+    uint64_t kp = 0;
+    char tmp[48];
+    out[0] = 0;
+    if (!rd(bsa + 0x2628, &kp, 8) || !kp || !rd(kp, tmp, sizeof tmp)) return;
+    tmp[47] = 0;
+    if (rule_ai_key(tmp)) memcpy(out, tmp, 48);
 }
 static int ai_state(uint64_t a, int *brain, int verb[5]) {
     uint64_t bsa = ai_bsa(a);
@@ -8089,14 +8104,11 @@ static int ai_sync_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = cfg_get("TOTK_COOP_AI_SYNC");
-        on = e && *e == '1';
-        if (on) rt_log("coop: AI sync on (TOTK_COOP_AI_SYNC=1): enemy copies do what the host's enemies do");
+        on = !(e && *e == '0');
+        rt_log("coop: AI sync %s", on ? "on: another player's enemies here do what their owner's do (TOTK_COOP_AI_SYNC=0 turns it off)"
+                                      : "off (TOTK_COOP_AI_SYNC=0): each game's enemies choose for themselves");
     }
     return on;
-}
-// Guest, the game thread, per enemy copy (under g_lock).
-static void ai_follow(Cpu *c, Mirror *m) {   // the replay moved into the copy's own AI step (coop_ai_step)
-    (void)c, (void)m;
 }
 
 // An int of an actor's AI blackboard by name: bb = [[[actor+0x228]+0]+0x10], ints: count u32 [bb+0x98], names char*[] at
@@ -8162,17 +8174,9 @@ static size_t ai_request_lines(uint64_t a, char *out, size_t cap) {
         static const char *const tr_names[3] = {"PrevTransformType", "NextTransformType", "RequestTransformType"};
         int tr[3] = {-9, -9, -9};
         for (int q = 0; q < 3; q++) ai_bb_int(a, tr_names[q], &tr[q]);
-        char key[48] = "-";
-        uint64_t kp = 0;
-        if (rd(bsa + 0x2628, &kp, 8) && kp) {
-            char tmp[48] = "";
-            if (rd(kp, tmp, sizeof tmp - 1)) {
-                tmp[47] = 0;
-                int ok = tmp[0] != 0;
-                for (int q = 0; tmp[q]; q++) ok &= tmp[q] > 32 && tmp[q] < 127;
-                if (ok) snprintf(key, sizeof key, "%s", tmp);
-            }
-        }
+        char key[48];
+        ai_form_key(bsa, key);
+        if (!key[0]) snprintf(key, sizeof key, "-");
         static struct { uint64_t a; int tr[3]; char key[48]; double at; } zs[64];
         static int zn;
         int z = 0;
@@ -8223,7 +8227,8 @@ static void ai_form_line(const char *line) {
     char key[48];
     int tr[3];
     if (sscanf(line, "Z %llx %47s %d %d %d", &id, key, &tr[0], &tr[1], &tr[2]) != 5) return;
-    const char *k = strcmp(key, "-") ? ai_intern(key) : NULL;
+    for (int q = 0; q < 3; q++) if (tr[q] < -9 || tr[q] > 63) return;   // no transform type
+    const char *k = strcmp(key, "-") && rule_ai_key(key) ? ai_intern(key) : NULL;
     plat_mutex_lock(&g_lock);
     for (int i = 0; i < g_nmirror; i++)
         if (g_mirror[i].host_id == id) {
@@ -8233,30 +8238,49 @@ static void ai_form_line(const char *line) {
     plat_mutex_unlock(&g_lock);
 }
 
-// The copy's own AI step (coop_hooks.c host_ai_step, main+0x43c7d4, x0 = its BSA): with TOTK_COOP_AI_SYNC=1, a copy of the
-// host's enemy first takes the host's form key and transform ints, has its own brain held at none, and is asked for each
-// host slot request not yet replayed: here, inside its own AI step, as the game's own nodes ask (from the frame hook the
+// The copy's own AI step (coop_hooks.c host_ai_step, main+0x43c7d4, x0 = its BSA): unless TOTK_COOP_AI_SYNC=0, a copy of
+// another game's enemy takes its owner's form key, transform ints and brain verb, and its own brain picks the actions for them.
+// With TOTK_COOP_AI_MODE=slots (a test switch: it crashed Flux Construct copies) its brain is held at none and it is asked for
+// each of the owner's slot requests. Here, inside its own AI step, as the game's own nodes ask (from the frame hook the
 // requests raced its AI tick: the copy's Transform crashed the guest, ai46a/ai46b, a freed node).
+// A boss is fought locally in every game (boss_local), so its copy's AI is left alone: a Flux Construct's Transform is what crashed.
 
 void coop_ai_step(Cpu *c, uint64_t bsa) {
     if (!g_role || !ai_sync_on()) return;   // TASK-047: any game's copies (a mirror's local), not only a guest's
     uint64_t actor = 0;
     if (!rd(bsa + 0x18, &actor, 8) || !actor) return;
     struct { int slot, verb; uint8_t raw[0x60]; const char *str; } todo[5];
-    int ntodo = 0, have_tr = 0, tr[3], held_said = 0, host_brain = 0, transforming = 0;
-    const char *form = NULL, *form_set = NULL;
-    int brain_set = -1;
-    char name[48] = "";
+    int ntodo = 0, have_tr = 0, tr[3], held_said = 0, host_brain = 0, transforming = 0, ask_form = 0, ask_brain = 0;
+    const char *form = NULL;
+    char name[48] = "", key[48];
+    uint32_t brain = 0;
+    static int brain_mode = -1;   // brain mode: copies run their own brain on the owner's brain verb, no slot requests (the per-form
+    if (brain_mode < 0) {         // action sequences then ask for the actions themselves)
+        const char *e = getenv("TOTK_COOP_AI_MODE");
+        brain_mode = !(e && !strcmp(e, "slots"));
+        if (!brain_mode) rt_log("coop: AI sync: slots mode (TOTK_COOP_AI_MODE): copies are asked for each of the owner's actions");
+    }
+    ai_form_key(bsa, key);
+    if (!rd(bsa + 0x58, &brain, 4)) return;
+    double t = now_s();
     plat_mutex_lock(&g_lock);
     Mirror *m = NULL;
     for (int i = 0; i < g_nmirror && !m; i++)
         if (g_mirror[i].local == actor && g_mirror[i].ai_have) m = &g_mirror[i];
+    if (m && (boss_local(m->name) || t - m->seen > 3 || m->host_life == 0)) m = NULL;   // mirrors_tick lets it be too; a beaten one dies its own way
     if (m) {
         snprintf(name, sizeof name, "%s", m->name);
-        form = m->ai_form, form_set = m->ai_form_set, brain_set = m->ai_brain_set, have_tr = m->ai_tr_have, memcpy(tr, m->ai_tr, sizeof tr);
+        form = m->ai_form, have_tr = m->ai_tr_have, memcpy(tr, m->ai_tr, sizeof tr);
         held_said = m->ai_held, m->ai_held = 1;
         host_brain = m->ai_brain, transforming = m->ai_verb[0] == VERB_TRANSFORM;
-        for (int i = 0; i < 5; i++) {
+        ask_form = form && key[0] && rule_ai_ask(!strcmp(form, key), form != m->ai_form_set, &m->ai_form_off, t);
+        if (form) m->ai_form_set = form;
+        // In slots mode the copy's brain is only let run for a Transform (below)
+        if ((brain_mode || transforming) && host_brain >= 0 && host_brain < BRAIN_VERBS) {
+            ask_brain = rule_ai_ask(brain == (uint32_t)host_brain, host_brain != m->ai_brain_set, &m->ai_brain_off, t);
+            m->ai_brain_set = host_brain;
+        }
+        for (int i = 0; i < 5 && !brain_mode; i++) {
             int v = m->ai_verb[i];
             uint32_t rv = 0;
             if (v <= 0 || v == VERB_NONE || v == m->ai_done[i] || !m->ai_req_have[i]) continue;
@@ -8270,7 +8294,7 @@ void coop_ai_step(Cpu *c, uint64_t bsa) {
     }
     plat_mutex_unlock(&g_lock);
     if (!m) return;
-    if (form && form != form_set) {
+    if (ask_form) {
         // The form through the game's own setter (Fable static read, TASK-046 notes): 0x88d524(bsa+0x1a88, &key, 1) sets the key
         // (+0x2628, compared by pointer with the default literal, then by content: our interned string is fine), the
         // form-changed flag and each brain verb's per-form ActionSeq container; 0x88d794(bsa) applies the form's verb
@@ -8282,11 +8306,8 @@ void coop_ai_step(Cpu *c, uint64_t bsa) {
         rt_call(c, FORM_APPLY, 1, bsa);
         uint32_t f24 = 0;
         if (rd(bsa + 0x24, &f24, 4)) f24 |= 0x4000, wr(bsa + 0x24, &f24, 4);
-        plat_mutex_lock(&g_lock);
-        for (int i = 0; i < g_nmirror; i++)
-            if (g_mirror[i].local == actor) g_mirror[i].ai_form_set = form;
-        plat_mutex_unlock(&g_lock);
-        rt_log("coop: AI sync: %s %#llx: form %s (the game's form change)", name, (unsigned long long)actor, form);
+        static unsigned said;
+        if (said++ < 60) rt_log("coop: AI sync: %s %#llx: form %s, was %s (the game's form change)", name, (unsigned long long)actor, form, key);
     }
     if (have_tr) {
         static const char *const tr_names[3] = {"PrevTransformType", "NextTransformType", "RequestTransformType"};
@@ -8296,31 +8317,20 @@ void coop_ai_step(Cpu *c, uint64_t bsa) {
             if (at && cur != tr[q] && tr[q] != -9) wr(at, &tr[q], 4);
         }
     }
-    uint32_t brain = 0;
-    static int brain_mode = -1;   // TOTK_COOP_AI_MODE=brain: copies only run their own brain on the host's brain verb (no slot
-    if (brain_mode < 0) {         // requests: asked for directly, any real Flux Construct command crashed the copy, ai46a..e)
-        const char *e = getenv("TOTK_COOP_AI_MODE");   // default brain (Fable: the per-form actionseqs then ask for the
-        brain_mode = !(e && !strcmp(e, "slots"));       // actions themselves); "slots" = replay the host's slot requests
-        if (brain_mode) rt_log("coop: AI sync: brain mode: copies run their own brain on the host's brain verb, no slot requests");
-    }
     if (brain_mode || transforming) {
         // Transform (verb 117) asked for directly crashed the copy every time (ai46a/b/d: the AINB node update on a null
         // child, x30 main+0x1ddc, also from inside its own AI step). So while the host's enemy transforms, the copy runs
         // its own brain on the host's brain verb with the host's transform ints set above: its brain asks for Transform
         // itself (ToArms/Hide run the container Zonau_BlockMaster_Transform). Held at none again once slot 0 moves on.
-        if (host_brain >= 0 && host_brain != brain_set) {   // on change only (0xad9844 applies at once)
+        if (ask_brain) {
             rt_call(c, BSA_BRAIN_SET, 3, bsa, (uint64_t)(uint32_t)host_brain, (uint64_t)1);
-            plat_mutex_lock(&g_lock);
-            for (int i = 0; i < g_nmirror; i++)
-                if (g_mirror[i].local == actor) g_mirror[i].ai_brain_set = host_brain;
-            plat_mutex_unlock(&g_lock);
             static int said;
-            if (said++ < 40) rt_log("coop: AI sync: %s %#llx: its own brain on the host's (verb %d)",
-                                    name, (unsigned long long)actor, host_brain);
+            if (said++ < 40) rt_log("coop: AI sync: %s %#llx: its own brain on the owner's (verb %d, was %u)",
+                                    name, (unsigned long long)actor, host_brain, brain);
         }
         return;
     }
-    if (rd(bsa + 0x58, &brain, 4) && brain != 0) {
+    if (brain != 0) {
         rt_call(c, BSA_BRAIN_SET, 3, bsa, (uint64_t)0, (uint64_t)1);
         if (!held_said) rt_log("coop: AI sync: %s %#llx: its own brain (verb %u) held at none: it follows the host's actions", name,
                                (unsigned long long)actor, brain);

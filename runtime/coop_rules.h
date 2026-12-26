@@ -64,3 +64,23 @@ static inline int rule_piece_due(PieceWatch *w, double t, ActorRef *out) {
     }
     return 0;
 }
+
+// ---- another player's enemy follows its owner's AI (coop.c coop_ai_step)
+// A form key off the line or out of the game: a plain word, nothing else is handed to the game.
+static inline int rule_ai_key(const char *s) {
+    size_t n = 0;
+    for (; s[n]; n++)
+        if (n > 46 || !((s[n] >= 'a' && s[n] <= 'z') || (s[n] >= 'A' && s[n] <= 'Z') || (s[n] >= '0' && s[n] <= '9') || s[n] == '_')) return 0;
+    return n > 0;
+}
+// Is the copy asked for its owner's form or brain verb now? same: it is there already; fresh: the owner's just changed. A copy that
+// left it by itself is asked again only after AI_DRIFT_S: it may have finished an attack a moment before its owner, and asking at
+// once would start a second one.
+#define AI_DRIFT_S 1.0
+static inline int rule_ai_ask(int same, int fresh, double *off_since, double t) {
+    if (same) { *off_since = 0; return 0; }
+    if (!fresh && !*off_since) *off_since = t;
+    if (!fresh && t - *off_since < AI_DRIFT_S) return 0;
+    *off_since = 0;
+    return 1;
+}

@@ -106,6 +106,7 @@ static const char *const known[] = {
     "CONSOLE",
     "CONTACT_DEBUG",
     "CONTACT_SHADOWS",
+    "COOP_AI_SYNC",
     "COOP_BATTERY_MODE",
     "COOP_CHARACTER",
     "COOP_CUTSCENE_SKIP",
@@ -622,6 +623,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"ASSUME_FOCUS", "display"},
     {"COOP_CHARACTER", "game modifications"},
     {"COOP_CUTSCENE_SYNC", "game modifications"},
+    {"COOP_AI_SYNC", "game modifications"},
     {"COOP_CUTSCENE_SKIP", "game modifications"},
     {"COOP_MENU_TIMEOUT", "game modifications"},
     {"COOP_BATTERY_MODE", "game modifications"},
@@ -973,6 +975,7 @@ static const CfgMeta metas[] = {
     {"COOP_CHARACTER", "link", "link|zelda|zelda_dress|riju|tulin|purah|teba|yona|mineru", LIVE},   // char_model.c (the game draws it), coop_player.c my_char
     {"COOP_CUTSCENE_SYNC", "1", "0|1", LIVE},         // coop_cutscene.c: cutscene sync, protection and skip coordination
     {"COOP_CUTSCENE_SKIP", "vote", "vote|host|anyone", LIVE},   // coop_cutscene.c: cutscene skip policy
+    {"COOP_AI_SYNC", "1", "0|1", RESTART},         // coop.c: another player's enemies do what their owner's do
     {"COOP_MENU_TIMEOUT", "5.0", "0..600", LIVE},     // coop_menus.c: seconds without input until a menu closes, 0 never
     {"COOP_BATTERY_MODE", "player", "player|shared", LIVE},     // coop_peer.inc: per-player vs shared party Zonai battery pool
     {"COOP_ULTRAHAND_BEAM", "1", "0|1", LIVE},        // ui/coop_menu.cpp: draw remote players' Ultrahand tether beam

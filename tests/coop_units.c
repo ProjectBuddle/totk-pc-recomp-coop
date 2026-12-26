@@ -327,7 +327,27 @@ static void math_body_follows(void) {   // found hanging, put standing elsewhere
         }
 }
 
+// ---- another player's enemy follows its owner's AI (coop_rules.h)
+static void ai_keys(void) {
+    CHECK(rule_ai_key("HangingUpsideDown") && rule_ai_key("cReservedDefaultFormChangeKey"));
+    CHECK(!rule_ai_key("") && !rule_ai_key("-") && !rule_ai_key("a b") && !rule_ai_key("a%s") && !rule_ai_key("\xff"));
+    CHECK(rule_ai_key("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstu") && !rule_ai_key("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv"));
+}
+static void ai_asked_once(void) {
+    double off = 0;
+    CHECK(rule_ai_ask(0, 1, &off, 10));               // the owner's changed: at once
+    CHECK(!rule_ai_ask(1, 0, &off, 10.1));            // there
+    CHECK(!rule_ai_ask(1, 1, &off, 10.2));            // changed to what it does already: left alone
+    CHECK(!rule_ai_ask(0, 0, &off, 11));              // done a little before its owner: no second attack
+    CHECK(!rule_ai_ask(0, 0, &off, 11.9));
+    CHECK(!rule_ai_ask(1, 0, &off, 11.95) && !rule_ai_ask(0, 0, &off, 12.1));   // back in between: the wait starts again
+    CHECK(rule_ai_ask(0, 0, &off, 13.2));             // off on its own for a second: asked again
+    CHECK(!rule_ai_ask(0, 0, &off, 13.3));            // and not every frame
+    CHECK(rule_ai_ask(0, 1, &off, 13.4));
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+    {"ai_keys", ai_keys}, {"ai_asked_once", ai_asked_once},
     {"math_quat_round_trip", math_quat_round_trip}, {"math_rot_between", math_rot_between},
     {"math_body_in_own_frame", math_body_in_own_frame}, {"math_body_follows", math_body_follows},
     {"gear_placed_is_everyones", gear_placed_is_everyones}, {"gear_not_a_world_thing", gear_not_a_world_thing},
