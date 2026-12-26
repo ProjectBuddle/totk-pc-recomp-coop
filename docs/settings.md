@@ -105,6 +105,15 @@ Many rows below are developer tools that only act together with another setting 
 | `test_pad_stall` | `<ms>,<s>` makes one update of the `test_pad` gamepad take ms milliseconds every s seconds, as SDL's device detection does when a controller connects or drops. | Only with `test_pad`; checks that no frame waits for a slow SDL gamepad call. | Caution |
 | `test_prepare_shaders` | `1` translates every recorded shader on all usable CPUs during start. | Start takes longer and fills the shader cache folder; the CPU is fully used while it runs. | Caution |
 
+## Co-op
+
+Read only in a co-op session (`TOTK_COOP`, game 1.4.3); a build without the co-op files ignores them.
+
+| Setting | What it does | Effect of changing it | Safety |
+| --- | --- | --- | --- |
+| `coop_cutscene_sync` (default `1`) | Protects this game's Link during cutscenes and events, tells the others which cutscene or pre-rendered video this player watches, and lets everyone watching the same video skip it together. | `0` turns all of it off for this player: no protection, and the others neither wait for nor see this player's video. | Safe |
+| `coop_cutscene_skip` (default `vote`) | How a pre-rendered video several players watch is skipped: `vote` when everyone watching it pressed +, `host` when the session's host does, `anyone` at the first +. | Only for videos (`Event/Movie`), never for a cutscene the game draws itself, and not for the Blood Moon's. | Safe |
+
 ## Input
 
 | Setting | What it does | Effect of changing it | Safety |

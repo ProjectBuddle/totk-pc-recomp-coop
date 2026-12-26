@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration and stress tests for Protocol v10 coop_relay.c / totk-coop-server.
+"""Integration and stress tests for Protocol v11 coop_relay.c / totk-coop-server.
 
 Builds totk-coop-server into a temporary directory and exercises real TCP sockets
 across 4-player sessions: catch-up snapshots (G..G!), trigger cache & disconnect
@@ -71,7 +71,7 @@ class Client:
                     return l
         raise AssertionError(f'timed out waiting for line; seen={self.lines[-12:]}')
 
-    def handshake(self, proto: int = 10) -> int:
+    def handshake(self, proto: int = 11) -> int:
         self.send(f'~proto {proto}')
         line = self.wait_for(lambda l: l.startswith('I '))
         m = re.match(r'^I (\d+) ', line)
@@ -103,7 +103,7 @@ class CoopProtocolTest(unittest.TestCase):
             text=True,
         )
         ver = subprocess.run([str(cls.bin), '--version'], check=True, capture_output=True, text=True).stdout
-        assert 'version 10' in ver, f'expected protocol v10, got: {ver}'
+        assert 'version 11' in ver, f'expected protocol v11, got: {ver}'
 
     @classmethod
     def tearDownClass(cls):
@@ -200,8 +200,8 @@ class CoopProtocolTest(unittest.TestCase):
         c = Client(port)
         self.addCleanup(c.close)
         with self.assertRaises(RuntimeError) as ctx:
-            c.handshake(proto=9)
-        self.assertIn('X version 10', str(ctx.exception))
+            c.handshake(proto=10)
+        self.assertIn('X version 11', str(ctx.exception))
 
     def test_03_cutscene_vote_skip_and_routing(self):
         port, _ = self.start_server()
@@ -216,6 +216,14 @@ class CoopProtocolTest(unittest.TestCase):
         c1.send('e s 1 deadbeef 1 Dm_OP_0035')
         c2.wait_for(lambda l: l == 'e s 1 deadbeef 1 Dm_OP_0035')
         c3.wait_for(lambda l: l == 'e s 1 deadbeef 1 Dm_OP_0035')
+
+        # who watches which pre-rendered video, and where it is: to everyone, wherever they are
+        c1.send('B 1 MainField')
+        c2.send('B 2 MinusField')
+        for line in ('e m 1 Dm_ZE_0004_PreRender.webm 1250 1', 'e m 1 Dm_ZE_0004_PreRender.webm 0 0'):
+            c1.send(line)
+            c2.wait_for(lambda l: l == line)
+            c3.wait_for(lambda l: l == line)
 
         c2.send('e v 2 deadbeef 1')
         c1.wait_for(lambda l: l == 'e v 2 deadbeef 1')
@@ -283,7 +291,9 @@ class CoopProtocolTest(unittest.TestCase):
         c2.wait_for(lambda l: l == 'G!')
         c1.send('e s 1 deadbeef 1 Dm_OP_0035')
         c2.wait_for(lambda l: l == 'e s 1 deadbeef 1 Dm_OP_0035')
-        c1.close()
+        c1.send('e m 1 Dm_ZE_0004_PreRender.webm 0 1')
+        c2.wait_for(lambda l: l == 'e m 1 Dm_ZE_0004_PreRender.webm 0 1')
+        c1.close()   # "e t <id> 0" ends its event and its video (coop_cutscene.c)
         c2.wait_for(lambda l: l == 'e t 1 0')
 
 

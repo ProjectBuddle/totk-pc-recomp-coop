@@ -117,6 +117,10 @@ typedef enum {
     UI_MENU_COOP_BATTERY_MODE, UI_MENU_COOP_BATTERY_MODE_DESC,
     UI_MENU_COOP_BATTERY_PLAYER, UI_MENU_COOP_BATTERY_SHARED,
     UI_MENU_COOP_ULTRAHAND_BEAM, UI_MENU_COOP_ULTRAHAND_BEAM_DESC,
+    // co-op, on the picture: skipping a pre-rendered video together (ui/coop_menu.cpp coop_cutscene_hud_draw)
+    UI_COOP_VIDEO_VOTES,         // printf: votes, players watching (int, int)
+    UI_COOP_VIDEO_VOTE, UI_COOP_VIDEO_UNVOTE, UI_COOP_VIDEO_HOST, UI_COOP_VIDEO_WAIT_HOST, UI_COOP_VIDEO_ANYONE,
+    UI_COOP_SCENE_REMOTE,        // printf: the player's number (int)
     UI_MENU_TAB_VR,   // the VR tab
     UI_MENU_VR_CAM_HEIGHT, UI_MENU_VR_CAM_HEIGHT_DESC, UI_MENU_VR_HEAD_AIM, UI_MENU_VR_HEAD_AIM_DESC,
 

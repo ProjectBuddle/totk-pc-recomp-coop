@@ -113,17 +113,21 @@ int coop_cutscene_protected(void);          // 1 while local Link is in an activ
 int coop_cutscene_peer_in_event(int id);    // 1 while remote peer id is in an active cutscene (enemies de-aggro)
 int coop_cutscene_pending_or_active(void);  // 1 while cutscene sync is active/pending (gates progress_busy)
 typedef struct {
-    int active;            // 1 local player is in a shared cutscene with >= 2 participants
-    int votes;             // number of skip votes cast for this cutscene
-    int participants;      // number of players in this cutscene
+    int active;            // 1 local player watches a pre-rendered video with >= 2 participants
+    int votes;             // number of skip votes cast for this video
+    int participants;      // number of players watching this same video
     int local_voted;       // 1 if local player voted to skip
     int skip_policy;       // 0 vote, 1 host, 2 anyone
     int is_ref;            // 1 if local player is host/ref
     int remote_active;     // 1 if a remote peer is in a shared cutscene while local is not
     int remote_pid;        // peer id in that remote shared cutscene
-    char flow[64];         // active or remote shared cutscene flow name
+    char flow[64];         // the video's file name, or the remote shared cutscene's flow name
 } CoopCutsceneHud;
 int coop_cutscene_hud_state(CoopCutsceneHud *out);
+int coop_movie_name_ok(const char *name);   // a movie's file name another player may name (letters, digits, _ -, ".webm")
+int coop_cutscene_peer_video(int id, char name[64], int64_t *pts_ms, uint64_t *since_ms);
+                                            // 1 while player id watches a pre-rendered video: its file name, where it is
+                                            // now, and when (plat_now_ms) this game first heard of it
 
 // ---- Physics v2 pose/carrier/Ultrahand helpers (coop_phys2.inc, in coop.c)
 int coop_p2_pose_get(uint64_t key, float p[3], float q[4], float v[3]);

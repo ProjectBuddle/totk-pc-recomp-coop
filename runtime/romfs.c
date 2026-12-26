@@ -2005,6 +2005,7 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
             *out = ROMFS_HANDLE_BASE + j;
             plat_mutex_unlock(&lock);
             open_note(p, ov);
+            movie_note_path(p);   // ov_movie.c: which movie the next decoder plays
             return 0;
         }
     plat_mutex_unlock(&lock);

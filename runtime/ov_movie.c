@@ -73,6 +73,11 @@ typedef struct {
     unsigned owed;                           // events to signal on the next guest thread (bit per MOVIE_EV_*)
     uint64_t t0;                             // host time of the first frame handed over (pacing)
     int64_t pts0;                            // its presentation time (us)
+    char name[64];                           // the movie file this decoder plays (movie_note_path), "" unknown
+    int playing;                             // a frame was handed over since the last start, and no end of stream yet
+    int64_t last_pts;                        // presentation time of the last frame handed over (us)
+    uint64_t last_out;                       // when (g_clock, ns)
+    uint32_t play_seq;                       // which decoder began to play last (g_play_seq)
     MovieFit *fit;                           // picture shrunk inside the frame; NULL = the shapes agree, copy
     MovieStats st;
     PlatMutex mu;
@@ -90,6 +95,10 @@ static uint64_t g_last_out_ns;                  // when a movie last handed the 
 static volatile int32_t g_count;                // live host decoders: movie_tick returns at once when 0
 static PlatMutex g_lock = PLAT_MUTEX_INIT;        // lock order: g_lock, then Movie.mu
 static uint64_t (*g_clock)(void) = kern_now_ns;
+static uint32_t g_play_seq;                      // counts the decoders' starts of playing
+// The last movie file opened and not yet taken by a decoder (movie_note_path), and the last one a decoder took.
+static PlatMutex g_note_lock = PLAT_MUTEX_INIT;   // a leaf: nothing is locked or called under it
+static char g_note_new[64], g_note_last[64];
 static int g_pace = -1;
 
 void movie_set_clock(uint64_t (*clock)(void)) { g_clock = clock ? clock : kern_now_ns; }
@@ -376,6 +385,42 @@ void movie_fit_apply(const MovieFit *f, const uint8_t *const plane[3], const int
                   f->cx.n ? &f->cx : NULL, f->cy.n ? &f->cy : NULL, f->pw / 2, f->ph / 2);
 }
 
+// ---- which movie plays (co-op: coop_cutscene.c; nothing else reads it)
+#define MOVIE_DIR "Event/Movie/"
+#define MOVIE_STALL_NS 3000000000ull   // no frame handed over for so long: it does not play (a game that let go without a stop)
+#define MOVIE_AHEAD_US 1000000         // how far the clock may run ahead of the last frame handed over
+
+// romfs.c romfs_open: a file was opened (rel: its RomFS path). The game opens a movie, reads its header (the picture size
+// Configure needs) and only then configures the decoder, so the newest movie opened when a decoder is configured is the
+// one it plays (movie_take_name). Opening alone says nothing: "playing" is the decoder's own state.
+void movie_note_path(const char *rel) {
+    if (!rel || strncmp(rel, MOVIE_DIR, sizeof MOVIE_DIR - 1)) return;
+    const char *base = rel + sizeof MOVIE_DIR - 1;
+    size_t n = strlen(base);
+    if (strchr(base, '/') || n < 6 || n >= sizeof g_note_new || strcmp(base + n - 5, ".webm")) return;
+    plat_mutex_lock(&g_note_lock);
+    memcpy(g_note_new, base, n + 1);
+    plat_mutex_unlock(&g_note_lock);
+}
+// The name for the decoder being configured: the movie opened since the last one was taken; without a new one the decoder
+// keeps its own (configured again), else the last one taken plays again (a file kept open).
+static void movie_take_name(char name[64]) {
+    plat_mutex_lock(&g_note_lock);
+    if (g_note_new[0]) {
+        memcpy(g_note_last, g_note_new, sizeof g_note_last);
+        g_note_new[0] = 0;
+        memcpy(name, g_note_last, sizeof g_note_last);
+    } else if (!name[0]) memcpy(name, g_note_last, sizeof g_note_last);
+    plat_mutex_unlock(&g_note_lock);
+}
+// The calls around a frame handed to the game (m->mu held)
+static void note_handed(Movie *m, const Ready *d, uint64_t now) {
+    if (d->flags & MOVIE_FLAG_EOS) { m->playing = 0; return; }
+    if (!m->playing) m->playing = 1, m->play_seq = __atomic_add_fetch(&g_play_seq, 1, __ATOMIC_RELAXED);
+    m->last_pts = d->time;
+    m->last_out = now;
+}
+
 static int free_out(const Movie *m) {
     for (int i = 0; i < OUT_BUFS; i++)
         if (!m->out_held[i]) return i;
@@ -520,6 +565,7 @@ static void reset_queues(Movie *m) {
     m->npending = m->nready = m->ndecoded = 0;
     m->eos_in = 0;
     m->t0 = 0;
+    m->playing = 0;
 }
 static void release_codec(Movie *m) {   // m->mu held, worker quiesced
     if (m->vpx_live) {
@@ -551,7 +597,7 @@ static uint64_t due_at(const Movie *m, const Ready *d) {
 static void release_due(Movie *m, uint64_t now) {
     if (!m->ndecoded) return;
     if (!pace_on()) {
-        for (int i = 0; i < m->ndecoded; i++) m->ready[m->nready++] = m->decoded[i];
+        for (int i = 0; i < m->ndecoded; i++) note_handed(m, &m->decoded[i], now), m->ready[m->nready++] = m->decoded[i];
         m->st.handed += m->ndecoded;
         m->ndecoded = 0;
         m->owed |= 1u << MOVIE_EV_OUTPUT;
@@ -577,6 +623,7 @@ static void release_due(Movie *m, uint64_t now) {
     }
     memmove(m->decoded, m->decoded + 1, (size_t)--m->ndecoded * sizeof *m->decoded);
     m->ready[m->nready++] = d;
+    note_handed(m, &d, now);
     m->st.handed++;
     m->owed |= 1u << MOVIE_EV_OUTPUT;
     __atomic_store_n(&g_last_out_ns, kern_now_ns(), __ATOMIC_RELAXED);
@@ -586,6 +633,35 @@ static void release_due(Movie *m, uint64_t now) {
 int movie_playing(void) {
     uint64_t t = __atomic_load_n(&g_last_out_ns, __ATOMIC_RELAXED);
     return t && kern_now_ns() - t < 500000000ull;
+}
+// The movie that plays now: 1 with its file name (Event/Movie/<name>, "" when it is not known) and how far it is, 0 when
+// none does. Unlike movie_playing it turns with the decoder: on with the first frame handed over, off with the end of the
+// stream, a stop, a flush or the decoder's end. With several playing, the one that began last. Any thread.
+int movie_active_info(char name[64], int64_t *pts_ms) {
+    name[0] = 0;
+    *pts_ms = 0;
+    if (!g_count) return 0;
+    uint64_t now = g_clock();
+    uint32_t best = 0;
+    int found = 0;
+    plat_mutex_lock_shared(&g_lock);
+    for (int i = 0; i < MAX_MOVIES; i++) {
+        Movie *m = g_movies[i];
+        if (!m) continue;
+        plat_mutex_lock(&m->mu);
+        if (m->started && m->playing && (now < m->last_out || now - m->last_out < MOVIE_STALL_NS) &&
+            (!found || (int32_t)(m->play_seq - best) > 0)) {
+            // pts0 is in us, t0 and the clock in ns. Without pacing there is no t0: the last frame's own time.
+            int64_t us = m->t0 && now >= m->t0 ? m->pts0 + (int64_t)((now - m->t0) / 1000) : m->last_pts;
+            if (us > m->last_pts + MOVIE_AHEAD_US) us = m->last_pts + MOVIE_AHEAD_US;   // the game holds the picture
+            found = 1, best = m->play_seq;
+            memcpy(name, m->name, sizeof m->name);
+            *pts_ms = us / 1000;
+        }
+        plat_mutex_unlock(&m->mu);
+    }
+    plat_mutex_unlock_shared(&g_lock);
+    return found;
 }
 void movie_tick(Cpu *c) {
     if (!g_count) return;
@@ -728,6 +804,7 @@ static void ov_configure(Cpu *c) {
     for (int i = 0; i < OUT_BUFS; i++)
         if (!(m->out[i] = malloc((size_t)frame_bytes(m)))) rt_fatal("movie: output buffers");
     reset_queues(m);
+    movie_take_name(m->name);
     m->format_sent = 0;
     m->configured = 1;
     m->last_error = 0;

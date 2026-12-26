@@ -108,24 +108,22 @@ static void coop_ultrahand_draw(uint32_t width, uint32_t height, float scale, co
     }
 }
 
-// Draw cutscene skip vote HUD pill when multiple players share a story cutscene (or a peer is in one).
+// The pill of a pre-rendered video several players watch: skipping it together (never an in-engine cutscene). Also a line
+// while another player is in a story cutscene.
 static void coop_cutscene_hud_draw(uint32_t width, uint32_t height, float scale, const CoopCutsceneHudUi *cs) {
     if (!cs->active && !cs->remote_active) return;
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     ImFont *font = ImGui::GetFont();
     float W = (float)width, H = (float)height, fs = ImGui::GetFontSize() * 0.9f;
-    char msg[160];
+    char msg[256];
     if (cs->active) {
-        if (cs->skip_policy == 0)
-            snprintf(msg, sizeof msg, "Cutscene Skip: %d/%d ready  %s", cs->votes, cs->participants,
-                     cs->local_voted ? "(voted — press + to cancel)" : "(press + to vote skip)");
-        else if (cs->skip_policy == 1)
-            snprintf(msg, sizeof msg, "Cutscene Skip: %s (%d/%d requested)",
-                     cs->is_ref ? "Host — press + to skip for all" : "Waiting for host", cs->votes, cs->participants);
-        else
-            snprintf(msg, sizeof msg, "Shared Cutscene (%d players) — press + to skip for all", cs->participants);
+        int k = snprintf(msg, sizeof msg, menu_text(UI_COOP_VIDEO_VOTES), cs->votes, cs->participants);
+        UiTextId what = cs->skip_policy == 0 ? (cs->local_voted ? UI_COOP_VIDEO_UNVOTE : UI_COOP_VIDEO_VOTE)
+                        : cs->skip_policy == 2 ? UI_COOP_VIDEO_ANYONE
+                        : cs->is_ref ? UI_COOP_VIDEO_HOST : UI_COOP_VIDEO_WAIT_HOST;
+        if (k > 0 && (size_t)k < sizeof msg) snprintf(msg + k, sizeof msg - (size_t)k, "  (%s)", menu_text(what));
     } else {
-        snprintf(msg, sizeof msg, "Story cutscene active (Player %d)", cs->remote_pid);
+        snprintf(msg, sizeof msg, menu_text(UI_COOP_SCENE_REMOTE), cs->remote_pid);
     }
     ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, msg);
     float pad_x = 12 * scale, pad_y = 7 * scale;

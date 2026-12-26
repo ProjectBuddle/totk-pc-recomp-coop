@@ -308,6 +308,8 @@ void account_uid(uint64_t out[2]);                         // the local user's n
 
 // ---- movies (ov_movie.c)
 void coop_tick(Cpu *c);                                    // coop.c: shared-world co-op (TOTK_COOP), at every present
+void movie_note_path(const char *rel);                     // ov_movie.c: a RomFS file was opened (which movie plays next)
+int movie_active_info(char name[64], int64_t *pts_ms);     // 1 while a movie plays: its file name and position
 void movie_tick(Cpu *c);                                   // at every present, on the presenting guest thread: hands
                                                            // decoded movie frames over when due, signals their events
 // ---- camera speed (camera_speed.c): TOTK_STICK_SENS

@@ -9,9 +9,13 @@
 //
 // Commands on stdin, each answered with one line "= ..."; the log goes to stdout as well ("log: ..."):
 //   set <hash> <value>    the game's own change of a flag      get <hash>    its value in the game
-//   scene <0|1>           a cutscene every player shares ends / starts
+//   scene <0|1> [flow]    an event (an in-engine cutscene, EventFlow name flow) ends / starts
+//   movie <file|-> [ms]   the pre-rendered video that plays, from that position (- none); apart from the event
 //   plus                  '+' pressed once: 1 when the game sees it, 0 when it was taken for a vote
-//   hud                   "<players in this cutscene> <votes>" (0 0: alone or none)
+//   poll                  the buttons the game sees with none pressed (hex: what the skip presses)
+//   hud                   "<players watching this video> <votes>" (0 0: alone or none)
+//   prot                  1 while this Link cannot be hurt (a cutscene)
+//   video <id>            the video player id watches: "<file> <ms>", or "-"
 //   save                  the game saves                       paid          rupee rewards paid since the start
 //   joined                this game's player id, -1 while not connected
 #include <poll.h>
@@ -39,6 +43,9 @@
 #define RUPEE_ADD G(0x21960a0)
 
 static int g_role, g_id = -1, g_scene, g_paid;
+static char g_flow[64], g_movie[64];   // the event's flow, the video's file ("" none); this thread's only
+static uint64_t g_movie_at;
+#define FLOW_NAME_FN 0x10101010ull   // the fake event object's "name" method (rt_call)
 static uint32_t g_commits = 1;
 static RtConfig g_cfg;
 
@@ -75,7 +82,17 @@ enum { SLOTS = 1 << 16 };
 static struct { uint32_t hash; int used; } g_key[SLOTS];
 static int32_t g_val[SLOTS];
 static pthread_mutex_t g_val_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_event[32], g_mgr[32];   // zero but for the manager's pointer to the event
+static uint64_t g_event[0x200], g_mgr[32];   // zero but for the event's flow and the manager's pointer to the event
+static uint64_t g_flow_mem[16];              // its flow objects: [0] the array, [1] the object, [2..] its vtable, [15] the name's pointer
+static const char *g_flow_p = g_flow;
+static void event_flow(void) {   // what coop_cutscene.c read_current_event walks
+    int32_t n = g_flow[0] != 0;
+    memcpy((char *)g_event + 0xeb0, &n, 4);
+    g_event[0xeb8 / 8] = (uint64_t)(uintptr_t)&g_flow_mem[0];
+    g_flow_mem[0] = (uint64_t)(uintptr_t)&g_flow_mem[1];
+    g_flow_mem[1] = (uint64_t)(uintptr_t)&g_flow_mem[2];
+    g_flow_mem[2 + 0x40 / 8] = FLOW_NAME_FN;
+}
 
 static int32_t *flag_at(uint32_t hash) {
     pthread_mutex_lock(&g_val_lock);
@@ -89,7 +106,8 @@ static int inside(uint64_t a, size_t n, const void *p, size_t size) {
     return a >= (uint64_t)(uintptr_t)p && a + n <= (uint64_t)(uintptr_t)p + size;
 }
 int plat_mem_readable(uint64_t a, uint64_t n) {
-    return inside(a, n, g_val, sizeof g_val) || inside(a, n, g_mgr, sizeof g_mgr);
+    return inside(a, n, g_val, sizeof g_val) || inside(a, n, g_mgr, sizeof g_mgr) || inside(a, n, g_event, sizeof g_event) ||
+           inside(a, n, g_flow_mem, sizeof g_flow_mem) || inside(a, n, &g_flow_p, sizeof g_flow_p) || inside(a, n, g_flow, sizeof g_flow);
 }
 int plat_mem_read(uint64_t a, void *out, size_t n) {
     if (a == EVENT_MGR && n == 8) {
@@ -147,9 +165,15 @@ int coop_delete_nearest(Cpu *c, const char *name, float max_m) { (void)c, (void)
 uint32_t fs_save_commit_count(void) { return g_commits; }
 uint32_t fs_save_load_count(void) { return 1; }
 int menu_ui_open(const char *layout) { return !strcmp(layout, "PlayerStatus_00"); }   // the HUD, nothing over it
-int movie_playing(void) { return g_scene; }
+int movie_playing(void) { return g_movie[0] != 0; }
+int movie_active_info(char name[64], int64_t *pts_ms) {
+    memcpy(name, g_movie, sizeof g_movie);
+    *pts_ms = g_movie[0] ? (int64_t)((plat_now_ns() - g_movie_at) / 1000000) : 0;
+    return g_movie[0] != 0;
+}
 uint64_t rt_call(Cpu *c, uint64_t fn, int n, ...) {
     (void)c, (void)n;
+    if (fn == FLOW_NAME_FN) return (uint64_t)(uintptr_t)&g_flow_p;
     g_paid += fn == RUPEE_ADD;
     return 0;
 }
@@ -220,7 +244,29 @@ static void command(char *line) {
     CoopCutsceneHud hud;
     if (sscanf(line, "set %x %d", &h, &v) == 2) *flag_at(h) = v, printf("= ok\n");
     else if (sscanf(line, "get %x", &h) == 1) printf("= %d\n", *flag_at(h));
-    else if (sscanf(line, "scene %d", &v) == 1) __atomic_store_n(&g_scene, v, __ATOMIC_RELEASE), printf("= ok\n");
+    else if (!strncmp(line, "scene ", 6)) {
+        g_flow[0] = 0;
+        sscanf(line, "scene %d %63s", &v, g_flow);
+        event_flow();
+        __atomic_store_n(&g_scene, v, __ATOMIC_RELEASE), printf("= ok\n");
+    } else if (!strncmp(line, "movie ", 6)) {
+        int ms = 0;
+        char f[64] = "";
+        sscanf(line, "movie %63s %d", f, &ms);
+        g_movie_at = plat_now_ns() - (uint64_t)ms * 1000000;
+        snprintf(g_movie, sizeof g_movie, "%s", strcmp(f, "-") ? f : ""), printf("= ok\n");
+    } else if (sscanf(line, "video %d", &v) == 1) {
+        char f[64];
+        int64_t pts;
+        uint64_t since;
+        if (coop_cutscene_peer_video(v, f, &pts, &since)) printf("= %s %lld\n", f, (long long)pts);
+        else printf("= -\n");
+    } else if (!strncmp(line, "prot", 4)) printf("= %d\n", coop_cutscene_protected());
+    else if (!strncmp(line, "poll", 4)) {
+        uint64_t b = 0;
+        coop_cutscene_input_filter(&b);
+        printf("= %llx\n", (unsigned long long)b);
+    }
     else if (!strncmp(line, "plus", 4)) {
         uint64_t b = 1ull << B_PLUS, up = 0;
         coop_cutscene_input_filter(&b);
