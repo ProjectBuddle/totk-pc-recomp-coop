@@ -43,6 +43,7 @@
 #include "mods.h"
 #include "ov.h"
 #include "platform/platform.h"
+#include "vk_line_hooks.h"
 
 static void vert_plus_init(double ratio_over_16x9);
 
@@ -128,11 +129,33 @@ int res_ffx_dlls(void) {
     return dlls;
 }
 
+// Intel's XeSS (vk_xess.c) loads libxess from the folder of totk.exe, as DLSS and FSR 4 load their own. Intel ships a
+// Windows libxess.dll; no native libxess.so exists yet (intel/xess#71), so this is 0 on Linux until one is published.
+static int xess_lib(void) {
+#ifdef _WIN32
+    char exe[1024], path[1024 + 32];
+    if (!plat_exe_path(exe, sizeof exe)) return 1;
+    char *last = plat_last_sep(exe);
+    if (!last) return 1;
+    snprintf(path, sizeof path, "%.*s/libxess.dll", (int)(last - exe), exe);
+    return plat_file_exists(path);
+#else
+    return 0;
+#endif
+}
+
+int res_xess_lib(void) {
+    static int lib = -1;
+    if (lib < 0) lib = xess_lib();
+    return lib;
+}
+
 // The engine picked at start can run, as far as is known before the device exists: DLSS needs its DLL (dlss_dll), FSR
-// 4 AMD's two libraries (ffx_dlls); FSR 3.1 is built in (vk_fsr3.cpp). Off: nothing to run.
+// 4 AMD's two libraries (ffx_dlls), XeSS Intel's libxess (xess_lib); FSR 3.1 is built in (vk_fsr3.cpp). Off: nothing.
 static int upscaler_ready(void) {
     int e = vk_upscaler_engine();
-    return e == UPSCALER_DLSS ? res_dlss_dll() : e == UPSCALER_FSR4 ? res_ffx_dlls() : e == UPSCALER_FSR3;
+    return e == UPSCALER_DLSS ? res_dlss_dll() : e == UPSCALER_FSR4 ? res_ffx_dlls()
+         : e == UPSCALER_XESS ? res_xess_lib() : e == UPSCALER_FSR3;
 }
 
 static uint64_t shadow_kib(void);
@@ -172,6 +195,9 @@ static double dlss_share(const char *m) {
                 if (vk_upscaler_engine() == UPSCALER_FSR4)
                     rt_log("resolution: FSR 4 %s needs amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll "
                            "next to totk.exe, which are missing: the scene follows render_scale", m);
+                else if (vk_upscaler_engine() == UPSCALER_XESS)
+                    rt_log("resolution: XeSS %s needs libxess.dll next to totk.exe, which is missing: the scene "
+                           "follows render_scale", m);
                 else
                     rt_log("resolution: DLSS %s needs nvngx_dlss.dll next to totk.exe, which is missing: the scene "
                            "follows render_scale", m);
@@ -194,7 +220,7 @@ static double dlss_share(const char *m) {
 static void shape_fallback(void) {
     const char *own = cfg_get("TOTK_ROMFS_PATCHES");
     unsigned out[2] = {R.ow, R.oh};
-    if (own || !res_wants_wide_overlay(out) || romfs_shaped_ready(R.ow, R.oh)) return;
+    if (own || vk_xr_world() || !res_wants_wide_overlay(out) || romfs_shaped_ready(R.ow, R.oh)) return;   // VR: its own shape
     unsigned h = R.oh, w = R.ow;
     if ((uint64_t)w * 9 <= (uint64_t)h * 16) h = (unsigned)((uint64_t)w * 9 / 16) & ~1u;
     w = (unsigned)((uint64_t)h * 16 / 9) & ~1u;
@@ -330,10 +356,22 @@ static uint64_t cfg_tex_heap_kib(void) {
 // The larger of TOTK_TEX_HEAP_EXTRA_MB and what an enabled mod's own HeapDef adds to the texture heap (mod_tex_heap_kib).
 static uint64_t tex_heap_extra_kib(void) {
     uint64_t c = cfg_tex_heap_kib(), m = mod_tex_heap_kib();
-    return c > m ? c : m;
+    uint64_t r = c > m ? c : m;
+    return r + coop_tex_heap_kib(r, TEX_HEAP_KIB);   // co-op: room for the other players' areas, on top (coop_heap.c)
 }
 
 uint64_t res_tex_heap_extra_bytes(void) { return ((tex_heap_extra_kib() << 10) + 0x1fffff) & ~0x1fffffull; }
+
+// Hotfix 2026-12-04 (Dani, U-037, 3-player session): the game printed "MSFB" and started its panic Blood Moon. Cause B
+// (bit 0x1 of the shortage causes, main 0x1fd3774) is set when an actor's own heap cannot be made: the create job
+// (main 0x3d4210) gets no heap from 0x3d475c, result 5 (0x3d4590), and the actor's result handler (0x630a94) flags the
+// actor manager [main+0x3ad6d80]+0x43c bit 0. Actor heaps come out of "ActorInstanceHeap" (child of "Actor", looked up by
+// name at 0xba9410), sized for one area; co-op keeps each other player's area loaded too. Co-op adds room on top
+// (coop_heap.c coop_actor_heap_kib); the pool and the heap cap grow by the same amount (memory.c mem_init). System RAM,
+// committed only as actors are made.
+#define ACTOR_HEAP_KIB 385024u   // ActorInstanceHeap, shipped (1.4.3)
+uint64_t res_actor_heap_extra_kib(void) { return coop_actor_heap_kib(ACTOR_HEAP_KIB); }
+uint64_t res_actor_heap_extra_bytes(void) { return ((res_actor_heap_extra_kib() << 10) + 0x1fffff) & ~0x1fffffull; }
 
 // ---- the HeapDef table. BYML version 2..7, little endian ("YB"): a hash node is {u8 0xC1, u24 count} and count
 // entries {u24 key index, u8 type, u32 value}; an int (type 0xD1) is stored in the entry, so a size changes in place.
@@ -464,7 +502,8 @@ int res_heapdef_plain(const void *in, size_t n) {
 int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n, int *actor_grown) {
     *actor_grown = 0;
     uint64_t extra = res_heap_extra_kib(), tex = tex_heap_extra_kib(), grass = res_grass_heap_extra_kib();
-    uint64_t actor_extra = draw_distance_actor_heap_extra_kib();
+    uint64_t draw_actor = draw_distance_actor_heap_extra_kib(), coop_actor = res_actor_heap_extra_kib();
+    uint64_t actor_extra = draw_actor + coop_actor;
     *out = NULL;
     if (!extra && !tex && !grass && !actor_extra) return 0;
     Byml b;
@@ -518,7 +557,7 @@ int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n, int *
             rt_log("resolution: the HeapDef table has no grass heap; grass_range may run out of grass memory");
     }
     if (actor_extra) {
-        // ActorInstanceHeap and its parent Actor
+        // ActorInstanceHeap and its parent Actor (draw_distance and/or co-op)
         size_t ai_at = heap_size_field(&b, heaps, "ActorInstanceHeap");
         size_t a_at = heap_size_field(&b, heaps, "Actor");
         int32_t ai = 0, a = 0;
@@ -531,10 +570,11 @@ int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n, int *
             memcpy(b.p + ai_at, &ai2, 4);
             memcpy(b.p + a_at, &a2, 4);
             *actor_grown = 1;
-            rt_log("resolution: HeapDef ActorInstanceHeap %d -> %d KiB, Actor %d -> %d KiB (TOTK_DRAW_DISTANCE)",
-                   ai, ai2, a, a2);
+            rt_log("resolution: HeapDef ActorInstanceHeap %d -> %d KiB, Actor %d -> %d KiB (%s)",
+                   ai, ai2, a, a2, draw_actor && coop_actor ? "TOTK_DRAW_DISTANCE + co-op"
+                                 : draw_actor ? "TOTK_DRAW_DISTANCE" : "co-op");
         } else
-            rt_log("resolution: cannot grow ActorInstanceHeap and Actor for draw_distance");
+            rt_log("resolution: cannot grow ActorInstanceHeap and Actor for draw_distance/co-op");
     }
     size_t cap = ZSTD_compressBound(b.n);
     void *z = malloc(cap);
@@ -600,8 +640,8 @@ static void res_shadow_range(void) {
 // The grass map's values on page +128..+144 (the grass patch set): extent, step, the two texture sizes, and the
 // half extent main+0x206340c picks instead of the extent. On 1.1.0, +148 holds the reciprocal distance scale for
 // blade and cross-grass selection. Texture sizes stay multiples of 32.
-// grass_cut_px: the side of the smaller texture, the cut map the game's CPU code reads, once the set made it larger
-// than the game's 128; 0 otherwise (res_grass_cut_px).
+// In-place replay needs the cut map's actual side even below 128 to keep the previous frame's copy.
+// Zero means the default size (128), including when the requested percentage rounds to it.
 static uint32_t grass_cut_px;
 uint32_t res_grass_cut_px(void) { return grass_cut_px; }
 static void res_grass_range(void) {
@@ -628,7 +668,7 @@ static void res_grass_range(void) {
     float lod = sqrtf(100.0f / (float)pct), lodv[5] = {lod, lod, 1.0f, 1.0f, 1.0f};
     if (RT_V143) memcpy(page + 168, lodv, sizeof lodv);
     rt_patch_switch(set, 1);
-    if (t[1] > 128) grass_cut_px = t[1];
+    if (t[1] != 128) grass_cut_px = t[1];
     rt_log("resolution: grass map %g m, textures %ux%u and %ux%u, blade distance x%.2f, first far ring x%.2f "
            "(TOTK_GRASS_RANGE=%d)",
            f[0], t[0], t[0], t[1], t[1], RT_V143 ? 1.0f / lod : 1.0f, RT_V143 ? 1.0f / (lod * lod) : 1.0f, pct);
@@ -669,7 +709,7 @@ void res_init(void) {
     rt_patch_switch(output, output_on);
     rt_patch_switch(scene, scene_on);
     R.on = 1;
-    if (R.live) g_fnprof = 1;   // until the game sets its render size: res_fn_hit, or res_present gives up
+    if (R.live) __atomic_fetch_or(&g_fnprof, FNPROF_RES, __ATOMIC_SEQ_CST);   // until res_fn_hit or res_present gives up
     // Another shape than 16:9 (more than 1% off): the camera takes the output's ratio (recomp/patches-v121.txt and
     // patches-v143.txt, set aspect), so a 21:9 output shows more of the world at the sides instead of a stretched 16:9 view. The HUD's layouts
     // for that shape come from romfs-patches-<w>x<h> (romfs.c overlay_init, tools/make_romfs_patches.py --aspect).
@@ -709,8 +749,9 @@ void res_init(void) {
            scene_on ? "" : " (the game's own 5/6 of the output)", (unsigned long long)res_heap_extra_kib());
 }
 
-// DLSS upscaling: textures are sampled for the output's resolution, not the scene's (NVIDIA's DLSS guide: a mip bias
-// of log2(render / output)), so their detail survives the scaling. 0 without a DLSS mode.
+// DLSS and FSR upscaling: textures are sampled for the output's resolution, not the scene's (a mip bias of
+// log2(render / output)), so their detail survives the scaling; vk_dlaa.c dlss_mode adds the upscaler's own offset.
+// 0 without a DLSS mode.
 float res_dlss_lod_bias(void) {
     decide();
     return R.dlss_k ? (float)log2(R.dlss_k) : 0.0f;
@@ -752,6 +793,7 @@ static void vert_plus_init(double ratio_over_16x9) {
 
 void res_fov_live(void) {
     static int set = -2, shown = 100, shown_vp = 0;   // the game's own view: nothing to write until one changes
+    if (vk_xr_world()) return;   // VR sets the view angle itself (vk_xr.c publish_views)
     if (set == -2) set = rt_patch_set("fov");
     int pct = cfg_int("TOTK_FOV");
     pct = pct < FOV_MIN ? FOV_MIN : pct > FOV_MAX ? FOV_MAX : pct;
@@ -781,7 +823,7 @@ void res_fov_live(void) {
 // 2867-wide scene stays at 100 %, one wider than about 2970 does not, and a 4267-wide one (5120x1440 at render_scale
 // 83) fits no tier and falls back to 80 % every frame, whatever the GPU's load. 1 (the default) leaves the game's own
 // stepping and the set off. Runs on a settings change (gfx_present.c window_settings_live), like res_fov_live.
-// FSR 3.1 or FSR 4 as the scene upscaler holds it at 100 % whatever dynamic_res says, as codexx-dev's pull request
+// FSR 3.1, FSR 4 or XeSS as the scene upscaler holds it at 100 % whatever dynamic_res says, as codexx-dev's pull request
 // #1245 does for its FSR: each tier is a scene of another size, so every step starts FSR's history again, and below 100 % the
 // game ends its frame another way (a frame log on 1.4.3: its copy shader scales the scene straight into the
 // output-sized target instead of the scaling FXAA draw), which #1245 measured as a picture that went soft and sharp in
@@ -791,7 +833,7 @@ void res_dynres_live(void) {
     static int set = -2, shown = -1;
     if (set == -2) set = rt_patch_set("fixres");
     int e = vk_upscaler_engine();
-    int fsr = vk_upscaler_on() && (e == UPSCALER_FSR3 || e == UPSCALER_FSR4);
+    int fsr = vk_upscaler_on() && (e == UPSCALER_FSR3 || e == UPSCALER_FSR4 || e == UPSCALER_XESS);
     int dyn = cfg_bool("TOTK_DYNAMIC_RES") && !fsr;
     int state = dyn | fsr << 1;
     if (state == shown) return;
@@ -803,7 +845,7 @@ void res_dynres_live(void) {
     rt_patch_switch(set, !dyn);
     rt_log("resolution: dynamic resolution %s",
            dyn   ? "on: the game's own 100, 90 or 80 %"
-           : fsr ? "off while FSR upscales the scene: the scene stays at 100 %"
+           : fsr ? "off while the scene upscaler runs: the scene stays at 100 %"
                  : "off: the scene stays at 100 %");
 }
 
@@ -830,7 +872,7 @@ static volatile int size_pending;  // the page holds a size the game has not set
 void res_fn_hit(uint64_t addr, uint64_t x0) {
     if (addr != SET_RENDER_SIZE) return;
     renderer = x0;
-    g_fnprof = 0;
+    __atomic_fetch_and(&g_fnprof, ~FNPROF_RES, __ATOMIC_SEQ_CST);
     rt_log("resolution: renderer at %#llx; the scene size can change while the game runs", (unsigned long long)x0);
 }
 
@@ -839,8 +881,8 @@ void res_present(Cpu *c) {
     // recomp/patches-v143.txt `hook`) stops after 1800 presents (half a minute at 60 fps) and modes change at the
     // next start.
     static unsigned waited;
-    if (g_fnprof && !renderer && ++waited == 1800) {
-        g_fnprof = 0;
+    if ((g_fnprof & FNPROF_RES) && !renderer && ++waited == 1800) {
+        __atomic_fetch_and(&g_fnprof, ~FNPROF_RES, __ATOMIC_SEQ_CST);
         rt_log("resolution: the game's render size setup was not seen; DLSS modes change at the next start");
     }
     if (!size_pending || !renderer) return;

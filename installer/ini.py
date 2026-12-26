@@ -86,13 +86,24 @@ def installed_language(dest, state):
     return current if current in LANGUAGE_CHOICES else canonical_language(state.get('lang'))
 
 
+def example_text(example):
+    """totk.ini.example with the settings blocks of the code lines in this setup (TASK-152: totk.ini.d/<line>.ini beside
+    it, e.g. vr.ini, coop.ini) joined after it, in name order. runtime/cfg.c reads a key in any section, so where a block
+    stands does not change what it sets."""
+    example = Path(example)
+    text = example.read_text(encoding='utf-8')
+    for f in sorted((example.parent / 'totk.ini.d').glob('*.ini')):
+        text = text.rstrip('\n') + '\n\n' + f.read_text(encoding='utf-8')
+    return text
+
+
 def write(dest, lang, example=None):
     """Write dest/totk.ini with lang; an existing file keeps its other lines. Returns the path."""
     path = Path(dest) / 'totk.ini'
     if path.is_file():
         text = path.read_text(encoding='utf-8-sig')
     elif example and Path(example).is_file():
-        text = Path(example).read_text(encoding='utf-8')
+        text = example_text(example)
     else:
         text = ''
     new = set_language(text, lang)

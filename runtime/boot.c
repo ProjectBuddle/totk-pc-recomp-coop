@@ -18,12 +18,14 @@
 #include "cheats.h"
 #include "fs.h"
 #include "input.h"
+#include "line_hooks.h"
 #include "gfx.h"
 #include "loadwin.h"
 #include "mods.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
 #include "vk.h"
+#include "vk_dlaa.h"
 #include "gameplay_tweaks.h"
 
 #define SYM_INIT_START "_ZN2nn4init5StartEmmPFvvES2_S2_"
@@ -391,6 +393,7 @@ void rt_boot(void) {
     gameplay_tweaks_init();
     res_init();
     cheats_init();   // after the patch sets: a cheat's set follows its setting
+    hit_hook_init();   // duels (TOTK_COOP_DUEL=1): another player's strike through the game's own damage step
     cb_addr[0] = hostfn_register("<rtld loader_ready>", cb_loader_ready);
     cb_addr[1] = hostfn_register("<rtld module_inits>", cb_module_inits);
     cb_addr[2] = hostfn_register("<rtld module_finis>", cb_module_finis);
@@ -399,6 +402,9 @@ void rt_boot(void) {
     uint64_t held = plat_now_ms();
     if (warm) plat_thread_join(warm);
     else vk_pipeline_prewarm();
+    // A screenshot run skips asynchronous prewarm, so the device may not exist yet.
+    const char *gpu = rt_config()->gpu;
+    if ((!gpu || strcmp(gpu, "null")) && vk_dlaa_wanted() && vk_init()) vk_dlss_start();
     held = plat_now_ms() - held;
     lw_begin(LW_GAME);   // to the game window (gfx_window_win.c window_main, lw_game_window)
     rt_log("boot: guest starts %llu ms after process start (%llu ms of it waiting for the prewarm)",

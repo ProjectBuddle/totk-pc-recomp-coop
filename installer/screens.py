@@ -14,15 +14,18 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from . import lines
+
 # The game resolutions of another shape than 16:9 that runtime/ui/menu.cpp row_output_res lists, in the order of
 # runtime/cfg.c SHAPED: 21:9 and 32:9 monitors, 16:10 screens (the Steam Deck's 1280x800, handhelds and laptops) and 3:2
 # screens (Surface and Framework laptops and tablets), 4:3 screens (CRT monitors, iPads) and 19.5:9 and 20:9 phone screens
-# (streamed to a phone)
+# (streamed to a phone); then the code lines' own (installer/lines ASPECT_SIZES, e.g. VR's square one)
 ASPECT_SIZES = ('2560x1080', '3440x1440', '3840x1600', '5120x2160', '3840x1080', '5120x1440', '7680x2160',
                 '1280x800', '1680x1050', '1920x1200', '2560x1600',
                 '1920x1280', '2160x1440', '2256x1504', '2880x1920', '3000x2000',
                 '1440x1080', '1600x1200', '2048x1536', '2732x2048',
-                '2340x1080', '3120x1440', '2400x1080', '3200x1440')
+                '2340x1080', '3120x1440', '2400x1080', '3200x1440') + tuple(
+                    s for sizes in lines.collect('ASPECT_SIZES') for s in sizes)
 SHAPED = tuple(tuple(int(v) for v in s.split('x')) for s in ASPECT_SIZES)
 TOLERANCE = 0.01   # cfg.c and resolution.c res_is_16x9: shapes within 1% are the same
 # cfg.c SHAPE_MIN / SHAPE_MAX: the aspect ratios a UI layout can be made for (tools/ultrawide_layout.py), 4:3 to 32:9
@@ -184,28 +187,36 @@ def ini_value(text, name):
 # The pad prompts' folder suffixes (make_romfs_patches.py --prompts), each written at 16:9 on every install
 # (steps.Prepare): the Xbox and PlayStation ones, for the Nintendo pad layout and for xbox and auto
 PAD_PROMPTS = ('xbox', 'xbox-label', 'playstation', 'playstation-xbox')
-# Every prompts folder suffix: the pad ones and the keyboard and mouse one (steps.PcPrompts)
-PROMPTS_STYLES = PAD_PROMPTS + ('pc',)
+# Every prompts folder suffix: the pad ones, keyboard and mouse (steps.PcPrompts), and live (1.2.1 and 1.4.3)
+PROMPTS_STYLES = PAD_PROMPTS + ('pc', 'live')
 
 
 def prompts_style(text):
     """The prompts' folder suffix the settings select, as runtime/input_map.c input_prompts_pick and
-    input_prompts_folder pick it at start: 'pc', 'xbox' or 'playstation' (Nintendo pad layout), 'xbox-label' or
-    'playstation-xbox' (any other), or None for the game's own prompts, the default without a totk.ini."""
+    input_prompts_folder pick it at start: 'live' (default when prompts is unset), 'pc', 'xbox' or 'playstation'
+    (Nintendo pad layout), 'xbox-label' or 'playstation-xbox' (any other), or None for the game's own prompts (or
+    'auto', resolved at runtime)."""
     p, layout = (ini_value(text, 'prompts') or '').lower(), (ini_value(text, 'pad_layout') or '').lower()
+    if p == 'live':
+        return 'live'
     if p == 'pc':
         return 'pc'
+    if p == 'auto':
+        return None
+    if not p:
+        return 'xbox' if layout == 'xbox_prompts' else 'live'
     nintendo = layout in ('nintendo', 'xbox_prompts')
     if p in ('playstation', 'ps'):
         return 'playstation' if nintendo else 'playstation-xbox'
-    if not (p == 'xbox' if p else layout == 'xbox_prompts'):
+    if p != 'xbox':
         return None
     return 'xbox' if nintendo else 'xbox-label'
 
 
-def wanted(dest, screens=None):
+def wanted(dest, screens=None, options=None):
     """(sizes, style): the shape sizes to write layouts for, sorted, and the prompts style. A shape is wanted for each
-    display's own size and for the output_res the game defaults to there, and for the totk.ini output_res."""
+    display's own size and for the output_res the game defaults to there, for the totk.ini output_res, and for those
+    the code lines add (installer/lines shape_sizes; options: the command line's)."""
     screens = displays() if screens is None else screens
     try:
         text = (Path(dest) / 'totk.ini').read_text(encoding='utf-8-sig', errors='replace')
@@ -223,5 +234,7 @@ def wanted(dest, screens=None):
     m = re.fullmatch(r'(\d+)x(\d+)', (ini_value(text, 'output_res') or '').lower())
     if m:
         sizes.add(shape_size(int(m.group(1)), int(m.group(2))))
+    for line_sizes in lines.collect('shape_sizes'):
+        sizes.update(line_sizes(dest, options))
     sizes.discard(None)
     return sorted(sizes, key=size_order), prompts_style(text)

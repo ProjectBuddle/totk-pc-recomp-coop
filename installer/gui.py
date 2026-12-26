@@ -39,6 +39,7 @@ except ImportError:
 
 from . import ini
 from . import layout as layouts
+from . import lines
 from . import recent
 from . import screens
 from .guilogic import (DONE, FAILED, PENDING, RUNNING, SKIPPED, UI_LANGUAGE_LABELS, UI_LANGUAGES, Catalog, Form, Model,
@@ -134,6 +135,12 @@ def use_sun_valley(root, ui_font, dark=True):
         root._sun_valley_loaded = True
     return c
 
+# Tk 8 on X11 reports the mouse wheel as buttons 4 and 5 (<Button-4>/<Button-5>, no <MouseWheel>). Tk 9 (TIP 474; the setup's
+# python-build-standalone 3.14 has Tk 9.0) turns wheel buttons 4-7 into <MouseWheel>/<Shift-MouseWheel> itself and gives the
+# names Button-4/5 to the mouse's back/forward side buttons (X buttons 8/9): binding them there would make those scroll.
+X11_WHEEL_BUTTONS = sys.platform.startswith('linux') and tk.TkVersion < 9
+
+
 class ScrollArea(ttk.Frame):
     """A screen's content scrolls while its action bar stays outside the viewport."""
 
@@ -150,7 +157,7 @@ class ScrollArea(ttk.Frame):
         self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.window, width=e.width))
         root = self.winfo_toplevel()
         root.bind('<FocusIn>', self.reveal_focus, add='+')
-        for sequence in ('<MouseWheel>',) + (('<Button-4>', '<Button-5>') if sys.platform.startswith('linux') else ()):
+        for sequence in ('<MouseWheel>',) + (('<Button-4>', '<Button-5>') if X11_WHEEL_BUTTONS else ()):
             root.bind(sequence, self.wheel, add='+')
 
     def contains(self, widget):
@@ -555,6 +562,15 @@ class App:
             desktop = ttk.Checkbutton(content, variable=self.desktop_var)
             self.bind_text(desktop, 'text', 'ui.desktop_shortcut')
             desktop.pack(anchor='w', pady=(dpi.px(4), 0))
+        # The code lines' tick boxes (installer/lines GUI_OPTIONS): off by default, ticked again for an install folder
+        # already set up with one (refresh_form) until the player clicks it
+        self.line_options = {}   # CLI option name -> (option, its variable, [clicked])
+        for opt in (o for opts in lines.collect('GUI_OPTIONS') for o in opts):
+            var, clicked = tk.BooleanVar(value=False), [False]
+            box = ttk.Checkbutton(content, variable=var, command=lambda c=clicked: c.__setitem__(0, True))
+            self.bind_text(box, 'text', opt['text'])
+            box.pack(anchor='w', pady=(dpi.px(4), 0))
+            self.line_options[opt['name']] = (opt, var, clicked)
         # The explanations stay out of the way until asked for: a link opens them under it
         self.details_toggle = ttk.Label(content, style='Link.TLabel', cursor='hand2', takefocus=True)
         self.bind_text(self.details_toggle, 'text', 'ui.more_details')
@@ -563,8 +579,8 @@ class App:
         self.details_toggle.pack(anchor='w', pady=(dpi.px(8), 0))
         self.details = ttk.Frame(content)   # packed after the link when open; no holder frame, as an emptied Tk frame keeps
         # the height its last child gave it
-        for id in ('ui.dlss_help', 'ui.fsr_help', 'ui.formats_help', 'ui.compressed_help', 'ui.firmware_help',
-                   'ui.keys_private'):
+        for id in ('ui.dlss_help', 'ui.fsr_help') + tuple(o['help'] for o, _, _ in self.line_options.values()) + (
+                'ui.formats_help', 'ui.compressed_help', 'ui.firmware_help', 'ui.keys_private'):
             self.label(self.details, id, style='Muted.TLabel', wraplength=WRAP - dpi.px(16),
                        justify='left').pack(anchor='w', pady=(dpi.px(6), 0))
         self.details_open = False
@@ -647,7 +663,8 @@ class App:
     def form(self):
         return Form(base=self.vars['base'].get(), update=self.vars['update'].get(), keys=self.vars['keys'].get(),
                     firmware=self.vars['firmware'].get(), lang=self.selected_lang(), dest=self.vars['dest'].get(),
-                    dlss=self.dlss_var.get(), fsr=self.fsr_var.get())
+                    dlss=self.dlss_var.get(), fsr=self.fsr_var.get(),
+                    options={n: v.get() for n, (_, v, _) in getattr(self, 'line_options', {}).items()})
 
     def set_prefill(self, name, value):
         self.programmatic = True
@@ -681,6 +698,9 @@ class App:
         form = self.form()
         state = form.installed_state()
         self.match_prefill(state)
+        for opt, var, clicked in getattr(self, 'line_options', {}).values():
+            if not clicked[0]:
+                var.set(opt['set_up'](form.dest.strip()) if form.dest.strip() else False)
         if state is not None:
             self.update_hint.configure(text=self.cat('ui.update_mode'))
             recorded = ini.installed_language(form.dest.strip(), state)
@@ -935,8 +955,10 @@ class App:
 
 # ---- self test ---------------------------------------------------------------------------------------------------
 
+SAMPLE_BASE_STEPS = ('check', 'fonts', 'extract', 'lift', 'compile', 'prepare', 'pc_prompts', 'shapes', 'dlss', 'fsr', 'cleanup')
 SAMPLE_START = {'type': 'start', 'release': 'selftest', 'mode': 'install', 'dest': 'Z:/selftest/TotK', 'log': 'D:\\log.txt',
-                'steps': ['check', 'fonts', 'extract', 'lift', 'compile', 'prepare', 'pc_prompts', 'shapes', 'dlss', 'fsr', 'cleanup']}
+                'steps': [s for s in lines.step_order(SAMPLE_BASE_STEPS)
+                          if s in SAMPLE_BASE_STEPS or s in {i for ids in lines.collect('SELFTEST_STEPS') for i in ids}]}
 SAMPLE_RUN = [
     SAMPLE_START,
     {'type': 'plan', 'run': ['check', 'fonts', 'extract'], 'skip': {}},

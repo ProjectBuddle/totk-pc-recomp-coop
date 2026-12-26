@@ -26,6 +26,8 @@ typedef struct VkCtx {
     VkQueue gfx_queue;                      // graphics + present
     VkQueue xfer_queue;                     // equals gfx_queue when xfer_shared
     int xfer_shared;                        // 1: no separate queue; serialise with gfx_queue
+    uint32_t xr_family;                     // VR (TOTK_VR_OWNQUEUE): a compute family for the VR runtime's own queue, else UINT32_MAX
+    VkQueue xr_queue;                       // that queue (VK_NULL_HANDLE when none)
     VmaAllocator vma;
     VkSemaphore timeline;                   // one timeline semaphore; values are issued by vk_sync.c
     VkDebugUtilsMessengerEXT messenger;
@@ -39,7 +41,10 @@ typedef struct VkCtx {
         has_calibrated,                     // VK_KHR/EXT_calibrated_timestamps (GPU idle split in the perf line)
         has_hdr_metadata,                   // VK_EXT_hdr_metadata (vk_hdr.c vk_hdr_metadata)
         has_nv_reflex,                      // VK_NV_low_latency2 (NVIDIA Reflex Low Latency)
-        has_amd_antilag;                    // VK_AMD_anti_lag (AMD Anti-Lag 2)
+        has_amd_antilag,                    // VK_AMD_anti_lag (AMD Anti-Lag 2)
+        has_fsr;                            // VK_KHR_fragment_shading_rate attachments, enabled for VR foveation
+                                            // (vk_xr_fsr_wanted): every graphics pipeline takes the attachment's rate
+    uint32_t fsr_tw, fsr_th;                // the rate attachment's texel size (pixels per rate texel)
     // Feedback loops (maxwell.md 1.9, vk_exec_draw.c feedback_prepare): a draw samples a target of its open pass that
     // an earlier draw of the pass wrote. TOTK_FEEDBACK=0: VK_FEEDBACK_OFF (sampled in GENERAL without a barrier, the
     // old behaviour); VK_FEEDBACK_LAYOUT with VK_EXT_attachment_feedback_loop_layout and dynamicRenderingLocalRead
@@ -67,11 +72,18 @@ typedef struct {
     int mesa;                          // a Mesa driver the game runs on: RADV, ANV or NVK
     int anv_discrete;                  // Mesa's Intel driver (ANV, Linux) on a discrete GPU (Arc)
     int intel_igpu_win;                // Intel's Windows driver on an integrated GPU (UHD, Iris Xe, Core Ultra graphics)
+    int qualcomm_win;                  // Qualcomm's proprietary Windows driver (Adreno)
     int demote;                        // shaderDemoteToHelperInvocation enabled: modules may use OpDemoteToHelperInvocation
-    int null_attach;                   // TOTK_NULL_ATTACH=1: empty colour slots get a dummy attachment (vk_exec.c null_attach_view)
+    int null_attach;                   // TOTK_NULL_ATTACH=auto/0/1: empty colour slots get a dummy attachment (vk_exec.c null_attach_view)
+    int maintenance5;                  // VK_KHR_maintenance5 advertised by the device
+    VkDeviceSize fill_limit;           // nonzero: vkCmdFillBuffer writes only below this buffer offset (vk_cmd_fill)
 } VkCaps;
 extern VkCaps vk_caps;
-void vk_caps_driver(VkPhysicalDevice p);             // first, before vkCreateDevice: vk_caps.amd, amd_sc, amd_prop, mesa, anv_discrete, intel_igpu_win
+void vk_caps_driver(VkPhysicalDevice p);             // first, before choosing device extensions: vk_caps.amd, amd_sc, amd_prop, mesa, anv_discrete, intel_igpu_win, qualcomm_win, fill_limit
+// vkCmdFillBuffer of [off, off + size) of b (size a multiple of 4, never VK_WHOLE_SIZE) that keeps to vk_caps.fill_limit:
+// the part at or past it is filled by copies from a buffer holding the value (vk_memory.c). Every runtime fill goes
+// through it; the FidelityFX SDK's own clears (vk_fsr3.cpp) are of its small resources.
+void vk_cmd_fill(VkCommandBuffer cb, VkBuffer b, VkDeviceSize off, VkDeviceSize size, uint32_t value);
 void vk_caps_features(VkPhysicalDeviceFeatures *f);   // before vkCreateDevice (TOTK_VK_NO_FLOAT64 clears shaderFloat64)
 // Before vkCreateDevice, with the driver's graphics pipeline library feature and properties: sets vk_caps.gpl,
 // 1 = enable the extensions (VK_KHR_pipeline_library, VK_EXT_graphics_pipeline_library) and the feature.
@@ -80,6 +92,10 @@ int vk_caps_gpl(const VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT *f,
 void vk_caps_init(VkCtx *c);                          // after it: pretend limits, fallbacks, the boot report
 
 VkCtx *vk_ctx(void);                        // NULL until vk_init() succeeded
+// The instance and physical device before vk_ctx() exists: the upscalers' required-extension and required-feature
+// queries run while the device is being made (vk_xess.c), after create_instance and pick_device.
+VkInstance vk_instance(void);
+VkPhysicalDevice vk_phys(void);
 int vk_init(void);                          // idempotent; 1 on success, 0 on failure (reason logged with rt_log)
 void vk_shutdown(void);
 int vk_selftest(void);                      // 0 on success
@@ -154,6 +170,14 @@ void vk_present_blit(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int
 // src), then of src, both left waiting, oldest first; each vk_present_flip presents one. 0: gen was not blitted (src
 // went alone, one flip).
 int vk_present_blit_pair(VkImage gen, VkFormat gen_fmt, VkImage src, VkFormat fmt, int w, int h, const int crop[4]);
+// Tagged variants for asynchronous flip pacing (TOTK_FG_ASYNC_FLIP): blits append to the flip ring without flushing
+// earlier frames' waiting flips, and vk_present_flip_tag pops only the matching tag so a swapchain rebuild never
+// leaves a stale flip popping a newer frame's image.
+void vk_present_blit_tag(VkImage src, VkImageLayout layout, VkFormat fmt, int w, int h, const int crop[4], uint64_t tag);
+int vk_present_blit_pair_tag(VkImage gen, VkFormat gen_fmt, VkImage src, VkFormat fmt, int w, int h, const int crop[4],
+                             uint64_t tag0, uint64_t tag1);
+void vk_present_flip_tag(uint64_t tag);
+int vk_present_can_async_flip(void);
 // FSR 1 on the present (vk_fsr.c): records EASU (+ RCAS) of src's crop rectangle {x, y, w, h} into the rectangle out
 // {x, y, w, h} of dst, a swapchain image in TRANSFER_DST; src is in GENERAL and fmt its format. 0 = nothing recorded
 // (the setting says bilinear, no upscale is needed, or FSR is not available): the caller blits.
@@ -409,8 +433,8 @@ static inline uint32_t vk_mv_slot(uint64_t addr) {
 int vk_mv_addr_slot(void);
 void vk_mem_mirror_begin(void);
 int vk_mem_mirror_end(VkCommandBuffer cb, uint64_t fence);
-// At a split (vk_exec.c maybe_split), before vk_sync_split, outside a render pass: TOTK_SYNC_AHEAD in place merges
-// the mirror ranges the part wrote into guest memory at the part's end; returns the commands recorded.
+// At a split (vk_exec.c maybe_split), before vk_sync_split, outside a render pass: merge mirror writes into guest
+// memory and make directly written imports or shadows visible to host readers. Returns the commands recorded.
 int vk_mem_mirror_part_end(VkCommandBuffer cb, uint64_t fence);
 int vk_mem_parts_on(void);   // the part being recorded is tracked: its writes count as landing at its end
 void vk_mem_mirror_seal(void);   // before vk_mem_shadow_sync: the copies the next vk_mem_mirror_prologue takes
@@ -418,7 +442,8 @@ int vk_mem_mirror_pending(void);
 void vk_mem_mirror_prologue(VkCommandBuffer cb, uint64_t fence);   // fence: the value of the part it precedes
 // Shadow storage (vk_memory.c): vk_sync.c calls vk_mem_shadow_sync right before each submit; the replay notes every GPU
 // write into CPU-visible memory at record time (vk_mem_gpu_pending) and reports it at the fence with vk_gpu_written,
-// which copies the bytes back into guest memory before telling the texture cache (vk_guest_written).
+// which copies the bytes back into guest memory before telling the texture cache (vk_guest_written). An
+// invalidate can already have copied a single writer's result at its part signal; the callback then retires it.
 void vk_mem_shadow_sync(uint64_t fence);   // fence: the value of the part about to be submitted (0 untracked)
 // TOTK_SHADOW_DEFER: shadow updates that may not be written by the CPU while the GPU still reads the shadow are queued
 // by vk_mem_shadow_sync as ranges of guest memory. vk_mem_shadow_deferred says whether there are any;
@@ -513,6 +538,9 @@ void vk_defer_free(void *p);
 VkResult vk_scratch_buffer(VkDeviceSize size, VkBuffer *buf, VmaAllocation *alloc);
 // A game texture's image with memory of its own: the texture pool, or a dedicated allocation (vk_memory.c).
 VkResult vk_texture_image(const VkImageCreateInfo *ci, VkImage *img, VmaAllocation *alloc);
+// Fallback texture allocation when vk_texture_image and a retry after vk_oom_release() are still out of memory:
+// first bypasses the 64 MiB texture pool (AUTO_PREFER_DEVICE), then falls back to AUTO_PREFER_HOST (vk_memory.c).
+VkResult vk_texture_image_fallback(const VkImageCreateInfo *ci, VkImage *img, VmaAllocation *alloc, int *in_host);
 // Staging and scratch bytes the open upload batch holds until it completes. Large texture loads submit the batch early
 // (vk_texture.c UPLOAD_HELD_MAX) so the GPU starts on it and its buffers come back before the pools need new blocks.
 VkDeviceSize vk_upload_held(void);
@@ -696,6 +724,9 @@ int vk_texture_cpu_stale(uint64_t addr, uint64_t size);    // a GPU-written mirr
 uint64_t vk_texture_dirty_fence(uint64_t addr, uint64_t size);   // newest recorded writer of such a texture; 0: none
 void vk_texture_write_back(uint64_t addr, uint64_t size);   // writes those images back into their storage (waits)
 void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc);   // vk_pool_fini: drop the images there
+// Waits until every deswizzle upload deferred to helper threads (TOTK_TEX_ASYNC) has written its staging buffer;
+// vk_upload_flush calls it before submitting the batch. Any thread.
+void vk_texture_jobs_wait(void);
 void vk_texture_stats(uint64_t *images, uint64_t *uploads, uint64_t *reuploads);
 // Entries now, live and released (TextureFinalize, kept until sweep_released), with the bytes of their own memory
 // (images not bound into pool memory).
@@ -772,7 +803,7 @@ int vk_sync_part_wait(uint64_t seq, uint64_t fence);
 uint64_t vk_sync_part_done(void);
 // Inside vk_exec_record: submits cb, a part recorded and ended on another thread, after the upload batch and the
 // mirror copies queued so far, without a signal (the submitting thread, in the order of the submission).
-void vk_sync_part(VkCommandBuffer cb);
+void vk_sync_part(VkCommandBuffer cb, int pair);
 // GPU time of a part recorded on another thread (vk_sync.c "GPU time"): the start timestamp after vkBeginCommandBuffer,
 // the pair or -1; the end before vkEndCommandBuffer.
 int vk_sync_ts_open(VkCommandBuffer cb);
@@ -943,10 +974,14 @@ PFN_vkUpdateDescriptorSetWithTemplate vk_pipeline_update_tpl_fn(void);
 int vk_pipeline_set_indep(int on);
 typedef struct { uint64_t graphics, compute, failures, hits, layouts, push_layouts, async_built, pending_skips; } VkPipeStats;
 void vk_pipeline_stats(VkPipeStats *s);
+// Pipelines queued or being built in the background right now (any thread; a racy read, for display).
+uint32_t vk_pipeline_building(void);
 void vk_pipeline_save(void);               // writes the VkPipelineCache to pipeline-cache.bin next to totk.exe
 void vk_pipeline_autosave(void);           // vk_pipeline_save in the background, about every 30 min (autosave_once)
 void vk_pipeline_shutdown(void);           // waits for background builds, saves, destroys pipelines, layouts and the
                                            // cache; before vk_shutdown
 int vk_pipeline_selftest(void);            // one graphics and one compute pipeline from census shaders; 0 on success
 
+#define VK_LINE_HOOKS_VK   // vk_line_hooks.h with the renderer's hooks (TASK-152: the calls into VR, co-op, QoL)
+#include "vk_line_hooks.h"
 #include "vk_rec.h"   // last: its macros route the vkCmd* calls of every file that includes vk.h

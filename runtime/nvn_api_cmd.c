@@ -25,6 +25,7 @@
 #include "nvn_api.h"
 #include "nvn_hmap.h"
 #include "platform/platform.h"
+#include "vk_line_hooks.h"
 
 #define CMD_MAGIC MAGIC('C', 'M', 'D', 'B')
 #define COPY_MAGIC 0x59504f43444d43ull     // "CMDCOPY": prefix of a live recording copy
@@ -283,7 +284,11 @@ static void hw_fix(cmd_t *o, size_t bytes) {
 }
 
 // A zeroed payload of one record.
+static __thread cmd_t *last_rec_cmd;   // the command buffer this thread last recorded into (nvn_view_mark)
+__thread int nvn_marks_pending;        // begin markers waiting for this thread's next command (VR: vr_marks.c nvn_view_mark)
 static void *rec(cmd_t *o, uint32_t op, size_t payload) {
+    if (nvn_marks_pending && op != OP_VIEW_MARK) vr_marks_put(o);
+    last_rec_cmd = o;
     uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7);
     uint8_t *p = cmd_alloc(o, sz);
     put_hdr(p, op, sz);
@@ -508,11 +513,31 @@ static int fence_sync_recorded;   // 1 once nvnCommandBufferFenceSync recorded a
 static copy_prefix **zombies;
 static uint32_t nzombies, cap_zombies;
 
+static void big_drain(void);
+
+// copy_lock held. Never sleep or wait for replay to advance while growing an index (xc2-recomp c8641e0, MIT).
+static void *copy_resize(void *old, uint32_t count, size_t stride) {
+    if (!count || stride > SIZE_MAX / count) rt_fatal("nvn: recording index capacity overflow");
+    void *p = realloc(old, count * stride);
+    if (!p) {
+        big_drain();
+        p = realloc(old, count * stride);
+        if (!p) rt_fatal("nvn: out of memory (recording index)");
+    }
+    return p;
+}
+
+static void copy_reserve_entry(nvn_hmap *map) {
+    if (nvn_hm_reserve_one(map)) return;
+    big_drain();
+    if (!nvn_hm_reserve_one(map)) rt_fatal("nvn: out of memory (recording map)");
+}
+
 static void zombie_add(copy_prefix *pf) {   // copy_lock held
     if (nzombies == cap_zombies) {
-        cap_zombies = cap_zombies ? cap_zombies * 2 : 64;
-        zombies = realloc(zombies, sizeof *zombies * cap_zombies);
-        if (!zombies) rt_fatal("nvn: out of memory (released recording copies)");
+        uint32_t cap = cap_zombies ? cap_zombies * 2 : 64;
+        zombies = copy_resize(zombies, cap, sizeof *zombies);
+        cap_zombies = cap;
     }
     zombies[nzombies++] = pf;
 }
@@ -830,15 +855,17 @@ static void copy_add(uintptr_t lo, uintptr_t hi, uint8_t *copy) {
     plat_mutex_lock(&copy_lock);
     pf->made_at = nsubmits;
     copy_bucket *b = nvn_hm_get(&copy_pages, &page);
+    copy_reserve_entry(&copy_live);
     if (!b) {
-        b = calloc(1, sizeof *b);
-        if (!b) rt_fatal("nvn: command copy index");
+        copy_reserve_entry(&copy_pages);
+        b = copy_resize(NULL, 1, sizeof *b);
+        *b = (copy_bucket){0};
         nvn_hm_put(&copy_pages, &page, b);
     }
     if (b->n == b->cap) {
-        b->cap = b->cap ? b->cap * 2 : 8;
-        b->v = realloc(b->v, b->cap * sizeof *b->v);
-        if (!b->v) rt_fatal("nvn: command copy index");
+        uint32_t cap = b->cap ? b->cap * 2 : 8;
+        b->v = copy_resize(b->v, cap, sizeof *b->v);
+        b->cap = cap;
     }
     b->v[b->n++] = (cmd_copy){lo, hi, copy};
     nvn_hm_put(&copy_live, &handle, pf);
@@ -2105,8 +2132,14 @@ const char *nvn_op_name(uint32_t op) {
         "BIND_VSTREAM", "BIND_VBUF", "BIND_UBO", "BIND_SSBO", "BIND_TEX", "BIND_SAMP", "STENCIL", "POLY_OFFSET", "DRAW",
         "DRAW_IDX", "DISPATCH", "BARRIER", "SET_TEX_POOL", "SET_SAMP_POOL", "COPY_B2T", "COPY_STRIDE", "BLEND_COLOR",
         "COPY_T2B", "BIND_IMG", "COPY_T2T", "RESET_COUNTER", "CLEAR_TEX", "DEPTH_CLAMP", "RENDER_ENABLE",
-        "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "FENCE_SYNC",
+        "RASTER_DISCARD", "RENDER_COND", "PRIM_RESTART", "DRAW_IDX_IND", "DISPATCH_IND", "CLEAR_BUF", "FENCE_SYNC", "VIEW_MARK",
     };
     _Static_assert(sizeof names / sizeof *names == OP_COUNT_, "one name per op");
     return op < OP_COUNT_ ? names[op] : "?";
 }
+
+// The recorder's own steps for vr_marks.c (vk_line_hooks.h): a record of op in o, the last command buffer this
+// thread recorded into, and hw_fix.
+void *nvn_cmd_rec(cmd_t *o, uint32_t op, size_t payload) { return rec(o, op, payload); }
+cmd_t *nvn_cmd_last(void) { return last_rec_cmd; }
+void nvn_cmd_hw_fix(cmd_t *o, size_t bytes) { hw_fix(o, bytes); }

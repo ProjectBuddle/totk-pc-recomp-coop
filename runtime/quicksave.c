@@ -43,6 +43,7 @@
 #include "input.h"
 #include "input_map.h"
 #include "layout.h"
+#include "line_hooks.h"
 #include "gfx.h"
 #include "platform/platform.h"
 #include "ui/menu.h"
@@ -63,11 +64,20 @@ enum { REQ_NONE, REQ_SAVE, REQ_LOAD };
 static volatile int32_t g_request;   // REQ_*, set by the keys or a script, taken by quicksave_guest
 static int saving;                   // 1 waiting for the commit of the requested autosave, 2 copying it
 static uint32_t commits_before;
+static int poll_mode;
 static uint64_t save_started;
 static uint64_t req_flags;           // the request flags' byte AUTOSAVE_REQ set, 0 when the game had set it already
 
 static int save_key = KEY_F6, load_key = KEY_F7;   // KEY_NONE: that key is off
 static PlatMutex qs_lock = PLAT_MUTEX_INIT;          // the pad-reading thread that steps quick save / quick load
+
+// A profile restart must also wait for the quick save copy, which can outlive the game's commit.
+int quicksave_saving(void) {
+    if (!plat_mutex_trylock(&qs_lock)) return 1;
+    int pending = __atomic_load_n(&saving, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_request, __ATOMIC_RELAXED) == REQ_SAVE;
+    plat_mutex_unlock(&qs_lock);
+    return pending;
+}
 
 static int key_id(const char *name) {
     for (int k = KEY_A; k < KEY_COUNT; k++)
@@ -93,6 +103,7 @@ int quicksave_on(void) {
     if (v == seen) return on;
     int was = on, want = cfg_bool("TOTK_QUICKSAVE");
     static int told;
+    want = coop_quicksave_want(want);   // co-op line (coop_quicksave.c): never in co-op
     seen = v, on = RT_V143 && want;
     // The game's addresses below are 1.4.3's: on 1.1.0 and 1.2.1 the setting is refused once, and no call is made
     if (want && !RT_V143 && !told) told = 1, rt_log("quicksave: game 1.4.3 only; quick save and quick load stay off");
@@ -178,6 +189,7 @@ static void save_start(Cpu *c) {
     }
     if (timer > 0) rt_log("quicksave: the game's autosave wait (%.0f s left) skipped", timer);
     char slot[64];
+    poll_mode = rt_knob("QUICKSAVE_POLL", "1");
     commits_before = fs_save_commits(slot, sizeof slot);
     uint64_t flags = LD64(mgr + REQ_FLAGS) + 5;
     if (!readable(flags, 1)) { say(UI_QS_FAILED, "quicksave", "the AutoSaveMgr has no request flags"); return; }
@@ -210,7 +222,14 @@ static void copy_main(void *arg) {
 static void save_wait(void) {
     if (__atomic_load_n(&saving, __ATOMIC_ACQUIRE) != 1) return;   // 2: the copy runs
     char slot[64];
-    uint32_t n = fs_save_commits(slot, sizeof slot);
+    uint32_t n;
+    // A commit holds tx_lock across file flushes and rename retries. Let the next pad read check the
+    // result before applying the timeout: the requested save may already be on disk.
+    if (RT_KNOB_ON(poll_mode)) {
+        if (!fs_save_try_commits(&n, slot, sizeof slot)) return;
+    } else {
+        n = fs_save_commits(slot, sizeof slot);
+    }
     if (n == commits_before || !slot[0]) {
         // The game can take the request and still hold the autosave back (a fight in the Depths did): quick save then
         // takes its request back, so the game does not save some time later on its own, and says so
@@ -303,6 +322,12 @@ static int poll_locked(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx,
     uint64_t now = plat_now_ms();
     if (m.state == ST_IDLE) {
         if (plat_cas32(&g_request, REQ_NONE, REQ_LOAD) != REQ_LOAD || !quicksave_on()) return 0;
+        // Pad reads can continue during a commit. The request is already taken, so a load pressed now
+        // does not start later on the slot this save is replacing.
+        if (__atomic_load_n(&saving, __ATOMIC_ACQUIRE)) {
+            rt_log("quickload: ignored, a quick save is still being written");
+            return 0;
+        }
         char data[1200];
         path_of(data, sizeof data, "slot");
         if (plat_fs_kind(data) != PLAT_FS_DIR) { say(UI_QS_NONE, "quickload", "there is no quick save"); return 0; }

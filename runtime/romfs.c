@@ -35,9 +35,12 @@
 #include "cfg.h"
 #include "fs.h"
 #include "host.h"
+#include "input.h"
 #include "input_map.h"
+#include "line_hooks.h"
 #include "loadwin.h"
 #include "mods.h"
+#include "prompts_live.h"
 #include "romfs_config.h"
 #include "romfs_path.h"
 #include "audio_cat.h"
@@ -71,7 +74,9 @@ static char index_dir[2048];         // the directory of romfs-index.bin: the pr
 static char mount_names[ROMFS_MOUNTS][32];
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static uint64_t handles[NH];         // file index + 1; 0 is free
-static uint32_t handle_ovl[NH];      // overlay slot + 1 of an open handle, 0 = original
+static uint32_t handle_ovl[NH];      // overlay slot + 1 of an open handle, 0 = original, OV_CHAR a character model
+#define OV_CHAR 0x80000000u          // (char_model_open: Link's model served as this session's character; handle_size its size)
+static uint64_t handle_size[NH];
 static PlatFile *handle_file[NH];    // the handle's open overlay file, when handle_ovl is set
 static uint8_t handle_audio_cat[NH];  // the open file's sound category (audio_cat.c), AUDIO_CAT_UNKNOWN when not audio
 static Overlay *overlays;            // sorted by RomFS index after overlay_init
@@ -631,6 +636,19 @@ static int serve_generated(const char *rel, Overlay *base, void *out, size_t out
     return 1;
 }
 
+// For the lines' generated files (line_hooks.h; co-op's coop_romfs.c): read_served and serve_generated, the overlay a
+// file came from passed on as it is.
+void *romfs_read_served(const char *rel, void **base, size_t *n, const char *keeps) {
+    Overlay *o;
+    void *in = read_served(rel, &o, n, keeps);
+    *base = o;
+    return in;
+}
+int romfs_serve_generated(const char *rel, void *base, void *out, size_t out_n, const char *sub, const char *what,
+                          const char *keeps) {
+    return serve_generated(rel, base, out, out_n, sub, what, keeps);
+}
+
 // ---- the resource size table (restbl.c)
 
 // The decompressed size of a file's bytes as the game unpacks them: the content size its zstd frame records (.zs;
@@ -897,8 +915,10 @@ static int restbl_cache_use(const uint8_t key[32], Overlay *served, const char *
 // that mod's files, and each served mod file's entry raised to what its size needs (restbl_grow for a file the game
 // has, restbl_estimate for an added one), the members of the packs mods serve too (restbl_packs). Never lowers the
 // game's entries.
+static int chars_on;                 // char_model_init found character models (the table raises Link's model's entry)
+
 static void restbl_overlay(void) {
-    int player = 0;
+    int player = chars_on;
     for (size_t k = 0; k < noverlay; k++) player |= overlays[k].mod || overlays[k].prio == 1;
     if (!player || !restbl_rel[0]) return;
     static const char keeps[] = "mod files that grew may fail to load";
@@ -975,6 +995,7 @@ static void restbl_overlay(void) {
         raised += want && restbl_raise(out, key, want);
     }
     int packs = 0, lines = 0, members = restbl_packs(out, base, &packs, &lines);
+    if (chars_on) raised += char_model_restbl(out, base);   // Link's model as this session's character, the retargeted pack
     if (lines > 16) rt_log("RomFS: resource size table: %d more entries of pack members raised", lines - 16);
     restbl_free(base);
     if (!merged && !raised && !members && !served) {
@@ -1039,7 +1060,7 @@ static void *plain_mod_heapdef(size_t *n, const char **who) {
 }
 static int heapdef_overlay(void) {
     if (!res_heap_extra_kib() && !res_tex_heap_extra_bytes() && !res_grass_heap_extra_kib()
-        && !draw_distance_actor_heap_extra_kib()) return 0;
+        && !draw_distance_actor_heap_extra_kib() && !res_actor_heap_extra_kib()) return 0;
     static const char keeps[] = "the game keeps its own resolution";
     Overlay *base;
     size_t n;
@@ -1130,12 +1151,38 @@ static void draw_distance_overlay(int actor_grown) {
 // did not load (ROMFS_PROMPTS_*). The menu compares them with the settings in effect (ui/menu.cpp prompts_note).
 // Each folder keeps its name, but at a game resolution of another shape than 16:9 its files come from dir,
 // <name>-<w>x<h> (overlay_init), and ready is that one's.
-#define PROMPTS_FOLDERS 5   // the two Xbox folders, the two PlayStation ones, the PC one (overlay_init)
+#define PROMPTS_FOLDERS 6   // two Xbox, two PlayStation, PC, and live (overlay_init)
 static struct { const char *name; int ready; char dir[64]; } prompts_folders[PROMPTS_FOLDERS];
 static const char *prompts_wanted, *prompts_loaded;
 static int prompts_off;
+static int prompts_live_on;
+static int auto_pick;
 
 const char *romfs_prompts(void) { return prompts_loaded; }
+int romfs_prompts_live_loaded(void) { return prompts_live_on; }
+
+static void auto_resolve(void *arg) {
+    (void)arg;
+    char name[128];
+    int kind = input_pad_kind_now(name, sizeof name);
+    int got = input_prompts_for_pad(kind);
+    const char *style = got == PROMPTS_PLAYSTATION ? "playstation"
+                        : got == PROMPTS_XBOX ? "xbox"
+                        : got == PROMPTS_PC ? "pc"
+                        : "nintendo";
+    if (kind == PAD_KIND_NONE) rt_log("input: prompts = auto: no gamepad, PC prompts");
+    else if (kind == PAD_KIND_DISABLED) rt_log("input: prompts = auto: input is off (TOTK_INPUT=none), Nintendo prompts");
+    else rt_log("input: prompts = auto: %s for \"%s\"", style, name);
+    auto_pick = got;
+}
+
+int romfs_prompts_pick(void) {
+    static PlatOnce once = PLAT_ONCE_INIT;
+    int pick = input_prompts_pick(cfg_get("TOTK_PROMPTS"), cfg_value("TOTK_PAD_LAYOUT"));
+    if (pick != PROMPTS_AUTO) return pick;
+    plat_once(&once, auto_resolve, NULL);
+    return auto_pick;
+}
 
 int romfs_prompts_ready(const char *folder) {
     for (int i = 0; i < PROMPTS_FOLDERS; i++)
@@ -1260,12 +1307,13 @@ static void overlay_init(void) {
                    "or tools/make_romfs_patches.py --aspect %ux%u)", name, shape[0], shape[1]);
         }
     }
-    // one of each Xbox and PlayStation folder, then the PC one
+    // one of each Xbox and PlayStation folder, then the PC one, then live
     static const char *const layouts[2] = {"nintendo", "xbox"};
     for (int i = 0; i < PROMPTS_FOLDERS; i++) {
         const char *name = i < 2 ? input_prompts_folder(PROMPTS_XBOX, layouts[i])
                           : i < 4 ? input_prompts_folder(PROMPTS_PLAYSTATION, layouts[i - 2])
-                                  : input_prompts_folder(PROMPTS_PC, 0);
+                          : i == 4 ? input_prompts_folder(PROMPTS_PC, 0)
+                                   : input_prompts_folder(PROMPTS_LIVE, 0);
         char *dir = prompts_folders[i].dir;
         prompts_folders[i].name = name;
         if (wide) {
@@ -1278,8 +1326,9 @@ static void overlay_init(void) {
             snprintf(path, sizeof path, "%s/%s/manifest.tsv", index_dir, dir) < (int)sizeof path && plat_file_exists(path);
     }
     const char *layout = cfg_value("TOTK_PAD_LAYOUT");
-    int pick = input_prompts_pick(cfg_get("TOTK_PROMPTS"), layout);
-    const char *style = pick == PROMPTS_PC            ? "keyboard and mouse"
+    int pick = romfs_prompts_pick();
+    const char *style = pick == PROMPTS_LIVE          ? "live"
+                        : pick == PROMPTS_PC          ? "keyboard and mouse"
                         : pick == PROMPTS_PLAYSTATION ? "PlayStation"
                                                       : "Xbox";
     prompts_wanted = input_prompts_folder(pick, layout);
@@ -1317,7 +1366,9 @@ static void overlay_init(void) {
                                                 ? "TOTK_ROMFS_PATCHES is set"
                                                 : "their folder has no manifest.tsv (run the setup again)");
         rt_log("RomFS overlay: prompts = %s, but %s; Switch prompts stay",
-               pick == PROMPTS_PC ? "pc" : pick == PROMPTS_PLAYSTATION ? "playstation" : "xbox", why);
+               pick == PROMPTS_LIVE ? "live"
+               : pick == PROMPTS_PC ? "pc"
+               : pick == PROMPTS_PLAYSTATION ? "playstation" : "xbox", why);
     }
     // A folder the settings in effect ask for and the install lacks (an older setup, a failed setup step, a display
     // of another shape): its generator starts in the background for the next start when the setup's tools are next to
@@ -1348,16 +1399,22 @@ static void overlay_init(void) {
         if (wide) overlay_load(def, 0, 0);
         else if (plain_ok) overlay_load(plain, 0, 0);
     }
+    if (prompts_loaded && !strcmp(prompts_loaded, "romfs-patches-live")) {
+        prompts_live_on = 1;
+        prompts_live_loaded();
+    }
     restbl_collect();
     int port_layout = port_layout_loaded();
     overlay_contest();
     mods_overlay_log();
+    chars_on = coop_char_overlay();   // co-op line (coop_romfs.c): Player.pack for the character models
     layout_overlay(port_layout, out[0], out[1], wide);
     restbl_overlay();
     lw_count_end(LW_FILES);
     int actor_grown = heapdef_overlay();
     camera_overlay();
     draw_distance_overlay(actor_grown);
+    coop_romfs_overlay();   // co-op line (coop_romfs.c): the Bootup pack and the menus' sequences for a co-op session
     added_init();
     if (noverlay) qsort(overlays, noverlay, sizeof *overlays, overlay_order);
     for (size_t k = 1; k < noverlay; k++)   // overlay_contest left one per file; the generated ones replace in place
@@ -1511,6 +1568,12 @@ static int shape_spawn(const char *const *argv, const char *dir, const char *fol
     }
     plat_mutex_unlock(&shape_lock);
     return ok;
+}
+
+// The prompts are picked as overlay_init picks them (the VR thread can get here before it ran).
+int romfs_folders_prepare_for(unsigned w, unsigned h) {
+    const char *layout = cfg_value("TOTK_PAD_LAYOUT");
+    return romfs_folders_prepare(w, h, input_prompts_folder(input_prompts_pick(cfg_get("TOTK_PROMPTS"), layout), layout));
 }
 
 int romfs_folders_prepare(unsigned w, unsigned h, const char *prompts_folder) {
@@ -1877,7 +1940,8 @@ static void open_note(const char *p, uint32_t ov) {
     int32_t n = plat_inc32(&open_count);
     OpenNote *o = &open_ring[(uint32_t)(n - 1) % OPEN_RING];
     __atomic_store_n(&o->seq, 0, __ATOMIC_RELEASE);
-    o->who = ov ? owner_name(&overlays[ov - 1]) : "game";
+    // OV_CHAR: a co-op character model (char_model_open), not an overlay slot (overlays[OV_CHAR - 1] = crash, TASK-115)
+    o->who = ov == OV_CHAR ? "co-op character" : ov ? owner_name(&overlays[ov - 1]) : "game";
     snprintf(o->path, sizeof o->path, "%s", p);
     __atomic_store_n(&o->seq, n, __ATOMIC_RELEASE);
 }
@@ -1911,7 +1975,10 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
     if (i == UINT64_MAX) return FS_R_PATH_NOT_FOUND;
     uint32_t ov = overlay_slot(i);
     PlatFile *f = NULL;
-    if (ov) {
+    uint64_t csize = 0;
+    if (char_model_open(p, &f, &csize)) {   // Link's model as this session's character (char_model.c)
+        ov = OV_CHAR;
+    } else if (ov) {
         const Overlay *o = &overlays[ov - 1];
         f = open_read(o->path);
         Identity id;
@@ -1933,6 +2000,7 @@ uint32_t romfs_open(uint64_t *out, const char *path, int mode) {
             handles[j] = i + 1;
             handle_ovl[j] = ov;
             handle_file[j] = f;
+            handle_size[j] = csize;
             handle_audio_cat[j] = (uint8_t)cat;
             *out = ROMFS_HANDLE_BASE + j;
             plat_mutex_unlock(&lock);
@@ -1957,7 +2025,7 @@ static int handle_source(uint64_t h, PlatFile **f, uint64_t *base, uint64_t *siz
     if (ov) {
         *f = of;
         *base = 0;
-        *size = overlays[ov - 1].size;
+        *size = ov == OV_CHAR ? handle_size[j] : overlays[ov - 1].size;
     } else {
         Entry e = entry(i - 1);
         *f = image;
@@ -2001,12 +2069,15 @@ uint32_t romfs_size(int64_t *out, uint64_t h) {
 }
 
 void romfs_close(uint64_t h) {
-    PlatFile *f;
-    uint64_t base, size;
-    if (!handle_source(h, &f, &base, &size))
+    if (!romfs_handle(h))
         rt_fatal("RomFS: close of invalid file handle %#llx", (unsigned long long)h);
     uint64_t j = h - ROMFS_HANDLE_BASE;
+    // Validate and free under one lock so concurrent closes of the same handle cannot both pass.
     plat_mutex_lock(&lock);
+    if (!handles[j]) {
+        plat_mutex_unlock(&lock);
+        rt_fatal("RomFS: close of invalid file handle %#llx", (unsigned long long)h);
+    }
     PlatFile *of = handle_ovl[j] ? handle_file[j] : NULL;
     handles[j] = 0;
     handle_ovl[j] = 0;

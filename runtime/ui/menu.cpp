@@ -43,9 +43,11 @@ extern "C" {
 #include "input.h"
 #include "input_map.h"
 #include "input_wsys.h"
+#include "line_hooks.h"
 #include "mods.h"
 #include "perfmon.h"
 #include "platform/platform.h"
+#include "save_profiles.h"
 #include "sysinfo.h"
 #include "ui/menu.h"
 #include "ui_text.h"
@@ -268,7 +270,7 @@ static int vk_up(const MenuTarget *t) {
     ii.Queue = t->queue;
     ii.DescriptorPoolSize = 16;
     ii.MinImageCount = 2;
-    ii.ImageCount = 4;   // vertex buffers rotate per recorded frame: more than gfx_present.c's 2 frames in flight
+    ii.ImageCount = 6;   // vertex buffers rotate per recorded frame: more than gfx_present.c's 4 frames in flight
     ii.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     ii.UseDynamicRendering = true;
     g_vk_fmt = t->format;
@@ -417,7 +419,7 @@ extern "C" void menu_vk_release(void) {
 // TOTK_MENU_TEST_SET=<frame>:<key>=<value>[,<key>=<value>...][;<frame>:...]: cfg_set of each key (TOTK_ prefix
 // optional) at that presented frame; changes live settings with no input, menu open or not. totk.ini is written only by
 // the pseudo-key SAVE=1 (cfg_save, as a row change does; a failed write shows the menu's save note).
-enum { TAB_SCREEN, TAB_GAME, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_ADVANCED, TAB_MODS, TAB_CHEATS, TAB_COUNT };
+enum { TAB_SCREEN, TAB_GAME, TAB_GAMEMODS, TAB_VR, TAB_SOUND, TAB_CONTROLS, TAB_AMIIBO, TAB_ADVANCED, TAB_MODS, TAB_CHEATS, TAB_COUNT };
 enum { TEST_PAGE_FRAMES = 30, TEST_SETS = 16 };
 struct TestSet { uint64_t frame; char key[64], value[64]; };
 static struct {
@@ -560,7 +562,9 @@ static int folders_tick(bool now) {
     if (v != g_folders.seen) {
         g_folders.seen = v;
         const char *layout = cfg_value("TOTK_PAD_LAYOUT");
-        const char *want = input_prompts_folder(input_prompts_pick(cfg_get("TOTK_PROMPTS"), layout), layout);
+        int pick = input_prompts_pick(cfg_get("TOTK_PROMPTS"), layout);
+        if (pick == PROMPTS_AUTO) pick = romfs_prompts_pick();
+        const char *want = input_prompts_folder(pick, layout);
         // Without an output_res the display's shape: the default falls back to 1920x1080 while that shape lacks the
         // prompts' folder, and the folders made for it bring the shape back at the next start (cfg_screen_size).
         unsigned s[2] = {0, 0};
@@ -645,16 +649,18 @@ static void row_hud_width(void) {
     opt_choice_list("TOTK_HUD_WIDTH", UI_MENU_HUD_WIDTH, vals, names, n, UI_MENU_HUD_WIDTH_DESC);
 }
 
-// The 3D scene upscaler (vk_dlaa.c): off, NVIDIA DLSS, AMD FSR 3.1 or AMD FSR 4. An engine that cannot run here is
-// left out of the steps, and the note under the value says why; a totk.ini that names it anyway shows it, with the
-// same note. FSR 4 is Windows only (AMD ships no Linux libraries): elsewhere it is left out without a note.
-// Returns the value the settings name ("off", "dlss", "fsr3", "fsr4"; without scene_upscaler, dlaa = 1 is "dlss").
+// The 3D scene upscaler (vk_dlaa.c): off, NVIDIA DLSS, AMD FSR 3.1 or AMD FSR 4, Intel XeSS. An engine that cannot
+// run here is left out of the steps, and the note under the value says why; a totk.ini that names it anyway shows it,
+// with the same note. Unselected XeSS hides its missing-library note so players without libxess.dll do not see it under
+// other choices, while DLSS and FSR 4 keep theirs. FSR 4 and XeSS are Windows only (AMD and Intel ship no Linux
+// libraries): elsewhere they are left out without a note.
+// Returns the value the settings name ("off", "dlss", "fsr3", "fsr4", "xess"; without scene_upscaler, dlaa = 1 is "dlss").
 static const char *row_scene_upscaler(void) {
-    enum { N = 4 };
-    static const char *const all[N] = {"off", "dlss", "fsr3", "fsr4"};
-    static const int engines[N] = {UPSCALER_OFF, UPSCALER_DLSS, UPSCALER_FSR3, UPSCALER_FSR4};
+    enum { N = 5 };
+    static const char *const all[N] = {"off", "dlss", "fsr3", "fsr4", "xess"};
+    static const int engines[N] = {UPSCALER_OFF, UPSCALER_DLSS, UPSCALER_FSR3, UPSCALER_FSR4, UPSCALER_XESS};
     static const UiTextId ids[N] = {UI_MENU_SCENE_UPSCALER_OFF, UI_MENU_SCENE_UPSCALER_DLSS, UI_MENU_SCENE_UPSCALER_FSR3,
-                                    UI_MENU_SCENE_UPSCALER_FSR4};
+                                    UI_MENU_SCENE_UPSCALER_FSR4, UI_MENU_SCENE_UPSCALER_XESS};
     const char *now = cfg_scene_upscaler();
     const char *vals[N], *names[N];
     static char note[256];
@@ -662,11 +668,15 @@ static const char *row_scene_upscaler(void) {
     int n = 0, cur = -1;
     for (int i = 0; i < N; i++) {
         int why = vk_upscaler_missing(engines[i]);
-        if (why && (why != UPSCALER_MISSING_OS || !strcmp(now, all[i]))) {
+        if (why && ((why != UPSCALER_MISSING_OS && engines[i] != UPSCALER_XESS) || !strcmp(now, all[i]))) {
             UiTextId t = engines[i] == UPSCALER_FSR4
                              ? (why == UPSCALER_MISSING_DLL  ? UI_MENU_SCENE_UPSCALER_NO_FSR4_DLL
                                 : why == UPSCALER_MISSING_OS ? UI_MENU_SCENE_UPSCALER_NO_FSR4_OS
                                                              : UI_MENU_SCENE_UPSCALER_NO_FSR4_GPU)
+                         : engines[i] == UPSCALER_XESS
+                             ? (why == UPSCALER_MISSING_DLL  ? UI_MENU_SCENE_UPSCALER_NO_XESS_DLL
+                                : why == UPSCALER_MISSING_OS ? UI_MENU_SCENE_UPSCALER_NO_XESS_OS
+                                                             : UI_MENU_SCENE_UPSCALER_NO_XESS_GPU)
                          : why == UPSCALER_MISSING_DLL ? UI_MENU_SCENE_UPSCALER_NO_DLSS_DLL
                                                        : UI_MENU_SCENE_UPSCALER_NO_DLSS_GPU;
             size_t k = strlen(note);
@@ -977,6 +987,8 @@ static void update_card(const updates::State &u, float scale) {
     opt_custom_item("##updates", details);
 }
 
+static void restart_confirm(bool footer = false, bool profiles = false);
+
 static void tab_game(float scale, const updates::State &u) {
     opt_begin("##game", scale);
     row_fps_limit();
@@ -994,9 +1006,17 @@ static void tab_game(float scale, const updates::State &u) {
     opt_choice("TOTK_OPERATION_MODE", UI_MENU_OPERATION_MODE, mode, 2, UI_MENU_OPERATION_MODE_DESC);
     opt_toggle("TOTK_ASSUME_FOCUS", UI_MENU_ASSUME_FOCUS, UI_MENU_ASSUME_FOCUS_DESC);
     opt_toggle("TOTK_DISCORD_RPC", UI_MENU_DISCORD_RPC, UI_MENU_DISCORD_RPC_DESC);
+    bool pick = false;
+    if (int active = save_profile_active()) {
+        char player[64];
+        snprintf(player, sizeof player, menu_text(UI_MENU_PLAYER), active);
+        pick = opt_button("##profiles", UI_MENU_SAVE_PROFILE, UI_MENU_SAVE_PROFILE_DESC, player);
+    }
     row_play_time();
     update_card(u, scale);
     opt_end();
+    if (pick) ImGui::OpenPopup("##profiles");
+    restart_confirm(false, true);
 }
 
 // The output device row: System default (TOTK_AUDIO_DEVICE unset) and the playback devices SDL lists, by name. The list
@@ -1024,6 +1044,28 @@ static void row_audio_device(void) {
     int cur = strcmp(cfg_value("TOTK_AUDIO_DEVICE"), "default") ? -1 : 0;   // "default" in totk.ini is the first row
     opt_choice_list("TOTK_AUDIO_DEVICE", UI_MENU_AUDIO_DEVICE, vals, names, g_audio_n + 1, UI_MENU_AUDIO_DEVICE_DESC,
                     cur);
+}
+
+static void tab_gamemods(float scale) {
+    opt_begin("##gamemods", scale);
+    coop_menu_rows();   // co-op line (ui/coop_menu.cpp): who the others see this player as
+    qol_menu_rows();    // QoL line (qol_menu.c): a build without qol.c (TASK-150: the public add-on) has no QoL rows
+    opt_end();
+}
+
+// ---- VR (--vr): comfort settings, every row live
+static void tab_vr(float scale) {
+    opt_begin("##vr", scale);
+    vr_menu_rows();   // VR line (vr_menu.c)
+    opt_end();
+}
+
+// C entry points to the option rows (ui/option_rows.h) for the lines' rows written in C (line_hooks.h: vr_menu.c,
+// qol_menu.c); true when the row changed its setting this frame.
+extern "C" int menu_opt_toggle(const char *key, UiTextId label, UiTextId desc) { return opt_toggle(key, label, desc); }
+extern "C" int menu_opt_slider(const char *key, UiTextId label, float lo, float hi, UiTextId desc, float step,
+                               const char *fmt) {
+    return opt_slider(key, label, lo, hi, desc, step, fmt);
 }
 
 static void tab_sound(float scale) {
@@ -1144,7 +1186,9 @@ static void rows_freecam(void) {
 static const char *prompts_note(bool *restart) {
     *restart = false;
     const char *layout = cfg_value("TOTK_PAD_LAYOUT"), *used = romfs_prompts();
-    const char *want = input_prompts_folder(input_prompts_pick(cfg_get("TOTK_PROMPTS"), layout), layout);
+    int pick = input_prompts_pick(cfg_get("TOTK_PROMPTS"), layout);
+    if (pick == PROMPTS_AUTO) pick = romfs_prompts_pick();
+    const char *want = input_prompts_folder(pick, layout);
     if (want == used || (want && used && !strcmp(want, used))) return nullptr;
     // A game resolution of another shape needs a folder of its own for the prompts (<folder>-<w>x<h>, one per shape).
     // The setup writes it for the shapes of the displays it saw and the prompts totk.ini had then; at another shape
@@ -1168,14 +1212,48 @@ static const char *prompts_note(bool *restart) {
 // the game stays when totk.ini cannot be written, as the new prompts would not come back. From the Cheats tab
 // (restart_rebuild) Restart also lets the next start rebuild for cheats whose last rebuild failed (cheats_rebuild_allow).
 static bool restart_rebuild;
-static void restart_confirm(bool footer = false) {
+static void restart_confirm(bool footer, bool profiles) {
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    if (!ImGui::BeginPopupModal(footer ? "##footer_restart" : "##restart_confirm", nullptr,
-                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize))
+    const char *id = profiles ? "##profiles" : footer ? "##footer_restart" : "##restart_confirm";
+    if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize))
         return;
     g_modal = true;
+    static int player;
+    if (profiles) {
+        if (ImGui::IsWindowAppearing() || !save_profile_available(player)) player = save_profile_active();
+        ImGui::TextColored(ImVec4(0.93f, 0.76f, 0.33f, 1), "%s", menu_text(UI_MENU_SAVE_PROFILE));
+        ImGui::Separator();
+        char labels[SAVE_PROFILES][128];
+        float max_w = 0;
+        for (int i = 1; i <= SAVE_PROFILES; i++) {
+            if (!save_profile_available(i)) continue;
+            char name[64];
+            snprintf(name, sizeof name, menu_text(UI_MENU_PLAYER), i);
+            if (i == save_profile_active())
+                snprintf(labels[i - 1], sizeof labels[i - 1], menu_text(UI_MENU_PRESENT_IN_USE), name);
+            else snprintf(labels[i - 1], sizeof labels[i - 1], "%s", name);
+            max_w = fmaxf(max_w, ImGui::CalcTextSize(labels[i - 1]).x);
+        }
+        const ImGuiStyle &style = ImGui::GetStyle();
+        float fs = ImGui::GetFontSize();
+        float time_x = fmaxf(fs * 14, style.WindowPadding.x + ImGui::GetFrameHeight() + style.ItemInnerSpacing.x +
+                                          max_w + fs * 1.5f);
+        for (int i = 1; i <= SAVE_PROFILES; i++) {
+            if (!save_profile_available(i)) continue;
+            ImGui::RadioButton(labels[i - 1], &player, i);
+            uint64_t t;
+            ImGui::SameLine(time_x);
+            if (save_profile_time(i, &t))
+                ImGui::TextDisabled(menu_text(UI_MENU_PLAY_TIME_HM), (unsigned long long)(t / 3600),
+                                    (unsigned)(t / 60 % 60));
+            else ImGui::TextDisabled("--");
+        }
+        ImGui::Separator();
+        ImGui::PushTextWrapPos(fmaxf(fs * 26, time_x + fs * 7));
+    }
     ImGui::TextUnformatted(menu_text(UI_MENU_RESTART_CONFIRM));
-    bool saving = fs_save_busy() != 0;
+    if (profiles) ImGui::PopTextWrapPos();
+    bool saving = fs_save_busy() || (profiles && quicksave_saving());
     if (saving || !cfg_last_save_ok())
         ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.35f, 1), "%s",
                            menu_text(saving ? UI_MENU_RESTART_SAVING : UI_MENU_SAVE_FAILED));
@@ -1186,8 +1264,8 @@ static void restart_confirm(bool footer = false) {
     bool close = ImGui::Button(no, ImVec2(bw, 0));
     if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
     ImGui::SameLine();
-    ImGui::BeginDisabled(saving);
-    if (ImGui::Button(yes, ImVec2(bw, 0)) && cfg_save()) {
+    ImGui::BeginDisabled(saving || (profiles && player == save_profile_active()));
+    if (ImGui::Button(yes, ImVec2(bw, 0)) && (profiles ? save_profile_select(player) : cfg_save())) {
         if (restart_rebuild) cheats_rebuild_allow();
         gfx_window_request_restart();
     }
@@ -1197,7 +1275,7 @@ static void restart_confirm(bool footer = false) {
     if (close) {
         ImGui::CloseCurrentPopup();
         restart_rebuild = false;
-        if (!footer) opt_focus_key("##restart");   // back on the row it came from
+        if (!footer) opt_focus_key(profiles ? "##profiles" : "##restart");   // back on the row it came from
     }
     ImGui::EndPopup();
 }
@@ -1228,15 +1306,25 @@ static void rows_gameplay_tweaks(void) {
                UI_MENU_GAMEPLAY_MAP_ZOOM_SENSITIVITY_DESC, 0.05f, "%.2fx");
 }
 
+static void row_overlay_pad() {
+    static const char *const values[] = {"default", "none"};
+    const char *names[] = {menu_text(UI_MENU_PERF_OVERLAY_PAD_DEFAULT), menu_text(UI_MENU_OFF)};
+    // Use the runtime setting interpretation; mixed case and unknown values still have an effective choice.
+    int cur = cfg_perf_overlay_pad_enabled() ? 0 : 1;
+    opt_choice_list("TOTK_PERF_OVERLAY_PAD", UI_MENU_PERF_OVERLAY_PAD, values, names, 2,
+                    UI_MENU_PERF_OVERLAY_PAD_DESC, cur);
+}
+
 static void tab_controls(float scale) {
     opt_begin("##controls", scale);
     static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX};
     opt_choice("TOTK_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 3, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note());
+    row_overlay_pad();
     static const UiTextId prompts[] = {UI_MENU_PROMPTS_NINTENDO, UI_MENU_PROMPTS_XBOX, UI_MENU_PROMPTS_PLAYSTATION,
-                                       UI_MENU_PROMPTS_PC};
+                                       UI_MENU_PROMPTS_PC, UI_MENU_PROMPTS_AUTO, UI_MENU_PROMPTS_LIVE};
     bool restart;
     const char *note = prompts_note(&restart);
-    opt_choice("TOTK_PROMPTS", UI_MENU_PROMPTS, prompts, 4, UI_MENU_PROMPTS_DESC, note);
+    opt_choice("TOTK_PROMPTS", UI_MENU_PROMPTS, prompts, input_prompts_live_ok() ? 6 : 5, UI_MENU_PROMPTS_DESC, note);
     folders_retry("##prompts_prepare", ROMFS_NEED_PROMPTS | ROMFS_NEED_SHAPED_PROMPTS);
     bool ask = restart && opt_button("##restart", UI_MENU_RESTART, UI_MENU_RESTART_DESC);
     opt_toggle("TOTK_MOTION", UI_MENU_MOTION, UI_MENU_MOTION_DESC);
@@ -1273,6 +1361,7 @@ static void tab_controls(float scale) {
     row_quicksave_keys();
     if (rt_game_version != 143) opt_disable_next(UI_MENU_FREECAM_PAD_V143);   // the patch set is 1.4.3's only
     opt_toggle("TOTK_EXIT_BUTTONS", UI_MENU_EXIT_BUTTONS, UI_MENU_EXIT_BUTTONS_DESC);
+    opt_toggle("TOTK_TOGGLE_ZL", UI_MENU_TOGGLE_ZL, UI_MENU_TOGGLE_ZL_DESC);
     row_walk_key();
     opt_slider("TOTK_WALK_SCALE", UI_MENU_WALK_SCALE, 0.2f, 0.9f, UI_MENU_WALK_SCALE_DESC, 0.01f, "%.2f");
     rows_freecam();
@@ -1349,11 +1438,11 @@ static bool validation_layer_present(void) {
 
 // Every setting the menu shows back to its default (the environment's keys stay), written to totk.ini.
 static void reset_all(void) {
-    const char *keys[256 + ACTION_COUNT];   // room for cfg.c metas and the Controls tab's bindings
+    const char *keys[512 + ACTION_COUNT];   // room for cfg.c metas and the Controls tab's bindings
     char bindings[ACTION_COUNT][BINDS_KEY_LEN];
     const char *bind_keys[ACTION_COUNT];
     int n = 0;
-    for (const CfgMeta *m; n < 256 && (m = cfg_meta_at(n)); n++) keys[n] = m->key;
+    for (const CfgMeta *m; n < 512 && (m = cfg_meta_at(n)); n++) keys[n] = m->key;
     if (cfg_meta_at(n)) rt_log("menu: reset covers the first %d settings only; raise keys[] in reset_all", n);
     binds_setting_keys(bindings, bind_keys);
     for (int a = 0; a < ACTION_COUNT; a++) keys[n++] = bind_keys[a];
@@ -1481,9 +1570,17 @@ static void tab_advanced(float scale) {
     }
 }
 
-static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN,   UI_MENU_TAB_GAME,   UI_MENU_TAB_SOUND,
-                                              UI_MENU_TAB_CONTROLS, UI_MENU_TAB_AMIIBO, UI_MENU_TAB_ADVANCED,
-                                              UI_MENU_TAB_MODS,     UI_MENU_TAB_CHEATS};
+// The VR tab shows only while VR is on (--vr / vr = 1 and OpenXR started: vk_xr.c); everyone else's menu is unchanged.
+static bool tab_shown(int k) { return k != TAB_VR || vk_xr_world(); }
+static int tab_step(int from, int step) {   // the next shown tab in that direction
+    int k = from;
+    do k = (k + step + TAB_COUNT) % TAB_COUNT;
+    while (!tab_shown(k) && k != from);
+    return k;
+}
+static const UiTextId kTabNames[TAB_COUNT] = {UI_MENU_TAB_SCREEN,   UI_MENU_TAB_GAME,   UI_MENU_TAB_GAMEMODS, UI_MENU_TAB_VR, UI_MENU_TAB_SOUND,
+                                              UI_MENU_TAB_CONTROLS, UI_MENU_TAB_AMIIBO,
+                                              UI_MENU_TAB_ADVANCED, UI_MENU_TAB_MODS,   UI_MENU_TAB_CHEATS};
 static int g_tab;               // the tab shown
 static int g_tab_request = -1;  // select this tab at the next layout; -1 none
 static int g_focus_page = -1;   // this tab's first row takes the cursor once it is shown; -1 none
@@ -1661,7 +1758,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale, const updates::Stat
              : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_Q, false) ? -1
                                                                                                          : 0;
     g_modal = false;   // each open confirmation sets it again, including the footer on any tab
-    if (step) g_tab_request = (g_tab + step + TAB_COUNT) % TAB_COUNT;
+    if (step) g_tab_request = tab_step(g_tab, step);
     if (g_tab_request >= 0) g_focus_page = g_tab_request;   // the new page's first row takes the cursor
 
     const ImGuiStyle &st = ImGui::GetStyle();
@@ -1670,6 +1767,7 @@ static void layout_menu(uint32_t w, uint32_t h, float scale, const updates::Stat
     if (save_failed) bottom += ImGui::GetTextLineHeightWithSpacing();
     if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons)) {
         for (int k = 0; k < TAB_COUNT; k++) {
+            if (!tab_shown(k)) continue;
             char label[128];
             bool badge = k == TAB_GAME && u.phase == updates::Available;
             snprintf(label, sizeof label, "  %s%s  ###tab%d", menu_text(kTabNames[k]), badge ? "   " : "", k);
@@ -1696,6 +1794,8 @@ static void layout_menu(uint32_t w, uint32_t h, float scale, const updates::Stat
             switch (k) {
             case TAB_SCREEN: tab_screen(scale); break;
             case TAB_GAME: tab_game(scale, u); break;
+            case TAB_GAMEMODS: tab_gamemods(scale); break;
+            case TAB_VR: tab_vr(scale); break;
             case TAB_MODS: tab_mods(scale); break;
             case TAB_SOUND: tab_sound(scale); break;
             case TAB_CONTROLS: tab_controls(scale); break;
@@ -1918,6 +2018,7 @@ static void perf_picture(const MenuTarget *t, const ImVec4 &c) {
         snprintf(v[6], sizeof v[6], "%s, %s",
                  menu_text(up == UPSCALER_FSR4   ? UI_MENU_SCENE_UPSCALER_FSR4
                            : up == UPSCALER_FSR3 ? UI_MENU_SCENE_UPSCALER_FSR3
+                           : up == UPSCALER_XESS ? UI_MENU_SCENE_UPSCALER_XESS
                                                  : UI_MENU_SCENE_UPSCALER_DLSS),
                  menu_text(mt));
     }
@@ -2131,6 +2232,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         if (u.phase == updates::Failed) g_installing.store(false);
         if (u.phase == updates::Ready && !fs_save_busy()) gfx_window_request_close();
     }
+    int coop_shown = coop_menu_overlay_begin();   // co-op line (ui/coop_menu.cpp): name tags or the respawn fade to draw
     if (!open) {
         // closed: the last change goes to totk.ini now, and the folders it needs start being made
         if (g_save_pending) g_save_pending = opt_save_tick(1) | folders_tick(true);
@@ -2140,7 +2242,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             g_tab_request = 0;
             set_open(1);
             open = true;
-        } else if (!g_perf_mode && !toast_live() && notice_left <= 0) {
+        } else if (!g_perf_mode && !coop_shown && !toast_live() && notice_left <= 0) {
             return 0;
         }
     }
@@ -2196,6 +2298,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     ImGui::NewFrame();
     int folders_wait = open ? folders_tick(false) : 0;   // before the rows, whose notes it sets
     if (open) layout_menu(t->width, t->height, scale, u);
+    coop_menu_overlay_draw(t->width, t->height, scale, shot);   // co-op line: the name tags, the respawn fade
     perf_draw(t, scale);
     if (notice_left > 0) update_notice(t, scale, u.version);
     toast_draw(t, scale);
@@ -2207,7 +2310,9 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
         const char *dir = cfg_get("TOTK_MENU_TEST_DIR");
         snprintf(path, sizeof path, "%s/menu-test-%llu-%d.png", dir ? dir : ".", (unsigned long long)frame, g_test.page);
         *shot = path;
-        if (++g_test.page == TAB_COUNT) {
+        do ++g_test.page;
+        while (g_test.page < TAB_COUNT && !tab_shown(g_test.page));
+        if (g_test.page == TAB_COUNT) {
             g_test.page = -1;
             set_open(0);   // the next frame lays out nothing
         } else {

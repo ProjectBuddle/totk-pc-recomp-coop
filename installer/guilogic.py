@@ -17,10 +17,10 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import ini
+from . import ini, lines
 from . import state as statefile
 from .events import render
 
@@ -30,8 +30,8 @@ UI_LANGUAGES = ('en', 'ru', 'pt-BR', 'zh-Hans', 'de', 'fr', 'es', 'it', 'nl', 'j
 UI_LANGUAGE_LABELS = {'en': 'English', 'ru': 'Русский', 'pt-BR': 'Português (Brasil)', 'zh-Hans': '简体中文',
                       'de': 'Deutsch', 'fr': 'Français', 'es': 'Español', 'it': 'Italiano', 'nl': 'Nederlands',
                       'ja': '日本語', 'ko': '한국어', 'vi': 'Tiếng Việt'}
-STEP_ORDER = ('check', 'kit', 'fonts', 'extract', 'lift', 'compile', 'prepare', 'pc_prompts', 'shapes', 'dlss',
-              'fsr', 'cleanup')
+STEP_ORDER = tuple(lines.step_order(('check', 'kit', 'fonts', 'extract', 'lift', 'compile', 'prepare', 'pc_prompts',
+                                      'shapes', 'dlss', 'fsr', 'cleanup')))   # with the code lines' steps (installer/lines)
 # message parameter -> catalog id prefix of the names that replace its raw values
 PARAM_NAMES = {'lang': 'lang.', 'known': 'lang.', 'step': 'step.', 'input': 'param.input.'}
 LANG_PT_BR = 0x0416   # Portuguese (Brazil), the whole LANGID: Portugal's Portuguese stays English
@@ -45,8 +45,9 @@ GAME_LANGUAGE_FOR_UI = {'ru': 'ru', 'pt-BR': 'pt-BR', 'de': 'de', 'fr': 'fr', 'e
 
 
 def load_texts(lang):
+    """text/<lang>.json with the code lines' texts of that language (installer/lines texts) merged in."""
     path = TEXT / f'{lang}.json'
-    return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    return {**(json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}), **lines.texts(lang)}
 
 
 class Catalog:
@@ -205,6 +206,7 @@ class Form:
     dest: str = ''
     dlss: bool = False
     fsr: bool = False
+    options: dict = field(default_factory=dict)   # the code lines' tick boxes: CLI option name -> ticked (GUI_OPTIONS)
 
     def installed_state(self):
         """The recorded state of the install folder (totk-install.json), or None. Never raises."""
@@ -259,6 +261,7 @@ class Form:
             cmd.append('--dlss')
         if self.fsr:
             cmd.append('--fsr')
+        cmd += [f'--{name}' for name, on in self.options.items() if on]
         return cmd
 
 

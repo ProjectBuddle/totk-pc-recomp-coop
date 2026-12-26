@@ -66,6 +66,8 @@ int romfs_patches_loaded(void);                            // a romfs-patches ma
 enum { ROMFS_PROMPTS_OK, ROMFS_PROMPTS_MISSING, ROMFS_PROMPTS_FAILED, ROMFS_PROMPTS_SHAPE, ROMFS_PROMPTS_MODS,
        ROMFS_PROMPTS_PATCHES };
 const char *romfs_prompts(void);
+int romfs_prompts_live_loaded(void);   // 1 when romfs-patches-live is in use (game 1.4.3, prompts = live)
+int romfs_prompts_pick(void);          // prompts setting resolved for PROMPTS_AUTO
 int romfs_prompts_ready(const char *folder);
 // The folders a start at game resolution w x h with prompts_folder (input_prompts_folder; NULL for the game's own
 // prompts) and the selected HUD width needs and that have no manifest: ROMFS_NEED_PROMPTS, prompts_folder itself (16:9);
@@ -80,6 +82,8 @@ int romfs_folders_can_prepare(void);
 // processes the game does not wait for; the next start loads the result. 1 when every one runs, 0 when none was
 // missing, the tools are not there or one could not start.
 int romfs_folders_prepare(unsigned w, unsigned h, const char *prompts_folder);
+// The same for another output size with the prompts this start picked (vk_xr.c: a headset's next picture shape).
+int romfs_folders_prepare_for(unsigned w, unsigned h);
 int romfs_prompts_off(const char *folder);
 const char *romfs_overlay(size_t k, const char **file, uint64_t *size, int *is_added);   // RomFS path of overlay k
 void fs_trace(const char *what, const char *path);         // TOTK_TRACE=fs: one line per open
@@ -96,6 +100,8 @@ void fs_save_flush(void);                                  // wait for a save Co
                                                            // every exit path calls it before the process ends
 uint32_t fs_save_commits(char *slot, size_t cap);          // commits that changed save files; slot: the save folder
                                                            // (slot_00 ...) the last one wrote first
+// Nonblocking snapshot for a pad read. Returns 0 while busy and leaves both outputs untouched.
+int fs_save_try_commits(uint32_t *count, char *slot, size_t cap);
 int fs_save_copy_slot(const char *slot, const char *dst);  // a folder of the newest save copied to dst (replaced)
 void fs_save_read_from(const char *dir);                   // quick load: reads of save:/slot_NN/<file> open dir/<file>
                                                            // while dir is set; NULL ends it

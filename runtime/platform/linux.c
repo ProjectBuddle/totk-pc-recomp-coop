@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -514,6 +515,11 @@ void plat_timer_1ms(void) { prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0); }
 
 int plat_power_full(void) { return -1; }
 
+int plat_process_tune(char *why, size_t n) {
+    (void)why, (void)n;
+    return -1;
+}
+
 int plat_perf_core_setup(char *why, size_t n) {
     snprintf(why, n, "not done on Linux");
     return 0;
@@ -754,14 +760,19 @@ int plat_append_write(PlatAppend *f, const void *data, size_t n) {
     return k == (ssize_t)n;
 }
 
-// Flushes the directory holding path, so a rename into it survives a crash.
-static void sync_dir_of(const char *path) {
-    char dir[PATH_MAX];
-    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir) return;
+static int parent_path(const char *path, char dir[PATH_MAX]) {
+    if (snprintf(dir, PATH_MAX, "%s", path) >= PATH_MAX) return 0;
     char *slash = strrchr(dir, '/');
     if (slash == dir) slash[1] = 0;
     else if (slash) *slash = 0;
     else strcpy(dir, ".");
+    return 1;
+}
+
+// Flushes the directory holding path, so a rename into it survives a crash.
+static void sync_dir_of(const char *path) {
+    char dir[PATH_MAX];
+    if (!parent_path(path, dir)) return;
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd >= 0) {
         fsync(fd);
@@ -780,11 +791,36 @@ int plat_file_write_atomic(const char *path, const void *data, size_t n) {
     // player made read-only stays as it is on both.
     if (access(path, W_OK) && errno != ENOENT) return 0;
     char tmp[PATH_MAX + 48];
-    int len = snprintf(tmp, sizeof tmp, "%s.%u.%u.tmp", path, plat_process_id(), plat_thread_id());
+    // A previous run in the same PID namespace may have left its old staging name behind.
+    uint32_t nonce = 0;
+    plat_random(&nonce, sizeof nonce);
+    int len = snprintf(tmp, sizeof tmp, "%s.%u.%u.%08x.tmp", path, plat_process_id(), plat_thread_id(), nonce);
     if (len < 0 || len >= (int)sizeof tmp) return 0;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return 0;
-    int ok = write_all(fd, data, n) && fsync(fd) == 0;
+    // Steam can stop the game during a large pipeline cache write. Keep the file unnamed until
+    // the flush finishes so the kernel drops it if the writer exits (#1951).
+    char dir[PATH_MAX];
+    if (!parent_path(path, dir)) return 0;
+    int fd = open(dir, O_WRONLY | O_TMPFILE | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        if (!write_all(fd, data, n) || fsync(fd)) {
+            close(fd);
+            return 0;
+        }
+        char source[64];
+        snprintf(source, sizeof source, "/proc/self/fd/%d", fd);
+        if (linkat(AT_FDCWD, source, AT_FDCWD, tmp, AT_SYMLINK_FOLLOW)) {
+            int err = errno;
+            close(fd);
+            if (err == EEXIST) return 0;
+            fd = -1;
+        }
+    }
+    int ok = 1;
+    if (fd < 0) {   // filesystems without O_TMPFILE or sandboxes without /proc/self/fd
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd < 0) return 0;
+        ok = write_all(fd, data, n) && fsync(fd) == 0;
+    }
     ok = close(fd) == 0 && ok;
     if (ok && !rename(tmp, path)) {
         sync_dir_of(path);
@@ -847,6 +883,10 @@ int plat_file_list(const char *dir, const char *ext, int (*cb)(const char *name,
 #define PS_LIMIT (1ull << 39)
 enum { PS_FREE, PS_RESERVED, PS_NONE, PS_READ, PS_RW };   // PS_NONE.. are committed: PLAT_PROT_* + PS_NONE
 static uint8_t *pstate;
+// plat_mem_read's direct copy (TASK-132): a fault inside it jumps back (fault_handler) instead of ending the process
+static __thread sigjmp_buf safe_read_env;
+static __thread volatile int safe_read_on;
+static int fault_installed;
 static int ww_fd = -1, pm_fd = -1;   // userfaultfd and /proc/self/pagemap; -1 when write watch is unavailable
 static PlatMutex vm_lock = PLAT_MUTEX_INIT;
 
@@ -935,9 +975,13 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     return v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
 }
 
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset, int *complete) {
+    if (complete) *complete = 1;
     if (!max || !n) return 0;
-    if (ww_fd < 0) return UINT64_MAX;
+    if (ww_fd < 0) {
+        if (complete) *complete = 0;
+        return UINT64_MAX;
+    }
     struct page_region r[256];
     uint64_t got = 0;
     for (uint64_t at = addr, end = addr + n; at < end && got < max;) {
@@ -953,7 +997,10 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
                                   .category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
                                   .return_mask = PAGE_IS_WRITTEN};
         long k = ioctl(pm_fd, PAGEMAP_SCAN, &arg);
-        if (k < 0) return UINT64_MAX;
+        if (k < 0) {   // earlier chunks already reset their pages' bits: hand those pages back, do not lose them
+            if (complete) *complete = 0;
+            return got ? got : UINT64_MAX;
+        }
         for (long i = 0; i < k; i++)
             for (uint64_t p = r[i].start; p < r[i].end && got < max; p += PG) pages[got++] = p;
         if (arg.walk_end <= at) break;
@@ -973,6 +1020,7 @@ static void fault_handler(int sig, siginfo_t *si, void *uc) {
     ucontext_t *u = uc;
     long err = u->uc_mcontext.gregs[REG_ERR];
     if (sig == SIGSEGV && fault_hook && (err & 2) && fault_hook((uint64_t)(uintptr_t)si->si_addr)) return;
+    if ((sig == SIGSEGV || sig == SIGBUS) && safe_read_on) siglongjmp(safe_read_env, 1);   // plat_mem_read's direct copy
     uintptr_t rip = (uintptr_t)u->uc_mcontext.gregs[REG_RIP];
     Dl_info at, self;
     if (crash_fn) {
@@ -1008,6 +1056,7 @@ static void fault_install(void) {
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
+    __atomic_store_n(&fault_installed, 1, __ATOMIC_RELEASE);   // plat_mem_read may copy directly from now on
 }
 
 void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
@@ -1044,9 +1093,52 @@ void plat_reexec(void) {
     _exit(70);
 }
 
+// TASK-132 (the co-op's 2-per-second stutter: ~3000 reads per enemy walk, each a process_vm_readv plus a getpid, 60-90 ms on the
+// frame's thread): guest memory whose pages are all committed readable (pstate) is copied directly; anything else, and a page
+// decommitted by another thread between the check and the copy (the fault comes back here through fault_handler's
+// safe_read_env), goes the old way. The pid is cached (glibc no longer does), reset in a forked child.
+static pid_t mem_pid;
+static void mem_pid_reset(void) { mem_pid = 0; }
+static void mem_pid_atfork(void) { pthread_atfork(NULL, NULL, mem_pid_reset); }
+static int mem_read_direct(uint64_t addr, void *out, size_t n) {
+    static int off = -1;   // test switch TOTK_MEM_DIRECT=0: every read through process_vm_readv, as before (A/B measurements)
+    if (off < 0) { const char *e = getenv("TOTK_MEM_DIRECT"); off = e && *e == '0'; }
+    if (off || !fault_installed || !pstate || !n || addr + n > PS_LIMIT || addr + n < addr) return 0;
+    for (uint64_t i = addr / PG, e = (addr + n - 1) / PG; i <= e; i++)
+        if (pstate[i] < PS_READ) return 0;
+    if (sigsetjmp(safe_read_env, 0)) {
+        safe_read_on = 0;
+        return 0;
+    }
+    safe_read_on = 1;
+    memcpy(out, (const void *)(uintptr_t)addr, n);
+    safe_read_on = 0;
+    return 1;
+}
+// TASK-132 counters for the stutter report: every read, those through process_vm_readv, the slowest of those (ns).
+static uint64_t mem_reads, mem_slow, mem_max_ns;
 int plat_mem_read(uint64_t addr, void *out, size_t n) {
+    __atomic_add_fetch(&mem_reads, 1, __ATOMIC_RELAXED);
+    if (mem_read_direct(addr, out, n)) return 1;
+    if (!mem_pid) {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        pthread_once(&once, mem_pid_atfork);
+        mem_pid = getpid();
+    }
     struct iovec local = {out, n}, remote = {(void *)(uintptr_t)addr, n};
-    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)n;
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int ok = process_vm_readv(mem_pid, &local, 1, &remote, 1, 0) == (ssize_t)n;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    uint64_t ns = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + (uint64_t)(t1.tv_nsec - t0.tv_nsec);
+    __atomic_add_fetch(&mem_slow, 1, __ATOMIC_RELAXED);
+    for (uint64_t m = __atomic_load_n(&mem_max_ns, __ATOMIC_RELAXED); ns > m && !__atomic_compare_exchange_n(&mem_max_ns, &m, ns, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED);) {}
+    return ok;
+}
+void plat_mem_read_stats(uint64_t *reads, uint64_t *slow, uint64_t *max_ns, int reset) {
+    *reads = __atomic_load_n(&mem_reads, __ATOMIC_RELAXED), *slow = __atomic_load_n(&mem_slow, __ATOMIC_RELAXED);
+    *max_ns = __atomic_load_n(&mem_max_ns, __ATOMIC_RELAXED);
+    if (reset) __atomic_store_n(&mem_reads, 0, __ATOMIC_RELAXED), __atomic_store_n(&mem_slow, 0, __ATOMIC_RELAXED), __atomic_store_n(&mem_max_ns, 0, __ATOMIC_RELAXED);
 }
 
 // Not known before the SDL window exists; the Steam Deck has its own profile (cfg.c)
@@ -1056,8 +1148,9 @@ int plat_screen_size(int *w, int *h) {
 }
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
-    uint8_t b;
     uint64_t end = addr + (n ? n : 1);
+    if (end < addr) return 0;   // a range past the top of the address space (a -1 pointer)
+    uint8_t b;
     for (uint64_t a = addr; a < end; a = (a | 4095) + 1)
         if (!plat_mem_read(a, &b, 1)) return 0;
     return 1;
@@ -1501,8 +1594,11 @@ void plat_exit(int code) {
     _exit(code);
 }
 
+void cfg_env_changed(void);   // cfg.c: empties the settings lookup cache
 int plat_setenv(const char *name, const char *value) {
-    return (value ? setenv(name, value, 1) : unsetenv(name)) == 0;
+    int ok = (value ? setenv(name, value, 1) : unsetenv(name)) == 0;
+    cfg_env_changed();
+    return ok;
 }
 
 uint32_t plat_process_id(void) { return (uint32_t)getpid(); }
@@ -2216,4 +2312,9 @@ int plat_restart_wait(uint32_t timeout_ms) {
     }
     close(fd);
     return r;
+}
+
+int plat_mem_poke(uint64_t addr, const void *in, size_t n) {
+    struct iovec local = {(void *)in, n}, remote = {(void *)(uintptr_t)addr, n};
+    return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)n;
 }
