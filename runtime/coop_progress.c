@@ -76,8 +76,16 @@ static int event_read_flag(uint32_t flag) {
     for (int n = 0; n < 16; n++) if (f[n] == flag) return 1;
     return 0;
 }
-static struct { int i; int32_t v; } g_evheld[16];   // under lock
+#define EVHELD_MAX 256
+static struct { int i; int32_t v; } g_evheld[EVHELD_MAX];   // under lock: live flags held while an event runs
 static int g_nevheld;
+static int evheld_put_locked(int i, int32_t v) {
+    for (int k = 0; k < g_nevheld; k++)
+        if (g_evheld[k].i == i) { g_evheld[k].v = v; return 1; }
+    if (g_nevheld >= EVHELD_MAX) return 0;
+    g_evheld[g_nevheld].i = i, g_evheld[g_nevheld].v = v, g_nevheld++;
+    return 1;
+}
 // TASK-178 (players' report: "Lightroots will only reveal the map and lighten the area to the other player after a save and
 // reload"): the Depths darkness and map reveal are one mask (MinusFieldMapMask) that re-reads the Lightroot flags only on the
 // Lightroot's event, the game's changed-flag ring, or after a load (SeqOneShotRequestUpdateMinusFieldMapMaskAll). A raw write of an
@@ -170,6 +178,7 @@ static struct {
     unsigned quest_unread;        // TASK-122: catch-up quest steps this game had no place for yet (not written)
     int stepping_said;            // quests still on their way after the catch-up's batch (logged when they are all there)
     int32_t step_to[NFLAGS];
+    uint64_t step_until[NFLAGS];   // timeout so a rejected step never leaves stepping[] stuck forever
     uint64_t chg_since[NFLAGS];
     uint64_t next_poll, next_resolve;
     uint64_t link, link_back_at;   // Link's actor as last seen; when a new one appeared (0: no reload pending)
@@ -310,6 +319,8 @@ void coop_progress_start(int role) {
     P.role = role;
     P.synced = role == 1;
     P.snap_next = -1;
+    for (int i = 0; i < STAMPS; i++) P.stamps[i].type = STAMP_INVALID;
+    for (int i = 0; i < PINS; i++) P.pins[i].colour = STAMP_INVALID;
     if (P.on) will_recv_load();   // TASK-090: the chests whose Will came from another player, kept across sessions
     coop_rewards_start(P.on);   // TASK-121
     if (P.on) rt_log("coop: shared progress on (%d flags; TOTK_COOP_PROGRESS=1), no story movie replay", NFLAGS);
@@ -325,6 +336,7 @@ void coop_progress_connected(void) {   // host: a guest joined; guest: joined th
     plat_mutex_lock(&lock);
     if (P.role == 1) P.snap_next = 0;
     else P.synced = 0, P.will_back = 1, P.seed = 0, P.snap_next = -1, memset(&g_hestu, 0, sizeof g_hestu);   // TASK-172
+    g_nevheld = 0;
     P.items_all = 1;   // this side's abilities and story items, all of them, so the other side can catch up
     P.stamps_all = 1;  // and its map stamps
     plat_mutex_unlock(&lock);
@@ -538,6 +550,14 @@ static void stamps_poll(int reload) {
     static uint32_t layer[STAMPS], type[STAMPS];
     static float xz[STAMPS][2];
     if (!stamp_arrays(a) || !read_stamps(a, layer, type, xz)) return;
+    if (reload && P.stamps_known && P.synced) {
+        int restored = 0;
+        for (int i = 0; i < STAMPS; i++)
+            if (P.stamps[i].type != type[i] || P.stamps[i].layer != layer[i] || P.stamps[i].x != xz[i][0] || P.stamps[i].z != xz[i][1])
+                write_slot(a, i, P.stamps[i].layer, P.stamps[i].type, P.stamps[i].x, P.stamps[i].z), restored++;
+        if (restored) rt_log("coop: shared progress: %d map stamp slot(s) restored after reload", restored);
+        return;
+    }
     if (P.stamps_known && !reload && P.synced)
         for (int i = 0; i < STAMPS; i++) {
             int was = P.stamps[i].type != STAMP_INVALID, now = type[i] != STAMP_INVALID;
@@ -573,6 +593,20 @@ static void pins_poll(int reload) {
     uint32_t col[PINS];
     float pos[PINS][3];
     if (!pin_arrays(a) || !plat_mem_read(a[0].live, col, sizeof col) || !plat_mem_read(a[1].live, pos, sizeof pos)) return;
+    if (reload && P.stamps_known && P.synced) {
+        int restored = 0;
+        for (int i = 0; i < PINS; i++) {
+            if (P.pins[i].colour == col[i] && memcmp(P.pins[i].p, pos[i], 12) == 0) continue;
+            for (int c = 0; c < 2; c++) {
+                uint64_t X = c ? a[1].saved : a[1].live, C = c ? a[0].saved : a[0].live;
+                if (X && plat_mem_readable(X + 12ull * (uint64_t)i, 12)) memcpy((void *)(uintptr_t)(X + 12ull * (uint64_t)i), P.pins[i].p, 12);
+                if (C && plat_mem_readable(C + 4ull * (uint64_t)i, 4)) *(volatile uint32_t *)(uintptr_t)(C + 4ull * (uint64_t)i) = P.pins[i].colour;
+            }
+            restored++;
+        }
+        if (restored) rt_log("coop: shared progress: %d map pin(s) restored after reload", restored);
+        return;
+    }
     int send_all = P.stamps_all;   // a join: all placed pins too (stamps_poll clears the flag after us)
     for (int i = 0; i < PINS; i++) {
         int placed = col[i] != STAMP_INVALID, was = P.pins[i].colour != STAMP_INVALID && P.pins[i].colour;
@@ -620,6 +654,7 @@ static void stamp_line(const char *line) {   // under lock
     unsigned layer, type;
     float x, z;
     if (!P.synced || !stamp_arrays(a)) return;
+    if (!P.stamps_known) stamps_poll(1);   // populate P.stamps from live arrays before searching for a free slot
     if (sscanf(line, "M + %x %x %f %f", &layer, &type, &x, &z) == 4 && type != STAMP_INVALID) {
         int free_slot = -1;
         for (int i = 0; i < STAMPS; i++) {
@@ -637,6 +672,22 @@ static void stamp_line(const char *line) {   // under lock
                 return;
             }
     }
+}
+
+static void queue_quest_step_locked(int i, int32_t v, uint64_t quiet, uint64_t now) {
+    uint32_t q = kSharedFlags[i].quest;
+    if (!q) return;
+    for (int k = 0; k < P.nacts; k++)
+        if (P.acts[k].kind == 3 && P.acts[k].quest == q) {
+            P.acts[k].step = (uint32_t)v;
+            P.acts[k].key |= quiet;
+            P.stepping[i] = 1, P.step_to[i] = v, P.step_until[i] = now + 5000;
+            return;
+        }
+    if (P.nacts >= ACTS_MAX) return;
+    P.acts[P.nacts].kind = 3, P.acts[P.nacts].quest = q, P.acts[P.nacts].step = (uint32_t)v, P.acts[P.nacts].key = quiet;
+    P.nacts++;
+    P.stepping[i] = 1, P.step_to[i] = v, P.step_until[i] = now + 5000;
 }
 
 // Reads the values (at most every POLL_MS); under lock.
@@ -688,8 +739,12 @@ static void poll_values(void) {
         int32_t v;
         if (!read_value(i, &v)) continue;
         if (!P.have) { P.cur[i] = v; continue; }
+        if (P.stepping[i] && P.step_until[i] && now >= P.step_until[i]) {
+            P.stepping[i] = 0, P.step_until[i] = 0;
+            if (P.stepping_said > 0 && !--P.stepping_said) rt_log("coop: shared progress: every catch-up quest has its step here now");
+        }
         if (P.stepping[i] == 2 && v == P.step_to[i] && v == P.cur[i]) {   // TASK-122: the step change ran and the flag has the step
-            P.stepping[i] = 0;
+            P.stepping[i] = 0, P.step_until[i] = 0;
             if (P.stepping_said > 0 && !--P.stepping_said) rt_log("coop: shared progress: every catch-up quest has its step here now");
         }
         if (v != P.cur[i]) chg[nc] = i, val[nc++] = v;
@@ -703,9 +758,14 @@ static void poll_values(void) {
     if (reload || nc > BURST || !P.synced) {
         // a reload (or the guest before the snapshot): the known shared state back into the game
         if (P.synced) {
-            for (int k = 0; k < nc; k++) write_value(chg[k], P.cur[chg[k]]);
+            int qrestored = 0;
+            for (int k = 0; k < nc; k++) {
+                int i = chg[k];
+                write_value(i, P.cur[i]);
+                if (kSharedFlags[i].quest) queue_quest_step_locked(i, P.cur[i], 1, now), qrestored++;
+            }
             P.restored += (unsigned)nc;
-            rt_log("coop: shared progress: %d flags changed by a reload: the shared state written back", nc);
+            rt_log("coop: shared progress: %d flags changed by a reload: the shared state written back (%d quest steps queued)", nc, qrestored);
         }
         return;
     }
@@ -1066,6 +1126,58 @@ static void hestu_join(void) {
     memset(&g_hestu, 0, sizeof g_hestu);
 }
 
+// Shared flag application helper (under lock): used by both live/catch-up G lines and post-event flush of g_evheld.
+static void apply_flag_locked(int i, int32_t v, int from_evheld, uint64_t now) {
+    uint32_t h = kSharedFlags[i].hash;
+    int32_t now_v = 0;
+    int copied = T.ok;   // the game's value now, not the last poll's copy
+    T.ok = 0;
+    int got = P.at[i] && read_value(i, &now_v);
+    T.ok = copied;
+    // Monotonic guard on live updates: never regress a quest out of Complete or backwards during an active step
+    if (P.synced && kSharedFlags[i].quest && got && now_v != v) {
+        if ((uint32_t)now_v == QUEST_COMPLETE && (uint32_t)v != QUEST_COMPLETE) {
+            rt_log("coop: shared progress: quest %08x already Complete here: ignoring stale regression to %08x", h, (uint32_t)v);
+            P.cur[i] = now_v;
+            return;
+        }
+        if (P.stepping[i]) {
+            int a = step_index(h, (uint32_t)P.step_to[i]), b = step_index(h, (uint32_t)v);
+            if (a >= 0 && b >= 0 && b < a) {
+                P.cur[i] = now_v;
+                return;
+            }
+        }
+    }
+    // TASK-083's travel points (further_here) and TASK-081's quests, forward-only bools and rewards (ahead): further here wins
+    if (P.at[i] && got && P.role != 1 && !P.synced && (further_here(i, now_v, v) || ahead(i, now_v, v))) {
+        if (P.npending < NFLAGS) P.pending[P.npending++] = i;
+        P.kept++;
+        if (P.kept <= 50) rt_log("coop: shared progress: %08x done here, not at the host: kept, sent to the others (here %d, host %d)", h, now_v, v);
+        P.cur[i] = now_v;
+        return;
+    }
+    if (kSharedFlags[i].quest && !P.synced && !P.at[i]) P.quest_unread++;   // TASK-122: no place for it in this game yet
+    if (P.at[i] && (!got || now_v != v)) {
+        if (got && v && !now_v) coop_rewards_minigame_won(h);   // TASK-136: another player's minigame prize (rupees)
+        write_value(i, v);
+        if (kSharedFlags[i].quest && (uint32_t)v == QUEST_COMPLETE && got)   // TASK-121: completed by another player
+            coop_rewards_other(kSharedFlags[i].quest);
+        P.applied++;
+        int r = kSharedFlags[i].reward;
+        int became = kSharedFlags[i].type == 'B' ? v && !P.cur[i] : (uint32_t)v == CLEAR_VALUE && (uint32_t)P.cur[i] != CLEAR_VALUE;
+        if (r && became && (P.synced || snapshot_pay()) && P.nacts < ACTS_MAX)
+            P.acts[P.nacts].kind = (uint8_t)(r == 3 ? 7 : r), P.acts[P.nacts].quest = h, P.acts[P.nacts].step = !P.synced, P.nacts++;
+        if (heart_event(h) && v && !P.cur[i] && (P.synced || snapshot_pay()) && P.nacts < ACTS_MAX)   // TASK-081
+            P.acts[P.nacts].kind = 8, P.acts[P.nacts].quest = h, P.acts[P.nacts].step = !P.synced, P.nacts++;
+        if (kSharedFlags[i].quest) queue_quest_step_locked(i, v, !P.synced, now);
+        if (P.synced && (from_evheld || P.applied <= 400))
+            rt_log("coop: shared progress: %08x set to %d from the other player%s", h, v, from_evheld ? " (after event)" : "");
+        if (h == HAVE_MASTER_SWORD && v) g_ms_check = 1;   // TASK-168: the Master Sword for this player too
+    }
+    P.cur[i] = v;
+}
+
 // A "G" line from the other side.
 void coop_progress_line(const char *line) {
     if (!P.on) return;
@@ -1132,58 +1244,14 @@ void coop_progress_line(const char *line) {
                 plat_mutex_unlock(&lock);
                 return;
             }
-            if (P.synced && event_read_flag(h)) {   // TASK-178: written when this game's event (a tower launch) is over
-                int k = 0;
-                while (k < g_nevheld && g_evheld[k].i != i) k++;
-                if (k < 16) g_evheld[k].i = i, g_evheld[k].v = v, g_nevheld += k == g_nevheld;
-                rt_log("coop: shared progress: %08x = %d from the other player: held until this game's event is over (TASK-178)", h, v);
+            if (P.synced && (event_read_flag(h) || coop_rewards_event_running()) && evheld_put_locked(i, v)) {
+                // TASK-178 generalized: defer live flags while an EventFlow is active (or for Skyview tower flags)
+                if (event_read_flag(h) || g_nevheld <= 8)
+                    rt_log("coop: shared progress: %08x = %d from the other player: held until this game's event is over", h, v);
                 plat_mutex_unlock(&lock);
                 return;
             }
-            int32_t now_v;
-            int copied = T.ok;   // the game's value now, not the last poll's copy
-            T.ok = 0;
-            int got = P.at[i] && read_value(i, &now_v);
-            T.ok = copied;
-            // TASK-083's travel points (further_here) and TASK-081's quests, forward-only bools and rewards (ahead): further here wins
-            if (P.at[i] && got && P.role != 1 && !P.synced && (further_here(i, now_v, v) || ahead(i, now_v, v))) {
-                // PROP-009: the host's snapshot has not done what this player has: kept here, sent to the host once synced
-                // (TASK-083: also a travel point this player has further on, e.g. a shrine activated here and only seen there)
-                if (P.npending < NFLAGS) P.pending[P.npending++] = i;
-                P.kept++;
-                if (P.kept <= 50) rt_log("coop: shared progress: %08x done here, not at the host: kept, sent to the others (here %d, host %d)", h, now_v, v);
-                P.cur[i] = now_v;
-                plat_mutex_unlock(&lock);
-                return;
-            }
-            if (kSharedFlags[i].quest && !P.synced && !P.at[i]) P.quest_unread++;   // TASK-122: no place for it in this game yet
-            if (P.at[i] && (!got || now_v != v)) {
-                if (got && v && !now_v) coop_rewards_minigame_won(h);   // TASK-136: another player's minigame prize (rupees)
-                write_value(i, v);
-                if (kSharedFlags[i].quest && (uint32_t)v == QUEST_COMPLETE && got)   // TASK-121: completed by another player
-                    coop_rewards_other(kSharedFlags[i].quest);
-                P.applied++;
-                int r = kSharedFlags[i].reward;
-                int became = kSharedFlags[i].type == 'B' ? v && !P.cur[i] : (uint32_t)v == CLEAR_VALUE && (uint32_t)P.cur[i] != CLEAR_VALUE;
-                // TASK-033: also what the join snapshot brings (the host's progress since its last write-back: paid nowhere yet)
-                if (r && became && (P.synced || snapshot_pay()) && P.nacts < ACTS_MAX)
-                    P.acts[P.nacts].kind = (uint8_t)(r == 3 ? 7 : r), P.acts[P.nacts].quest = h, P.acts[P.nacts].step = !P.synced, P.nacts++;
-                if (heart_event(h) && v && !P.cur[i] && (P.synced || snapshot_pay()) && P.nacts < ACTS_MAX)   // TASK-081
-                    P.acts[P.nacts].kind = 8, P.acts[P.nacts].quest = h, P.acts[P.nacts].step = !P.synced, P.nacts++;
-                // the game's own step change (J-018). TASK-122: also for a step the join catch-up brings (before "G!": a host's
-                // snapshot or the server's cache); the flag alone reached the Adventure Log only after a reload, so a catching-up
-                // player saw finished side and main quests missing. key 1 = from the catch-up: taken quietly, all together.
-                // From the write on (not only from take_step): until the game's own record has the step too, its quest manager
-                // writes the step it knows back into the flag (q2: a new game put 8 of the catch-up's quests back to Ready
-                // before the step batch ran), which is not this player's progress either (poll_values, P.stepping).
-                if (kSharedFlags[i].quest) P.stepping[i] = 1, P.step_to[i] = v;
-                if (kSharedFlags[i].quest && P.nacts < ACTS_MAX)
-                    P.acts[P.nacts].kind = 3, P.acts[P.nacts].quest = kSharedFlags[i].quest, P.acts[P.nacts].step = (uint32_t)v,
-                    P.acts[P.nacts].key = !P.synced, P.nacts++;
-                if (P.synced && P.applied <= 400) rt_log("coop: shared progress: %08x set to %d from the other player", h, v);
-                if (h == HAVE_MASTER_SWORD && v) g_ms_check = 1;   // TASK-168: the Master Sword for this player too
-            }
-            P.cur[i] = v;
+            apply_flag_locked(i, v, 0, plat_now_ms());
         }
     }
     plat_mutex_unlock(&lock);
@@ -1342,9 +1410,14 @@ static int wills_take_back(int n) { return key_take_back(SAGE_WILL, n); }   // t
 // mask = [[[[main+0x395dc78]]+0x128]+0xa58]; 0xb54c14(mask) clears the one-region request, 0xb54c30(mask) re-reads every
 // Lightroot's state (0x1452d8, through the flag getter: the word co-op wrote) and redraws all.
 static void depths_mask_refresh(Cpu *c) {
-    g_mask_refresh = 0;
     uint64_t gfx = LD64(LD64(G(0x395dc78))), sub = gfx ? LD64(gfx + 0x128) : 0, mask = sub ? LD64(sub + 0xa58) : 0;
-    if (!mask) { rt_log("coop: shared progress: a Lightroot from another player, no Depths mask to refresh now"); return; }
+    if (!mask) {
+        static uint64_t said;
+        uint64_t now = plat_now_ms();
+        if (now - said > 5000) said = now, rt_log("coop: shared progress: a Lightroot from another player, Depths mask not ready yet (will retry)");
+        return;   // keep g_mask_refresh = 1 so it retries once the Depths mask exists
+    }
+    g_mask_refresh = 0;
     rt_call(c, G(0xb54c14), 1, mask);
     rt_call(c, G(0xb54c30), 1, mask);
     rt_log("coop: shared progress: a Lightroot from another player: the Depths map and light refreshed (TASK-178)");
@@ -1404,6 +1477,7 @@ static const char *progress_busy(void) {
     if (menu_ui_open("AppMenuBG_00")) return "the map or the pause menu";
     if (menu_ui_open("LoadingFade_00") || menu_ui_open("EventFade_00")) return "a loading or event fade";
     if (menu_ui_open("MessageDialog_00")) return "a dialogue box";
+    if (coop_cutscene_pending_or_active()) return "a co-op cutscene";
     if (!menu_ui_open("PlayerStatus_00")) return "the HUD hidden (a cutscene or an event)";
     return NULL;
 }
@@ -1646,38 +1720,38 @@ static int counts_check(Cpu *c) {
 void coop_progress_tick(Cpu *c) {
     if (!P.on || !game_player_actor()) return;
     const char *busy = progress_busy();
+    plat_mutex_lock(&lock);
+    int synced = P.synced, nacts = P.nacts, nevheld = g_nevheld;
+    uint64_t link_back_at = P.link_back_at;
+    plat_mutex_unlock(&lock);
     {
         static const char *said;
-        if (busy != said && P.synced && (P.nacts || said))
+        if (busy != said && synced && (nacts || said))
             rt_log("coop: shared progress: %s%s", busy ? "held while this game shows " : "this game is free again: held progress goes on",
                    busy ? busy : ""), said = busy;
     }
-    coop_rewards_tick(c, P.synced && !busy);   // TASK-121: every frame (it watches the game's events), pays one at a time; held while busy
+    coop_rewards_tick(c, synced && !busy);   // TASK-121: every frame (it watches the game's events), pays one at a time; held while busy
     {   // TASK-182: every 2 s once synced, settled, nothing open and no event running here
         static uint64_t next_repair;
         uint64_t t = plat_now_ms();
-        if (P.synced && !busy && !P.link_back_at && t >= next_repair && !coop_rewards_event_running()) {
+        if (synced && !busy && !link_back_at && t >= next_repair && !coop_rewards_event_running()) {
             next_repair = t + 2000;
             plat_mutex_lock(&lock);
             story_repair();
             plat_mutex_unlock(&lock);
         }
     }
-    if (g_nevheld && !busy && !coop_rewards_event_running()) {   // TASK-178: the held tower flags, once no event runs here
+    if (nevheld && !busy && !coop_rewards_event_running()) {   // generalized TASK-178: flush event-deferred flags
+        uint64_t t = plat_now_ms();
         plat_mutex_lock(&lock);
-        for (int k = 0; k < g_nevheld; k++) {
-            int i = g_evheld[k].i;
-            int32_t now_v = 0, v = g_evheld[k].v;
-            if (P.at[i] && (!read_value(i, &now_v) || now_v != v)) write_value(i, v);
-            P.cur[i] = v;
-            rt_log("coop: shared progress: %08x = %d written now that this game's event is over (TASK-178)", kSharedFlags[i].hash, v);
-        }
+        int count = g_nevheld;
         g_nevheld = 0;
+        for (int k = 0; k < count; k++) apply_flag_locked(g_evheld[k].i, g_evheld[k].v, 1, t);
         plat_mutex_unlock(&lock);
     }
     { static int test = -1;   // test switch TOTK_COOP_TEST_MASK=1 (env only): one refresh once the save is in, as a lit Lightroot would ask
       if (test < 0) { const char *e = getenv("TOTK_COOP_TEST_MASK"); test = e && *e == '1'; }
-      if (test == 1 && P.synced && !busy) test = 0, g_mask_refresh = 1, rt_log("coop: test: Depths mask refresh asked (TOTK_COOP_TEST_MASK)"); }
+      if (test == 1 && synced && !busy) test = 0, g_mask_refresh = 1, rt_log("coop: test: Depths mask refresh asked (TOTK_COOP_TEST_MASK)"); }
     if (g_mask_refresh && !busy) depths_mask_refresh(c);   // TASK-178: a Lightroot another player lit
     static uint64_t next;
     uint64_t now = plat_now_ms();
@@ -1724,16 +1798,16 @@ void coop_progress_tick(Cpu *c) {
             g_isget_check_at = isget_repair(c) < 0 ? now + 1000 : 0;
             if (!g_isget_check_at && (loads != ms_loads || link != ms_link)) ms_loads = loads, ms_link = link, g_ms_check = 1;   // TASK-168
         }
-        if (g_ms_check && P.synced && !busy) master_sword_check(c);   // TASK-168
+        if (g_ms_check && synced && !busy) master_sword_check(c);   // TASK-168
         // TASK-173: count after every load and after the join (the snapshot's rewards given first: the queue is empty then)
         static int counts_on = -1, was_synced;
         if (counts_on < 0) {
             const char *e = cfg_get("TOTK_COOP_COUNTS");
             counts_on = e && *e ? atoi(e) > 0 : snapshot_pay();
         }
-        if (counts_on && ((P.synced && !was_synced) || loaded)) g_count_at = now + RELOAD_SETTLE_MS + COUNT_SETTLE_MS;
-        was_synced = P.synced;
-        if (g_count_at && now >= g_count_at && P.synced && !busy && !g_isget_check_at)
+        if (counts_on && ((synced && !was_synced) || loaded)) g_count_at = now + RELOAD_SETTLE_MS + COUNT_SETTLE_MS;
+        was_synced = synced;
+        if (g_count_at && now >= g_count_at && synced && !busy && !g_isget_check_at)
             g_count_at = counts_check(c) ? 0 : now + 1000;
     }
     if (g_gem_sweep_until) {   // TASK-174: a gem still to drop here for a frog another player's game took the gem of
@@ -1749,17 +1823,26 @@ void coop_progress_tick(Cpu *c) {
     if (now >= sh_next) {   // TASK-174: the shrine watcher (game's thread only), 4 times a second
         sh_next = now + 250;
         uint32_t here = current_shrine();
+        int lights = key_count(LIGHT);
         if (here != g_sh.shrine) {
+            // Check whether the previous shrine's altar paid right before the exit warp
+            if (g_sh.shrine && now >= g_sh.quiet_until && lights > g_sh.base) {
+                int rise = lights - g_sh.base;
+                for (int k = 0; k < g_nheld; k++)
+                    if (g_held[k].shrine == g_sh.shrine) {
+                        rt_log("coop: shared progress: shrine %08x: altar paid its Light (+%d) on exit: no co-op Light", g_sh.shrine, rise);
+                        g_held[k--] = g_held[--g_nheld];
+                    }
+            }
             int i = here ? find(here) : -1, clear = 0;
             if (i >= 0) {
                 plat_mutex_lock(&lock);
                 clear = P.have && P.at[i] && is_done(i, P.cur[i]);
                 plat_mutex_unlock(&lock);
             }
-            g_sh.shrine = here, g_sh.base = key_count(LIGHT), g_sh.clear_at_entry = clear, g_sh.altar_paid = 0;
+            g_sh.shrine = here, g_sh.base = lights, g_sh.clear_at_entry = clear, g_sh.altar_paid = 0;
             if (here && clear) rt_log("coop: shared progress: shrine %08x entered, Clear here already: an altar Light in it is a second one", here);
         } else if (here) {
-            int lights = key_count(LIGHT);
             if (now < g_sh.quiet_until || lights < g_sh.base) g_sh.base = lights;   // co-op's own gift landing, or a load
             else if (lights > g_sh.base) {
                 int rise = lights - g_sh.base, k = 0;
@@ -1778,6 +1861,12 @@ void coop_progress_tick(Cpu *c) {
         }
         for (int k = 0; k < g_nheld; k++)   // a held Light whose shrine Link left without its altar paying: the co-op Light now
             if (here && here != g_held[k].shrine) {
+                if (now >= g_sh.quiet_until && lights > g_held[k].lights_at) {
+                    rt_log("coop: shared progress: shrine %08x left with Lights already risen (%d -> %d): no co-op Light",
+                           g_held[k].shrine, g_held[k].lights_at, lights);
+                    g_held[k--] = g_held[--g_nheld];
+                    continue;
+                }
                 rt_log("coop: shared progress: shrine %08x left without its altar's Light: the co-op Light now", g_held[k].shrine);
                 g_held[k--] = g_held[--g_nheld], give_lights(c, 1), next = now + 1500;
                 return;
@@ -1810,10 +1899,10 @@ void coop_progress_tick(Cpu *c) {
                (unsigned long long)key, key ? "" : ": none found near Link");
         if (key) will_chest_note(key, "own");
     }
-    if (!P.nacts || !P.synced) return;   // a guest acts once the host's snapshot is in (its list may come before, TASK-038)
     if (busy) return;   // hotfix: held while this game is in a menu, a load or an event (progress_busy); nothing is dropped
-    next = now + 1500;   // one at a time, so each notice or banner shows
     plat_mutex_lock(&lock);
+    if (!P.nacts || !P.synced) { plat_mutex_unlock(&lock); return; }
+    next = now + 1500;   // one at a time, so each notice or banner shows
     int kind = P.acts[0].kind;
     uint32_t quest = P.acts[0].quest, step = P.acts[0].step;
     uint64_t key = P.acts[0].key;

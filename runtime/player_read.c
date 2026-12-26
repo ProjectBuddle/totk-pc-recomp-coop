@@ -138,6 +138,29 @@ int game_player_armor(char out[3][48]) {
     return got == 3;
 }
 
+// Armor dye ColorVariation enum hashes for Link's worn head/upper/lower pieces (GameDataList: Pouch.Armor.Content.ColorVariation 0x183e2a32).
+int game_player_armor_dye(uint32_t dye[3]) {
+    static const char *const slot[3] = {"Pouch.Armor.EquipIndexes.Head", "Pouch.Armor.EquipIndexes.Upper", "Pouch.Armor.EquipIndexes.Bottom"};
+    uint32_t h_color = game_flag_hash("Pouch.Armor.Content.ColorVariation");
+    int got = 0;
+    for (int k = 0; k < 3; k++) {
+        int32_t idx = -1;
+        uint32_t v = 0;
+        dye[k] = 0;
+        if (!game_int_array_get(game_flag_hash(slot[k]), 0, &idx)) continue;
+        got++;
+        if (idx >= 0 && game_enum_array_get(h_color, idx, &v)) dye[k] = v;
+    }
+    return got == 3;
+}
+
+// Link's current Paraglider fabric pattern enum hash (GameDataList: PlayerStatus.ParasailPattern 0x01d063db).
+int game_player_parasail_pattern(uint32_t *pattern) {
+    if (!pattern) return 0;
+    *pattern = 0;
+    return game_enum_get(game_flag_hash("PlayerStatus.ParasailPattern"), pattern);
+}
+
 // The sounds Link starts (1.4.3, measured with anim_probe.c): his sound link handles sit in small blocks reached from
 // the actor's +0x608 ([+0x1b0]+0x30, [+0x1b0]+0x28, [[+0x1a8]+0xa0]+0x30 and +0x38), four a block at +0x20 + 0x110 k;
 // each holds a pointer to the asset call it plays, in the game's sound link file (SLink2), whose first field points at
@@ -344,20 +367,26 @@ int game_player_skeleton(uint8_t out[127][0x60]) {
         if (actor && !why++) rt_log("player: no skeleton (model 0x%llx, unit 0x%llx, bones %u)", (unsigned long long)m, (unsigned long long)a, n);
         return 0;
     }
-    if (res != map_res) {   // a new skeleton (a load, a character): Link's bones by name
+    if (res != __atomic_load_n(&map_res, __ATOMIC_ACQUIRE)) {   // a new skeleton (a load, a character): Link's bones by name
         int found = 0;
-        for (int i = 0; i < 127; i++) map[i] = -1;
+        int16_t local_map[127];
+        for (int i = 0; i < 127; i++) local_map[i] = -1;
         for (int j = 0; j < n; j++) {
             char nm[32];
             if (!bone_name(table + (uint64_t)j * 0x58, nm)) continue;
             for (int i = 0; i < 127; i++)
-                if (map[i] < 0 && !strcmp(nm, kLinkBones[i])) { map[i] = (int16_t)j, found++; break; }
+                if (local_map[i] < 0 && !strcmp(nm, kLinkBones[i])) { local_map[i] = (int16_t)j, found++; break; }
         }
         char first[32] = "";
         bone_name(table, first);
         rt_log("player: skeleton 0x%llx: %u bones, %d of Link's 127 found by name (its first: '%s')", (unsigned long long)res, n, found, first);
-        map_res = found == 127 ? res : 0;
-        if (found != 127) return 0;
+        if (found == 127) {
+            memcpy(map, local_map, sizeof map);
+            __atomic_store_n(&map_res, res, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&map_res, 0, __ATOMIC_RELEASE);
+            return 0;
+        }
     }
     static _Thread_local uint8_t all[512 * 0x60];
     if (!read_guest(loc, all, (size_t)n * 0x60)) return 0;
@@ -433,20 +462,22 @@ void game_player_pose_note(void) {
     uint64_t actor = RT_V143 ? player_actor() : 0, unit = actor ? read_ptr(actor + 0x238) : 0, m = unit ? read_ptr(unit + 0x3e0) : 0,
              b = m ? read_ptr(m + 0x40) : 0, a = b ? read_ptr(b + 0xe8) : 0, sk = a ? read_ptr(a + 0x110) : 0,
              res = sk ? read_ptr(sk) : 0, loc = sk ? read_ptr(sk + 0x18) : 0;
-    if (res && res != map_res) {   // the bone map is built by game_player_skeleton (by name); once per skeleton
-        static uint8_t tmp[127][0x60];
+    uint64_t mr = __atomic_load_n(&map_res, __ATOMIC_ACQUIRE);
+    if (res && res != mr) {   // the bone map is built by game_player_skeleton (by name); once per skeleton
+        uint8_t tmp[127][0x60];
         game_player_skeleton(tmp);
+        mr = __atomic_load_n(&map_res, __ATOMIC_ACQUIRE);
     }
-    __atomic_store_n(&g_pose_loc, res == map_res ? loc : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pose_loc, res == mr ? loc : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_pose_res, res, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_pose_model, res == map_res && loc ? m : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pose_model, res == mr && loc ? m : 0, __ATOMIC_RELEASE);
 }
 // The world-calc hooks (job threads), for every model: Link's, just before its world matrices are made.
 void game_player_pose_capture(uint64_t model) {
     if (!model || model != __atomic_load_n(&g_pose_model, __ATOMIC_ACQUIRE)) return;
     uint64_t loc = __atomic_load_n(&g_pose_loc, __ATOMIC_RELAXED);
-    if (!loc || __atomic_load_n(&g_pose_res, __ATOMIC_RELAXED) != map_res) return;
-    static uint8_t tmp[127][0x60];   // one writer: the hook for Link's model runs once a frame
+    if (!loc || __atomic_load_n(&g_pose_res, __ATOMIC_RELAXED) != __atomic_load_n(&map_res, __ATOMIC_ACQUIRE)) return;
+    uint8_t tmp[127][0x60];   // stack-local: safe across concurrent job worker threads
     for (int i = 0; i < 127; i++) if (!read_guest(loc + (uint64_t)map[i] * 0x60, tmp[i], 0x60)) return;
     plat_mutex_lock(&g_pose_lock);
     memcpy(g_pose, tmp, sizeof g_pose), g_pose_at = plat_now_ms();

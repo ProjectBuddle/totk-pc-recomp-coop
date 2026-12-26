@@ -55,7 +55,9 @@ typedef struct {
     double asked;
     int base_done;
     char worn[3][48];
+    uint32_t worn_dye[3];    // ColorVariation enum hash last equipped per armor slot
     char armed[3][64];       // weapon[+fused], shield[+fused], bow as last equipped
+    double arm_retry_at[3];  // retry failed weapon equips instead of permanently marking them armed
     int gst[3];              // their state as last applied (weapon, shield, bow: 1 drawn, 2 sheathed)
     int nocked, shooter_said, zon[2];
     double gst_at[3];        // TASK-134: when a draw/sheath was last asked per piece (the figure's own state is compared)
@@ -63,6 +65,7 @@ typedef struct {
     double old_at[3];
     int batt_on;             // the copy wears a battery (slot 18, Accessory_Battery)
     char chr[32];            // the character its actor is ("" Link): CoopPeer_<chr>, else CoopPeer_link
+    int spawn_fails;         // consecutive spawn failures: falls back to CoopPeer_link if custom character pack missing
     int16_t map[127];        // a character copy: Link's bone i is its skeleton's map[i] (by name; game_skeleton_map)
     int mapped;              // 0 not yet, 1 identity (Link), 2 by name (a character)
     float hip_scale;         // a character: her standing hip over Link's (0.977 m), for Skl_Root's translation
@@ -70,17 +73,18 @@ typedef struct {
 } PeerActor;
 static PeerActor g_pa[PEER_N];
 enum { PEER_BONES_MAX = 400 };   // a character's skeleton: her bones + Link's appended (char_model.py)
-static uint8_t g_pa_pose[PEER_N][2][PEER_BONES_MAX * 0x60];   // double buffer: the game thread fills one, the hook reads the other
-static volatile uint32_t g_pa_nb[PEER_N];          // bones in the copy's skeleton (127 for Link)
-static volatile uint32_t g_pa_cur[PEER_N];
-static volatile uint64_t g_pa_m[PEER_N];          // the actor's body model the hook looks for (0 none)
+// 3-slot triple buffer with embedded bone count per slot: eliminates game-thread vs job-worker-thread tearing
+typedef struct { uint32_t nb; uint8_t data[PEER_BONES_MAX * 0x60]; } PeerPoseBuf;
+static PeerPoseBuf g_pa_pose[PEER_N][3];
+static uint32_t g_pa_cur[PEER_N];
+static uint64_t g_pa_m[PEER_N];          // the actor's body model the hook looks for (0 none)
 
-// The equip wrapper (armour, base layers, arm; see peer_equip_tick) for one slot by actor name.
-static int peer_equip_one(Cpu *c, uint64_t eu, int slot, const char *name) {
+// The equip wrapper (armour, base layers, arm; see peer_equip_tick) for one slot by actor name and ColorVariation hash (0xffffffff = default).
+static int peer_equip_one(Cpu *c, uint64_t eu, int slot, const char *name, uint32_t variant) {
     static char nm[64];
     static const char *ref;
     snprintf(nm, sizeof nm, "%s", name), ref = nm;
-    return (int)(rt_call(c, kEquipWrap, 6, eu, (uint64_t)slot, (uint64_t)(uintptr_t)&ref, (uint64_t)0xffffffffu, (uint64_t)0, (uint64_t)1) & 1);
+    return (int)(rt_call(c, kEquipWrap, 6, eu, (uint64_t)slot, (uint64_t)(uintptr_t)&ref, (uint64_t)variant, (uint64_t)0, (uint64_t)1) & 1);
 }
 
 static void quat_to_rot9(const float q[4], float r[9]) {   // x, y, z, w -> row-major 3x3 (columns: the turned axes, as ROT_AT)
@@ -121,8 +125,8 @@ static void peer_pose_publish(int k, uint64_t model, float skel[127][7]) {
             rt_log("peer: player %d's %s copy: %d of Link's 127 bones in its %u, hip scale %.3f", peer_id(k), p->chr, found, nb, p->hip_scale);
         }
     }
-    uint32_t nxt = g_pa_cur[k] ^ 1;
-    uint8_t *e = g_pa_pose[k][nxt];
+    uint32_t nxt = (__atomic_load_n(&g_pa_cur[k], __ATOMIC_RELAXED) + 1u) % 3u;
+    uint8_t *e = g_pa_pose[k][nxt].data;
     memcpy(e, own, (size_t)nb * 0x60);   // its own entries first: Root, Weapon_Root, its own extra bones, the flags' other bits
     for (int i = 1; i < 126; i++) {
         int j = p->map[i];
@@ -142,7 +146,7 @@ static void peer_pose_publish(int k, uint64_t model, float skel[127][7]) {
             memcpy(d + 0x50, t, 12);
         }
     }
-    __atomic_store_n(&g_pa_nb[k], nb, __ATOMIC_RELEASE);
+    g_pa_pose[k][nxt].nb = nb;
     __atomic_store_n(&g_pa_cur[k], nxt, __ATOMIC_RELEASE);
     __atomic_store_n(&g_pa_m[k], model, __ATOMIC_RELEASE);
 }
@@ -238,16 +242,108 @@ static void peer_fused_bursts(Cpu *c) {
     }
 }
 
-// ---- PROP-010: the Zonai battery's cells (Saito 2026-11-29). The battery's display AI (per-frame 0x67a284) shows the GLOBAL energy
-// (amount from the energy gauge object, capacity from game data: Fable), so every battery showed the local player's. coop_hooks.c
-// host_battery runs at 0x67a370 with s8 = amount, s9 = capacity (energy units: 1000 a cell) and x19 = the AI node, whose actor is
-// [[[x19+8]+8]+0x1f8]. Link's own battery (his EquipmentUser static slot 11 = Accessory4, battery: eu+0xe0+11*0x18, holder +8,
-// actor at holder+0x40 when its id at +0x48 matches the slot's +0x10): its values noted and sent; a copy's battery (the same slot
-// of the copy's eu): its player's values put in s8 / s9 before the game uses them.
-static volatile float g_batt_own[2];       // amount, capacity as the game shows Link's
-static volatile double g_batt_own_at;
-static volatile uint64_t g_batt_actor[PEER_N];   // each copy's battery actor (game thread)
-static volatile float g_batt_remote[PEER_N][2];  // their player's amount, capacity (capacity <= 0: unknown)
+// ---- Zonai battery sync (visual belt cells + lockout/overcharge flags + optional Shared Co-op Battery Pool).
+// Verified EnergyGaugeMgr offsets (TOTK 1.4.3 main_0078.c:f_700067a284, main_0284.c:f_7001fa50d4; c->x[20] at HOST_BATTERY 0x67a370):
+//   +0x50 u8 bit 0: isEmptyLockout (x21 |= 0x08)
+//   +0x54 float:    currentEnergy (s8)
+//   +0x58 float:    extraEnergy (yellow Zonai Charge)
+//   +0x70 float:    infiniteEnergyTimer (Large Zonai Charge buff; > 0 sets x21 |= 0x40)
+//   +0xd4 float:    pending frame drain accumulator
+//   +0xe8 u8 bit 3: isInfiniteEnergy (x21 |= 0x04)
+static PlatMutex g_batt_lock = PLAT_MUTEX_INIT;
+static CoopBatteryState g_batt_own_ext;
+static double g_batt_own_at;
+static uint64_t g_batt_actor[PEER_N];                  // atomic load/store (cleared on every peer teardown)
+static CoopBatteryState g_batt_remote_ext[PEER_N];     // under g_batt_lock
+// Shared Co-op Battery Pool state (under g_batt_lock, active when TOTK_COOP_BATTERY_MODE == "shared")
+static struct {
+    int have_pool;
+    CoopBatteryState pool;
+    float pending_drain;     // ref: accumulated peer drain deltas to subtract from EnergyGaugeMgr
+    float pending_refill;    // ref: accumulated peer refill deltas (Zonai Charge)
+    float pending_extra;     // ref: accumulated peer yellow extraEnergy additions
+    float pending_inf;       // ref: max Large Zonai Charge timer from peers
+    float last_local_amt;    // non-ref: last EnergyGaugeMgr amount to compute local drain delta
+    float last_local_extra;
+    float last_local_inf;
+    int have_last_local;
+    double last_send;
+    char out[512];
+    size_t nout;
+} g_batt_shared;
+
+static int battery_shared_mode(void) {
+    const char *e = cfg_get("TOTK_COOP_BATTERY_MODE");
+    return e && !strcmp(e, "shared");
+}
+void coop_battery_reset(void) {
+    plat_mutex_lock(&g_batt_lock);
+    memset(&g_batt_shared, 0, sizeof g_batt_shared);
+    memset(g_batt_remote_ext, 0, sizeof g_batt_remote_ext);
+    plat_mutex_unlock(&g_batt_lock);
+}
+void coop_battery_set_remote_ext(int k, const CoopBatteryState *st) {
+    if (k < 0 || k >= PEER_N || !st) return;
+    plat_mutex_lock(&g_batt_lock);
+    g_batt_remote_ext[k] = *st;
+    plat_mutex_unlock(&g_batt_lock);
+}
+int coop_battery_own_ext(CoopBatteryState *out) {
+    if (!out) return 0;
+    plat_mutex_lock(&g_batt_lock);
+    int ok = g_batt_own_at > 0 && now_s() - g_batt_own_at <= 2.0 && g_batt_own_ext.capacity > 0;
+    if (ok) *out = g_batt_own_ext;
+    else memset(out, 0, sizeof *out);
+    plat_mutex_unlock(&g_batt_lock);
+    return ok;
+}
+size_t coop_battery_lines(char *out, size_t cap, int my_id, int is_ref) {
+    if (!battery_shared_mode()) return 0;
+    size_t n = 0;
+    double t = now_s();
+    plat_mutex_lock(&g_batt_lock);
+    if (is_ref && g_batt_own_at > 0 && t - g_batt_own_at <= 2.0 && g_batt_own_ext.capacity > 0 && t - g_batt_shared.last_send >= 0.066) {
+        g_batt_shared.last_send = t;
+        int k = snprintf(out, cap, "k s %.2f %.2f %.2f %.2f %u %d\n",
+                         g_batt_own_ext.amount, g_batt_own_ext.capacity, g_batt_own_ext.extra,
+                         g_batt_own_ext.inf_timer, g_batt_own_ext.flags, my_id);
+        if (k > 0 && (size_t)k < cap) n = (size_t)k;
+    }
+    if (g_batt_shared.nout && n + g_batt_shared.nout < cap) {
+        memcpy(out + n, g_batt_shared.out, g_batt_shared.nout);
+        n += g_batt_shared.nout;
+        g_batt_shared.nout = 0;
+    }
+    plat_mutex_unlock(&g_batt_lock);
+    return n;
+}
+void coop_battery_line(const char *line, int my_id, int is_ref) {
+    if (!line || line[0] != 'k' || line[1] != ' ' || !battery_shared_mode()) return;
+    int sender = -1;
+    if (line[2] == 's') {
+        CoopBatteryState st;
+        unsigned fl = 0;
+        if (sscanf(line + 4, "%f %f %f %f %u %d", &st.amount, &st.capacity, &st.extra, &st.inf_timer, &fl, &sender) == 6 &&
+            sender != my_id && !is_ref && isfinite(st.amount + st.capacity + st.extra + st.inf_timer) && st.capacity > 0) {
+            st.flags = fl;
+            plat_mutex_lock(&g_batt_lock);
+            g_batt_shared.pool = st;
+            g_batt_shared.have_pool = 1;
+            plat_mutex_unlock(&g_batt_lock);
+        }
+    } else if (line[2] == 'd' && is_ref) {
+        float dr = 0, rf = 0, ex = 0, inf = 0;
+        if (sscanf(line + 4, "%f %f %f %f %d", &dr, &rf, &ex, &inf, &sender) == 5 &&
+            sender != my_id && isfinite(dr + rf + ex + inf)) {
+            plat_mutex_lock(&g_batt_lock);
+            if (dr > 0 && dr < 24000.0f) g_batt_shared.pending_drain += dr;
+            if (rf > 0 && rf < 24000.0f) g_batt_shared.pending_refill += rf;
+            if (ex > 0 && ex < 24000.0f) g_batt_shared.pending_extra += ex;
+            if (inf > g_batt_shared.pending_inf && inf < 120.0f) g_batt_shared.pending_inf = inf;
+            plat_mutex_unlock(&g_batt_lock);
+        }
+    }
+}
 static uint64_t eu_static_actor(uint64_t eu, int idx) {
     uint64_t e = eu + 0xe0 + 0x18 * (uint64_t)idx, holder = 0, a = 0;
     uint32_t id = 0, hid = 1;
@@ -314,21 +410,133 @@ static int peer_gear(uint64_t a) {
     return 0;
 }
 void coop_battery_values(Cpu *c) {
-    uint64_t n8 = 0, n88 = 0, actor = 0, x19 = c->x[19];
+    uint64_t n8 = 0, n88 = 0, actor = 0, x19 = c->x[19], mgr = c->x[20];
     if (!rd64(x19 + 8, &n8) || !rd64(n8 + 8, &n88) || !rd64(n88 + 0x1f8, &actor) || !actor) return;
     uint64_t pl = player_actor(), pe = actor_eu(pl);
     if (pe && eu_static_actor(pe, 11) == actor) {
-        float v8, v9;
+        float v8 = 0, v9 = 0, extra = 0, inf_t = 0, drain = 0;
+        uint8_t b50 = 0, be8 = 0;
         memcpy(&v8, &c->v[8], 4), memcpy(&v9, &c->v[9], 4);
-        g_batt_own[0] = v8, g_batt_own[1] = v9, g_batt_own_at = now_s();
+        if (plausible(mgr)) {
+            rd(mgr + 0x58, &extra, 4);
+            rd(mgr + 0x70, &inf_t, 4);
+            rd(mgr + 0xd4, &drain, 4);
+            rd(mgr + 0x50, &b50, 1);
+            rd(mgr + 0xe8, &be8, 1);
+            if (!isfinite(extra) || extra < 0) extra = 0;
+            if (!isfinite(inf_t) || inf_t < 0) inf_t = 0;
+            if (!isfinite(drain)) drain = 0;
+        }
+        uint32_t flags = ((b50 & 1u) ? 1u : 0u) | (((be8 & 8u) || inf_t > 1e-4f) ? 2u : 0u) | (drain > 1e-4f ? 4u : 0u);
+        // Optional Shared Co-op Battery Pool (TOTK_COOP_BATTERY_MODE=shared)
+        if (g_role && battery_shared_mode() && plausible(mgr)) {
+            int is_ref = world_ref();
+            plat_mutex_lock(&g_batt_lock);
+            if (is_ref) {
+                float p_dr = g_batt_shared.pending_drain, p_rf = g_batt_shared.pending_refill;
+                float p_ex = g_batt_shared.pending_extra, p_inf = g_batt_shared.pending_inf;
+                g_batt_shared.pending_drain = g_batt_shared.pending_refill = g_batt_shared.pending_extra = g_batt_shared.pending_inf = 0;
+                plat_mutex_unlock(&g_batt_lock);
+                if (p_dr > 0 || p_rf > 0 || p_ex > 0 || p_inf > 0) {
+                    if (p_ex > 0) {
+                        extra += p_ex;
+                        if (extra > v9) extra = v9;
+                        wr(mgr + 0x58, &extra, 4);
+                    }
+                    if (p_inf > inf_t) {
+                        inf_t = p_inf;
+                        wr(mgr + 0x70, &inf_t, 4);
+                    }
+                    if (p_rf > 0) {
+                        v8 += p_rf;
+                        if (v8 > v9) v8 = v9;
+                    }
+                    if (p_dr > 0 && !(be8 & 8u) && inf_t <= 1e-4f) {
+                        if (extra >= p_dr) { extra -= p_dr, p_dr = 0; wr(mgr + 0x58, &extra, 4); }
+                        else if (extra > 0) { p_dr -= extra, extra = 0; wr(mgr + 0x58, &extra, 4); }
+                        v8 -= p_dr;
+                        if (v8 <= 0) {
+                            v8 = 0;
+                            b50 |= 1u;
+                            wr(mgr + 0x50, &b50, 1);
+                        }
+                    }
+                    wr(mgr + 0x54, &v8, 4);
+                    uint32_t u8;
+                    memcpy(&u8, &v8, 4);
+                    c->v[8] = (__uint128_t)u8;
+                }
+            } else {
+                // Non-ref: measure local drain / Zonai Charge changes, transmit delta, and apply authoritative pool state
+                float d_dr = 0, d_rf = 0, d_ex = 0, d_inf = 0;
+                if (g_batt_shared.have_last_local) {
+                    float diff = v8 - g_batt_shared.last_local_amt;
+                    if (diff < -0.5f && diff > -5000.0f) d_dr = -diff;
+                    else if (diff > 50.0f) d_rf = diff;
+                    if (extra > g_batt_shared.last_local_extra + 5.0f) d_ex = extra - g_batt_shared.last_local_extra;
+                    if (inf_t > g_batt_shared.last_local_inf + 0.5f) d_inf = inf_t;
+                }
+                if (d_dr > 0.5f || d_rf > 0 || d_ex > 0 || d_inf > 0) {
+                    int n = snprintf(g_batt_shared.out + g_batt_shared.nout, sizeof g_batt_shared.out - g_batt_shared.nout,
+                                     "k d %.2f %.2f %.2f %.2f %d\n", d_dr, d_rf, d_ex, d_inf, my_id());
+                    if (n > 0 && g_batt_shared.nout + (size_t)n < sizeof g_batt_shared.out) g_batt_shared.nout += (size_t)n;
+                }
+                int have_pool = g_batt_shared.have_pool;
+                CoopBatteryState pool = g_batt_shared.pool;
+                plat_mutex_unlock(&g_batt_lock);
+                if (have_pool && pool.capacity > 0) {
+                    // Scale pool amount proportionally to local capacity if capacities differ, or apply directly
+                    float target_amt = pool.amount;
+                    if (target_amt > v9) target_amt = v9;
+                    if (target_amt < 0) target_amt = 0;
+                    v8 = target_amt;
+                    extra = pool.extra;
+                    inf_t = pool.inf_timer;
+                    uint8_t nb50 = (uint8_t)((b50 & ~1u) | (pool.flags & 1u));
+                    wr(mgr + 0x54, &v8, 4);
+                    wr(mgr + 0x58, &extra, 4);
+                    wr(mgr + 0x70, &inf_t, 4);
+                    wr(mgr + 0x50, &nb50, 1);
+                    uint32_t u8;
+                    memcpy(&u8, &v8, 4);
+                    c->v[8] = (__uint128_t)u8;
+                    if (pool.flags & 1u) c->x[21] |= 0x08ull; else c->x[21] &= ~0x08ull;
+                    if (pool.flags & 2u) c->x[21] |= 0x04ull; else c->x[21] &= ~0x04ull;
+                }
+                plat_mutex_lock(&g_batt_lock);
+                g_batt_shared.last_local_amt = v8;
+                g_batt_shared.last_local_extra = extra;
+                g_batt_shared.last_local_inf = inf_t;
+                g_batt_shared.have_last_local = 1;
+                plat_mutex_unlock(&g_batt_lock);
+            }
+        }
+        plat_mutex_lock(&g_batt_lock);
+        g_batt_own_ext.amount = v8;
+        g_batt_own_ext.capacity = v9;
+        g_batt_own_ext.extra = extra;
+        g_batt_own_ext.inf_timer = inf_t;
+        g_batt_own_ext.flags = flags;
+        g_batt_own_at = now_s();
+        plat_mutex_unlock(&g_batt_lock);
         return;
     }
     for (int k = 0; k < PEER_N; k++) {
-        if (!actor || g_batt_actor[k] != actor || !(g_batt_remote[k][1] > 0)) continue;
+        if (__atomic_load_n(&g_batt_actor[k], __ATOMIC_ACQUIRE) != actor) continue;
+        CoopBatteryState st;
+        plat_mutex_lock(&g_batt_lock);
+        st = g_batt_remote_ext[k];
+        plat_mutex_unlock(&g_batt_lock);
+        if (!(st.capacity > 0)) return;
         uint32_t a8, a9;
-        float f8 = g_batt_remote[k][0], f9 = g_batt_remote[k][1];
+        float f8 = st.amount, f9 = st.capacity;
         memcpy(&a8, &f8, 4), memcpy(&a9, &f9, 4);
         c->v[8] = (__uint128_t)a8, c->v[9] = (__uint128_t)a9;
+        // Override lockout (bit 3 = 0x08) and infinite/Large Zonai Charge (bit 2 = 0x04, bit 6 = 0x40) so local state never leaks onto peer belts!
+        c->x[21] &= ~(0x04ull | 0x08ull | 0x40ull);
+        if (st.flags & 1u) c->x[21] |= 0x08ull;
+        if (st.flags & 2u) c->x[21] |= 0x04ull;
+        if (st.inf_timer > 1e-4f) c->x[21] |= 0x40ull;
         return;
     }
 }
@@ -356,9 +564,12 @@ static void peer_actors_tick(Cpu *c, double t) {
         static char chr[32];
         int id = peer_id(k);
         int have = coop_player_actor(id, pos, rot, skel, look, equip, gst, &charge, chr, batt);
+        CoopPeerExt ext;
+        int have_ext = have && coop_player_ext(id, &ext);
         if (have && (p->actor || p->wslot) && strcmp(chr, p->chr)) {   // drawn as another character now: a new actor of that kind
             rt_log("peer: player %d is now drawn as %s: actor replaced", id, chr[0] ? chr : "Link");
             if (p->wslot) watch_cancel(c, &p->wslot);
+            __atomic_store_n(&g_batt_actor[k], 0, __ATOMIC_RELEASE);
             if (p->actor) __atomic_store_n(&g_pa_m[k], 0, __ATOMIC_RELEASE), actor_delete(c, p->actor);
             memset(p, 0, sizeof *p);
         }
@@ -375,11 +586,13 @@ static void peer_actors_tick(Cpu *c, double t) {
         if (p->actor && !actor_ref_valid(&p->ref)) {   // still there? (the engine's id check)
             rt_log("peer: player %d's actor 0x%llx is gone", id, (unsigned long long)p->actor);
             __atomic_store_n(&g_pa_m[k], 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_batt_actor[k], 0, __ATOMIC_RELEASE);
             uint64_t w = p->wslot;
             memset(p, 0, sizeof *p), p->wslot = w;
         }
         if (!want) {
             if (p->wslot) watch_cancel(c, &p->wslot);
+            __atomic_store_n(&g_batt_actor[k], 0, __ATOMIC_RELEASE);
             if (p->actor) {
                 rt_log("peer: player %d %s: actor 0x%llx deleted", id, have ? "out of range" : "gone", (unsigned long long)p->actor);
                 __atomic_store_n(&g_pa_m[k], 0, __ATOMIC_RELEASE);
@@ -393,12 +606,20 @@ static void peer_actors_tick(Cpu *c, double t) {
             if (p->wslot) {
                 uint64_t a = watch_poll(c, &p->wslot, kPeerActor);
                 if (a && a != (uint64_t)-1) {
-                    p->actor = a, actor_ref_set(&p->ref, a);
+                    p->actor = a, actor_ref_set(&p->ref, a), p->spawn_fails = 0;
                     rt_log("peer: player %d -> actor 0x%llx (bound by its create watcher)", id, (unsigned long long)a);
-                } else if (a == (uint64_t)-1) p->asked = 0;
-                else if (t - p->asked > PEER_RESPAWN_S) {
+                } else if (a == (uint64_t)-1) {
+                    p->asked = 0;
+                    if (p->chr[0] && ++p->spawn_fails >= 2) {
+                        rt_log("peer: player %d: CoopPeer_%s pack missing here: falling back to Link", id, p->chr);
+                        p->chr[0] = 0, p->spawn_fails = 0;
+                    }
+                } else if (t - p->asked > PEER_RESPAWN_S) {
                     watch_cancel(c, &p->wslot), p->asked = 0;
-                    rt_log("peer: player %d: our actor was not created in %.0f s: cancelled, asked again", id, PEER_RESPAWN_S);
+                    if (p->chr[0] && ++p->spawn_fails >= 2) {
+                        rt_log("peer: player %d: CoopPeer_%s timed out twice: falling back to Link", id, p->chr);
+                        p->chr[0] = 0, p->spawn_fails = 0;
+                    } else rt_log("peer: player %d: our actor was not created in %.0f s: cancelled, asked again", id, PEER_RESPAWN_S);
                 }
             } else if (!p->asked || t - p->asked > PEER_RESPAWN_S) {
                 p->asked = t;
@@ -416,8 +637,9 @@ static void peer_actors_tick(Cpu *c, double t) {
             if (!p->base_done && p->chr[0]) p->base_done = 1;   // a character: no Link hair/clothing layers (char_model.c hides them too)
             if (!p->base_done) {
                 p->base_done = 1;
-                int ok = peer_equip_one(c, eu, 15, "Armor_Default_Extra_00") + peer_equip_one(c, eu, 16, "Armor_Default_Extra_01") +
-                         peer_equip_one(c, eu, 19, "PlayerRaulHand");
+                int ok = peer_equip_one(c, eu, 15, "Armor_Default_Extra_00", 0xffffffffu) +
+                         peer_equip_one(c, eu, 16, "Armor_Default_Extra_01", 0xffffffffu) +
+                         peer_equip_one(c, eu, 19, "PlayerRaulHand", 0xffffffffu);
                 rt_log("peer: player %d: base layers (hair, Rauru's arm): %d of 3", id, ok);
             }
             static const int wslot[3] = {0, 8, 7};   // weapon, shield, bow (0xaf100c's slots)
@@ -428,8 +650,6 @@ static void peer_actors_tick(Cpu *c, double t) {
                 spec[s][n] = 0;
                 if (equip[i] == '|') i++;
             }
-            // the pieces' states (Fable 2026-11-29): dynamic slots 0 weapon, 4 shield, 3 bow (NOT 0xaf100c's 0/8/7);
-            // gst order from the sender: weapon, bow, shield -> per spec index s (weapon, shield, bow)
             static const int dyn[3] = {0, 4, 3};
             int want_st[3] = {gst[0], gst[2], gst[1]};
             for (int s = 0; s < 3; s++) {   // TASK-174: what the figure wears now is noted (piece_note) and a swap's old piece goes
@@ -446,34 +666,40 @@ static void peer_actors_tick(Cpu *c, double t) {
                 }
             }
             for (int s = 0; s < 3; s++) {
-                if (strcmp(spec[s], p->armed[s]) && spec[s][0]) {   // new or swapped (the game removes the old piece itself)
-                    {   // TASK-174: the old piece, deleted only once the slot holds the new one (r6: deleting it before the equip took both)
-                        uint64_t old = eu_dyn_piece(eu, dyn[s]);
-                        if (old && p->armed[s][0]) actor_ref_set(&p->old_piece[s], old), p->old_at[s] = now_s();
+                if (strcmp(spec[s], p->armed[s]) && spec[s][0]) {   // new or swapped (retry if equip returned 0!)
+                    if (t < p->arm_retry_at[s]) continue;
+                    uint64_t old = eu_dyn_piece(eu, dyn[s]);
+                    if (old && p->armed[s][0]) {
+                        // Clean up any prior uncollected old_piece before overwriting on rapid swaps
+                        if (p->old_piece[s].actor && p->old_piece[s].actor != old && actor_ref_valid(&p->old_piece[s])) {
+                            uint64_t part = weapon_fused_part(p->old_piece[s].actor);
+                            if (part) actor_delete(c, part);
+                            actor_delete(c, p->old_piece[s].actor);
+                        }
+                        actor_ref_set(&p->old_piece[s], old), p->old_at[s] = now_s();
                     }
-                    // TASK-131 run r6: deleting the old piece here first (0x1b70a04) most likely took the NEW piece away too (the figure's weapon
-                    // vanished at a swap; likely: 0x1b70a04 empties the slot after the equip). Left to the game; a left-over piece is never loot anyway
-                    // (peer_gear: its owner link names the figure).
                     int ok = peer_weapon_one(c, eu, wslot[s], spec[s], want_st[s]);
                     rt_log("peer: player %d armed with %s (slot %d, %s): %d", id, spec[s], wslot[s], want_st[s] == 1 ? "drawn" : "sheathed", ok);
-                    snprintf(p->armed[s], sizeof p->armed[s], "%s", spec[s]);
-                    p->gst[s] = want_st[s] == 1 ? 1 : 2;
-                } else if (!spec[s][0] && p->armed[s][0] && equip[0]) {   // emptied (broken, put away): 0x1b70a04(eu, dyn, 0, 0, 0, 0, 1)
-                    uint64_t part = weapon_fused_part(eu_dyn_piece(eu, dyn[s]));   // TASK-131: its fused part goes with it
+                    if (ok) {
+                        snprintf(p->armed[s], sizeof p->armed[s], "%s", spec[s]);
+                        p->gst[s] = want_st[s] == 1 ? 1 : 2;
+                        p->arm_retry_at[s] = 0;
+                    } else {
+                        p->arm_retry_at[s] = t + 0.75;   // retry cleanly once actor finishes init
+                    }
+                } else if (!spec[s][0] && p->armed[s][0] && equip[0]) {   // emptied (broken, put away)
+                    uint64_t part = weapon_fused_part(eu_dyn_piece(eu, dyn[s]));
                     rt_call(c, 0x7001b70a04ull, 7, eu, (uint64_t)dyn[s], (uint64_t)0, (uint64_t)0, (uint64_t)0, (uint64_t)0, (uint64_t)1);
-                    if (part) actor_delete(c, part);   // (actor_delete skips one already being deleted)
+                    if (part) actor_delete(c, part);
                     rt_log("peer: player %d no longer has %s (dynamic slot %d removed)", id, p->armed[s], dyn[s]);
-                    p->armed[s][0] = 0, p->gst[s] = 0;
+                    p->armed[s][0] = 0, p->gst[s] = 0, p->arm_retry_at[s] = 0;
                 } else if (p->armed[s][0] && gst[3] && (want_st[s] == 1 || want_st[s] == 2)) {
-                    // TASK-134 (h5 gear probe: the figure's weapon went to state 1 by itself while we had asked 2, so it stayed in its hand
-                    // with the bow): compared with the figure's own state (eu+0x3ec4 + 4*dyn, 4 = sheathed as the sender maps it), not with
-                    // what we last asked; asked again at most every 0.5 s while they differ.
                     uint32_t own = 0;
                     rd(eu + 0x3ec4 + 4 * (uint64_t)dyn[s], &own, 4);
                     int have = own == 4 ? 2 : (int)own;
                     double tn = now_s();
                     if ((have == 1 || have == 2) && want_st[s] != have && (want_st[s] != p->gst[s] || tn - p->gst_at[s] >= 0.5)) {
-                        rt_call(c, 0x70004f59ecull, 3, eu, (uint64_t)dyn[s], (uint64_t)want_st[s]);   // draw (1) / sheath (2)
+                        rt_call(c, 0x70004f59ecull, 3, eu, (uint64_t)dyn[s], (uint64_t)want_st[s]);
                         static int said;
                         if (said < 40) said++, rt_log("peer: player %d %s %s (its own state was %u)", id, want_st[s] == 1 ? "draws" : "sheathes", p->armed[s], own);
                         p->gst[s] = want_st[s], p->gst_at[s] = tn;
@@ -486,9 +712,6 @@ static void peer_actors_tick(Cpu *c, double t) {
                 int want_n = gst[3] == 2 && gst[1] == 1;
                 uint64_t shooter = 0;
                 rd64(comps + 0x448, &shooter);
-                // TASK-134 (Fable h4 follow-up): what is on the string is the game's field [eu+0x3efc] (slot, -1 none), not our memory
-                // (h5: a failed shot left a slot prepared while our flag said none, and every later nock was refused). Plain arrows only:
-                // the figure's material string is kept "" (figure_plain_arrows).
                 int32_t ix = -1;
                 rd(eu + 0x3efc, &ix, 4);
                 p->nocked = ix >= 0;
@@ -497,7 +720,7 @@ static void peer_actors_tick(Cpu *c, double t) {
                         if (!p->shooter_said++) rt_log("peer: player %d: the copy has no Shooter component: no arrow on its string", id);
                     } else {
                         if (want_n) figure_plain_arrows(p->actor);
-                        rt_call(c, want_n ? 0x7001b75888ull : 0x70006c54d0ull, 1, eu);   // PrepareShooter / CancelShooter
+                        rt_call(c, want_n ? 0x7001b75888ull : 0x70006c54d0ull, 1, eu);
                         rd(eu + 0x3efc, &ix, 4);
                         static int said_n;
                         if (said_n < 20) said_n++, rt_log("peer: player %d: arrow %s (slot %d)", id, want_n ? "nocked" : "taken off", ix);
@@ -505,7 +728,7 @@ static void peer_actors_tick(Cpu *c, double t) {
                     p->nocked = ix >= 0;
                 }
             }
-            for (int s = 0; s < 2; s++) {   // a Zonai device fused to the weapon / shield: on/off as theirs (Fable: 0x1b6f608 / 0x1b6f674)
+            for (int s = 0; s < 2; s++) {   // a Zonai device fused to the weapon / shield: on/off as theirs
                 int want_z = gst[4 + s];
                 if (p->armed[s][0] && gst[3] && want_z != p->zon[s]) {
                     static uint8_t on = 1;
@@ -515,33 +738,34 @@ static void peer_actors_tick(Cpu *c, double t) {
                     p->zon[s] = want_z;
                 }
             }
-            // the battery: worn when they have one (capacity sent), its cells theirs (coop_battery_values swaps them in)
+            // the battery: worn when they have one (capacity sent), full state (cells + lockout + overcharge) swapped in by coop_battery_values
             int want_b = batt[1] > 0;
             if (want_b && !p->batt_on) {
-                int ok = peer_equip_one(c, eu, 18, "Accessory_Battery");
+                int ok = peer_equip_one(c, eu, 18, "Accessory_Battery", 0xffffffffu);
                 rt_log("peer: player %d's battery on the copy (%.0f / %.0f energy): %d", id, batt[0], batt[1], ok);
                 p->batt_on = 1;
             } else if (!want_b && p->batt_on && gst[3]) {
-                rt_call(c, 0x7001b7c028ull, 3, eu, (uint64_t)11, (uint64_t)0);   // static index 11 = Accessory4, the battery
+                rt_call(c, 0x7001b7c028ull, 3, eu, (uint64_t)11, (uint64_t)0);
                 rt_log("peer: player %d has no battery: the copy's taken off", id);
                 p->batt_on = 0;
             }
-            g_batt_remote[k][0] = batt[0], g_batt_remote[k][1] = batt[1];
-            g_batt_actor[k] = p->batt_on ? eu_static_actor(eu, 11) : 0;
-            // Armour (never on a character): head, upper, lower (slots 9, 10, 11), once the player's gear line is in (equip: at least
-            // "||"). An empty slot gets the piece the game itself gives Link for it (TASK-148): main+0x1b7c3f4, the routine that dresses
-            // the player from the pouch, puts Armor_999_Head (his hair: Link's model has none of its own), Armor_Default_Upper /
-            // Armor_Default_Lower in a slot whose pouch index is -1 before the slot setter 0xc4b4d4. Without them a copy was bald (and
-            // bare under no upper/lower). A piece taken off is replaced by that default the same way, through the same equip wrapper.
+            CoopBatteryState rbst;
+            if (have_ext && ext.batt.capacity > 0) rbst = ext.batt;
+            else { memset(&rbst, 0, sizeof rbst); rbst.amount = batt[0], rbst.capacity = batt[1]; }
+            coop_battery_set_remote_ext(k, &rbst);
+            __atomic_store_n(&g_batt_actor[k], p->batt_on ? eu_static_actor(eu, 11) : 0, __ATOMIC_RELEASE);
+            // Armour + ColorVariation dye (never on a character): head, upper, lower (slots 9, 10, 11)
             static const char *const empty_piece[3] = {"Armor_999_Head", "Armor_Default_Upper", "Armor_Default_Lower"};
             for (int s = 0; s < 3 && !p->chr[0] && equip[0]; s++) {
                 const char *want = look[s][0] ? look[s] : empty_piece[s];
-                if (!strcmp(want, p->worn[s])) continue;
-                int ok = peer_equip_one(c, eu, 9 + s, want);
-                if (look[s][0]) rt_log("peer: player %d wears %s (slot %d): %d", id, want, 9 + s, ok);
+                uint32_t want_dye = (look[s][0] && have_ext && ext.dye[s]) ? ext.dye[s] : 0xffffffffu;
+                if (!strcmp(want, p->worn[s]) && want_dye == p->worn_dye[s]) continue;
+                int ok = peer_equip_one(c, eu, 9 + s, want, want_dye);
+                if (look[s][0]) rt_log("peer: player %d wears %s (slot %d, dye %08x): %d", id, want, 9 + s, want_dye, ok);
                 else rt_log("peer: player %d wears nothing in slot %d%s%s: the game's %s: %d", id, 9 + s, p->worn[s][0] ? ", took off " : "",
                             p->worn[s], want, ok);
                 snprintf(p->worn[s], sizeof p->worn[s], "%s", want);
+                p->worn_dye[s] = want_dye;
             }
         }
         if (!p->model) p->model = peer_model_of(p->actor);
@@ -549,8 +773,7 @@ static void peer_actors_tick(Cpu *c, double t) {
     }
 }
 
-// The world-calc hook's part for the remote players' actors (job threads): the published skeleton entries into the model's
-// skeleton (bones 2..125 whole, Skl_Root's axes), and its "world needed" bit.
+// The world-calc hook's part for the remote players' actors (job threads): reads the published triple-buffer slot atomically.
 static void horse_world(uint64_t model);
 static void peer_world_players(uint64_t model) {
     horse_world(model);   // TASK-139: the horse copies
@@ -559,25 +782,23 @@ static void peer_world_players(uint64_t model) {
         if (!model || __atomic_load_n(&g_pa_m[k], __ATOMIC_ACQUIRE) != model) continue;
         uint64_t a = 0, dst = pose_locals(model, &a);
         if (!dst) return;
-        const uint8_t *src = g_pa_pose[k][__atomic_load_n(&g_pa_cur[k], __ATOMIC_ACQUIRE)];
-        uint32_t nb = __atomic_load_n(&g_pa_nb[k], __ATOMIC_ACQUIRE);
+        uint32_t slot = __atomic_load_n(&g_pa_cur[k], __ATOMIC_ACQUIRE) % 3u;
+        const PeerPoseBuf *buf = &g_pa_pose[k][slot];
+        uint32_t nb = buf->nb;
         if (nb < 127 || nb > PEER_BONES_MAX) return;
-        wr(dst + 1 * 0x60, src + 1 * 0x60, (size_t)(nb - 1) * 0x60);   // every bone but Root, in the copy's own order (a character's)
+        wr(dst + 1 * 0x60, buf->data + 1 * 0x60, (size_t)(nb - 1) * 0x60);
         uint16_t f = 0;
         if (rd(a + 0x12, &f, 2)) f |= 0x100, wr(a + 0x12, &f, 2);
         return;
     }
 }
 
-
-// For coop.c's actor_model: any actor's body model, found as the copies' are (an object with the vtable of Link's body model,
-// up to 4 pointer steps from the actor, not through +8).
-
 // coop_player.c: Link's battery as last shown (amount, capacity in energy units); 0 none (no battery, or not shown for 2 s).
 int coop_battery_own(float out[2]) {
-    if (now_s() - g_batt_own_at > 2) return 0;
-    out[0] = g_batt_own[0], out[1] = g_batt_own[1];
-    return out[1] > 0;
+    CoopBatteryState st;
+    if (!coop_battery_own_ext(&st)) return 0;
+    out[0] = st.amount, out[1] = st.capacity;
+    return 1;
 }
 
 
@@ -774,9 +995,9 @@ typedef struct {
                         // Horse_Link_Mane -> Horse_Link_Mane_Reduction, HorseTackParam.SwitchActorFileName)
 } HorseCopy;
 static HorseCopy g_ph[PEER_N];
-static uint8_t g_ph_pose[PEER_N][2][HORSE_BONES * 0x60];   // [copy][double buffer]
-static volatile uint32_t g_ph_cur[PEER_N];
-static volatile uint64_t g_ph_m[PEER_N];   // the copy's model the world-calc hook poses, 0 none
+static uint8_t g_ph_pose[PEER_N][3][HORSE_BONES * 0x60];   // 3-slot triple buffer
+static uint32_t g_ph_cur[PEER_N];
+static uint64_t g_ph_m[PEER_N];   // the copy's model the world-calc hook poses, 0 none
 
 // The copy pack for a horse actor (build_coop_peer.py HORSES); NULL: not shown (another rig).
 static const char *horse_pack(const char *n) {
@@ -795,7 +1016,7 @@ static const char *horse_pack(const char *n) {
 // the placement; published for the world-calc hook (as peer_pose_publish).
 static void horse_publish(int k, uint64_t model, float (*bones)[7]) {
     uint64_t loc = pose_locals(model, NULL);
-    uint32_t nxt = g_ph_cur[k] ^ 1;
+    uint32_t nxt = (__atomic_load_n(&g_ph_cur[k], __ATOMIC_RELAXED) + 1u) % 3u;
     uint8_t *e = g_ph_pose[k][nxt];
     if (!loc || !rd(loc, e, sizeof g_ph_pose[k][nxt])) return;
     for (int i = 1; i < HORSE_BONES; i++) {
@@ -980,7 +1201,7 @@ static void horse_tick(Cpu *c, double t) {
         for (int i = 0; i < 3; i++)   // a piece of tack swapped (same slots as the horse component's init: 0xf mane, 0x10 reins, 0x11 saddle)
             if (lk.tack[i][0] && strcmp(lk.tack[i], p->tack[i])) {
                 uint64_t ceu = actor_eu(p->actor);
-                int ok = ceu ? peer_equip_one(c, ceu, 0xf + i, lk.tack[i]) : 0;
+                int ok = ceu ? peer_equip_one(c, ceu, 0xf + i, lk.tack[i], 0xffffffffu) : 0;
                 rt_log("peer: player %d's horse copy: %s %s -> %s: %d", id, i == 0 ? "mane" : i == 1 ? "reins" : "saddle", p->tack[i], lk.tack[i], ok);
                 snprintf(p->tack[i], sizeof p->tack[i], "%s", lk.tack[i]);
             }
@@ -1004,7 +1225,7 @@ static void horse_world(uint64_t model) {
         if (__atomic_load_n(&g_ph_m[k], __ATOMIC_ACQUIRE) != model) continue;
         uint64_t a = 0, dst = pose_locals(model, &a);
         if (!dst) return;
-        const uint8_t *src = g_ph_pose[k][__atomic_load_n(&g_ph_cur[k], __ATOMIC_ACQUIRE)];
+        const uint8_t *src = g_ph_pose[k][__atomic_load_n(&g_ph_cur[k], __ATOMIC_ACQUIRE) % 3u];
         wr(dst + 0x60, src + 0x60, (HORSE_BONES - 1) * 0x60);   // bone 0 (Root) is the placement's
         uint16_t f = 0;
         if (rd(a + 0x12, &f, 2)) f |= 0x100, wr(a + 0x12, &f, 2);
@@ -1031,11 +1252,12 @@ void coop_player_set_glider(const float pos[3], const float rot9[9], const uint8
 // and bind its ModelBind to their Link (bone "" when not sent). 0: none.
 int coop_player_glider(int k, float pos[3], float rot[4], float skel[GLIDER_BONES_MAX][7], int *nb, char bone[32], float bind[12]);
 #endif
-typedef struct { uint64_t actor, wslot, model; ActorRef ref; double asked; int nb, said; uint64_t bound_fig, dep; } GliderCopy;
+typedef struct { uint64_t actor, wslot, model; ActorRef ref; double asked; int nb, said; uint64_t bound_fig, dep; uint32_t pat_logged; } GliderCopy;
 static GliderCopy g_pg[PEER_N];
-static uint8_t g_pg_pose[PEER_N][2][GLIDER_BONES_MAX * 0x60];
-static volatile uint32_t g_pg_cur[PEER_N], g_pg_nb[PEER_N];
-static volatile uint64_t g_pg_m[PEER_N];
+typedef struct { uint32_t nb; uint8_t data[GLIDER_BONES_MAX * 0x60]; } GliderPoseBuf;
+static GliderPoseBuf g_pg_pose[PEER_N][3];
+static uint32_t g_pg_cur[PEER_N];
+static uint64_t g_pg_m[PEER_N];
 static ActorRef g_glider;   // this game's open glider (game thread)
 static volatile uint64_t g_glide_actor;   // who the glide node runs for while the glider is open (0 closed): coop_hooks.c, any thread
 static volatile uint32_t g_glide_gen;     // counts opens
@@ -1133,10 +1355,10 @@ static void glider_copy_drop(Cpu *c, int k, const char *why) {
     }
     memset(p, 0, sizeof *p);
 }
-static void glider_publish(int k, uint64_t model, int nb, float (*bones)[7]) {   // as horse_publish
+static void glider_publish(int k, uint64_t model, int nb, float (*bones)[7]) {   // 3-slot triple buffer with embedded nb
     uint64_t loc = pose_locals(model, NULL);
-    uint32_t nxt = g_pg_cur[k] ^ 1;
-    uint8_t *e = g_pg_pose[k][nxt];
+    uint32_t nxt = (__atomic_load_n(&g_pg_cur[k], __ATOMIC_RELAXED) + 1u) % 3u;
+    uint8_t *e = g_pg_pose[k][nxt].data;
     if (!loc || !rd(loc, e, (size_t)nb * 0x60)) return;
     for (int i = 1; i < nb; i++) {
         uint8_t *d = e + i * 0x60;
@@ -1148,7 +1370,7 @@ static void glider_publish(int k, uint64_t model, int nb, float (*bones)[7]) {  
         for (int c = 0; c < 3; c++) col[0] = r[c], col[1] = r[3 + c], col[2] = r[6 + c], col[3] = 0, memcpy(d + 0x20 + 0x10 * c, col, 16);
         memcpy(d + 0x50, &bones[i][4], 12);
     }
-    __atomic_store_n(&g_pg_nb[k], (uint32_t)nb, __ATOMIC_RELAXED);
+    g_pg_pose[k][nxt].nb = (uint32_t)nb;
     __atomic_store_n(&g_pg_cur[k], nxt, __ATOMIC_RELEASE);
     __atomic_store_n(&g_pg_m[k], model, __ATOMIC_RELEASE);
 }
@@ -1178,6 +1400,15 @@ static void glider_tick(Cpu *c, double t) {
             } else if (!p->asked || t - p->asked > PEER_RESPAWN_S) p->asked = t, spawn_w(c, "Parasail", pos, &p->wslot);
             if (!p->actor) continue;
         }
+        {   // Diagnostic probe for Parasail fabric pattern sync (TOTK_COOP_PROBE_PARASAIL=1)
+            CoopPeerExt ext;
+            if (coop_player_ext(id, &ext) && ext.parasail_pattern && ext.parasail_pattern != p->pat_logged) {
+                p->pat_logged = ext.parasail_pattern;
+                static int probe_ps = -1;
+                if (probe_ps < 0) { const char *e = getenv("TOTK_COOP_PROBE_PARASAIL"); probe_ps = e && atoi(e) > 0; }
+                if (probe_ps) rt_log("coop: parasail probe: player %d pattern %08x on copy actor %#llx", id, ext.parasail_pattern, (unsigned long long)p->actor);
+            }
+        }
         uint64_t fig = __atomic_load_n(&g_pa[k].actor, __ATOMIC_RELAXED);
         if (bone[0] && fig) glider_bind(c, k, fig, bone, bind);   // hung from the figure: the engine places it
         else {
@@ -1196,14 +1427,15 @@ static void glider_tick(Cpu *c, double t) {
         if (p->model && pose_locals(p->model, NULL)) glider_publish(k, p->model, nb, bones);
     }
 }
-static void glider_world(uint64_t model) {   // the world-calc hook's part (job threads), as horse_world
+static void glider_world(uint64_t model) {   // the world-calc hook's part (job threads), triple-buffered with embedded nb
     for (int k = 0; model && k < PEER_N; k++) {
         if (__atomic_load_n(&g_pg_m[k], __ATOMIC_ACQUIRE) != model) continue;
         uint64_t a = 0, dst = pose_locals(model, &a);
-        uint32_t nb = __atomic_load_n(&g_pg_nb[k], __ATOMIC_RELAXED);
+        uint32_t slot = __atomic_load_n(&g_pg_cur[k], __ATOMIC_ACQUIRE) % 3u;
+        const GliderPoseBuf *buf = &g_pg_pose[k][slot];
+        uint32_t nb = buf->nb;
         if (!dst || nb < 2 || nb > GLIDER_BONES_MAX) return;
-        const uint8_t *src = g_pg_pose[k][__atomic_load_n(&g_pg_cur[k], __ATOMIC_ACQUIRE)];
-        wr(dst + 0x60, src + 0x60, (nb - 1) * 0x60);
+        wr(dst + 0x60, buf->data + 0x60, (size_t)(nb - 1) * 0x60);
         uint16_t f = 0;
         if (rd(a + 0x12, &f, 2)) f |= 0x100, wr(a + 0x12, &f, 2);
         return;

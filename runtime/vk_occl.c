@@ -71,6 +71,7 @@ static struct {
 void vk_occl_arm(const VkExec *ex, const float cam[84]) {
     const VkExecTarget *d = &ex->depth;
     if (!d->image || d->samples > 1 || d->is3d || d->blocks) return;
+    plat_mutex_lock(&lock);
     arm.on = 1;
     arm.image = d->image;
     arm.aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -78,6 +79,7 @@ void vk_occl_arm(const VkExec *ex, const float cam[84]) {
     if (ex->has_vp) memcpy(arm.vp, ex->vp[0], sizeof arm.vp);
     else arm.vp[0] = arm.vp[1] = 0, arm.vp[2] = (float)d->width, arm.vp[3] = (float)d->height, arm.vp[4] = 0, arm.vp[5] = 1;
     memcpy(arm.cam, cam, sizeof arm.cam);
+    plat_mutex_unlock(&lock);
 }
 
 static float clip_ndc_z(const float *p, float z) {   // NDC depth of a point at view-space z (negative ahead)
@@ -136,25 +138,34 @@ static void slot_done(void *arg) {   // completion thread
     __atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
 }
 
-static int slot_ready(Slot *s) {
-    if (s->buf && s->reg_buf) return 1;
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = OCCL_POINTS * sizeof(float),
-                             .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
-    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
-                                  .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
-    VmaAllocationInfo info;
-    if (vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &s->buf, &s->alloc, &info) != VK_SUCCESS) return s->buf = VK_NULL_HANDLE, 0;
-    s->map = info.pMappedData;
-    bi.size = sizeof(float) * REG_MAX;
-    if (vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &s->reg_buf, &s->reg_alloc, &info) != VK_SUCCESS) return s->reg_buf = VK_NULL_HANDLE, 0;
-    s->reg_map = info.pMappedData;
+static int slot_ready(Slot *s, int need_reg) {
+    if (!s->buf) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = OCCL_POINTS * sizeof(float),
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &s->buf, &s->alloc, &info) != VK_SUCCESS) return s->buf = VK_NULL_HANDLE, 0;
+        s->map = info.pMappedData;
+    }
+    if (need_reg && !s->reg_buf) {
+        VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sizeof(float) * REG_MAX,
+                                 .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                                      .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(vk_ctx()->vma, &bi, &ai, &s->reg_buf, &s->reg_alloc, &info) != VK_SUCCESS) return s->reg_buf = VK_NULL_HANDLE, 0;
+        s->reg_map = info.pMappedData;
+    }
     return 1;
 }
 
 void vk_occl_before_pass(VkExec *ex) {
-    if (!arm.on || ex->depth.image == arm.image) return;   // still drawing into the G-buffer depth
-    arm.on = 0;
+    __typeof__(arm) a_snap;
     plat_mutex_lock(&lock);
+    if (!arm.on || ex->depth.image == arm.image) { plat_mutex_unlock(&lock); return; }
+    a_snap = arm;
+    arm.on = 0;
     int asked = nwant && plat_now_ms() - want_ms < 1000;
     int region = plat_now_ms() - want_rect_ms < 500;
     float rect[4];
@@ -163,7 +174,7 @@ void vk_occl_before_pass(VkExec *ex) {
     plat_mutex_unlock(&lock);
     if (!asked && !probe_on()) return;   // no friends drawn: no copy, no extra barrier
     Slot *s = &slots[next_slot];
-    if (__atomic_load_n(&s->busy, __ATOMIC_ACQUIRE) || !slot_ready(s)) return;   // the GPU is far behind: skip a frame
+    if (__atomic_load_n(&s->busy, __ATOMIC_ACQUIRE) || !slot_ready(s, region)) return;   // the GPU is far behind: skip a frame
     next_slot = (next_slot + 1) % OCCL_SLOTS;
 
     float pts[OCCL_POINTS][3];
@@ -175,12 +186,12 @@ void vk_occl_before_pass(VkExec *ex) {
     for (int i = 0; i < nwant && n < OCCL_POINTS && plat_now_ms() - want_ms < 1000; i++) memcpy(pts[n++], want[i], sizeof pts[0]);
     plat_mutex_unlock(&lock);
 
-    const float *vp = arm.cam + 12, *view = arm.cam;
-    memcpy(s->proj, arm.cam + 28, sizeof s->proj);
-    float zn = arm.cam[56], zf = arm.cam[57];
+    const float *vp = a_snap.cam + 12, *view = a_snap.cam;
+    memcpy(s->proj, a_snap.cam + 28, sizeof s->proj);
+    float zn = a_snap.cam[56], zf = a_snap.cam[57];
     float a = clip_ndc_z(s->proj, -zn), b = clip_ndc_z(s->proj, -zf);
     s->gl_depth = fabsf(a + 1) < 0.05f || fabsf(b + 1) < 0.05f;   // one end of the range at -1
-    s->vp_near = arm.vp[4], s->vp_far = arm.vp[5];
+    s->vp_near = a_snap.vp[4], s->vp_far = a_snap.vp[5];
     VkBufferImageCopy reg[OCCL_POINTS];
     uint32_t nreg = 0;
     for (int i = 0; i < n; i++) {
@@ -191,24 +202,24 @@ void vk_occl_before_pass(VkExec *ex) {
         s->view_z[i] = -(view[8] * w[0] + view[9] * w[1] + view[10] * w[2] + view[11]);
         s->in[i] = 0;
         if (clip[3] <= 0.01f || s->view_z[i] <= 0) continue;
-        float x = arm.vp[0] + (clip[0] / clip[3] * 0.5f + 0.5f) * arm.vp[2];
-        float y = arm.vp[1] + (0.5f - clip[1] / clip[3] * 0.5f) * fabsf(arm.vp[3]);
-        if (!(x >= 0 && y >= 0 && x < (float)arm.w && y < (float)arm.h)) continue;
+        float x = a_snap.vp[0] + (clip[0] / clip[3] * 0.5f + 0.5f) * a_snap.vp[2];
+        float y = a_snap.vp[1] + (0.5f - clip[1] / clip[3] * 0.5f) * fabsf(a_snap.vp[3]);
+        if (!(x >= 0 && y >= 0 && x < (float)a_snap.w && y < (float)a_snap.h)) continue;
         s->in[i] = 1;
         reg[nreg++] = (VkBufferImageCopy){
             .bufferOffset = (VkDeviceSize)i * sizeof(float),
-            .imageSubresource = {arm.aspect, arm.level, arm.layer, 1},
+            .imageSubresource = {a_snap.aspect, a_snap.level, a_snap.layer, 1},
             .imageOffset = {(int32_t)x, (int32_t)y, 0},
             .imageExtent = {1, 1, 1}};
     }
     s->n = n;
-    memcpy(s->vp, arm.vp, sizeof s->vp);
+    memcpy(s->vp, a_snap.vp, sizeof s->vp);
     s->rw = s->rh = 0;
-    if (region) {   // the rectangle in depth pixels (NDC y up, depth rows down)
-        float x0 = arm.vp[0] + (rect[0] * 0.5f + 0.5f) * arm.vp[2], x1 = arm.vp[0] + (rect[2] * 0.5f + 0.5f) * arm.vp[2];
-        float y0 = arm.vp[1] + (0.5f - rect[3] * 0.5f) * fabsf(arm.vp[3]), y1 = arm.vp[1] + (0.5f - rect[1] * 0.5f) * fabsf(arm.vp[3]);
+    if (region && s->reg_buf) {   // the rectangle in depth pixels (NDC y up, depth rows down)
+        float x0 = a_snap.vp[0] + (rect[0] * 0.5f + 0.5f) * a_snap.vp[2], x1 = a_snap.vp[0] + (rect[2] * 0.5f + 0.5f) * a_snap.vp[2];
+        float y0 = a_snap.vp[1] + (0.5f - rect[3] * 0.5f) * fabsf(a_snap.vp[3]), y1 = a_snap.vp[1] + (0.5f - rect[1] * 0.5f) * fabsf(a_snap.vp[3]);
         int ix0 = (int)floorf(fmaxf(x0, 0)), iy0 = (int)floorf(fmaxf(y0, 0));
-        int ix1 = (int)ceilf(fminf(x1, (float)arm.w)), iy1 = (int)ceilf(fminf(y1, (float)arm.h));
+        int ix1 = (int)ceilf(fminf(x1, (float)a_snap.w)), iy1 = (int)ceilf(fminf(y1, (float)a_snap.h));
         if (ix1 > ix0 && iy1 > iy0 && (int64_t)(ix1 - ix0) * (iy1 - iy0) <= REG_MAX)
             s->rx = ix0, s->ry = iy0, s->rw = ix1 - ix0, s->rh = iy1 - iy0;
     }
@@ -218,12 +229,12 @@ void vk_occl_before_pass(VkExec *ex) {
         return;
     }
     vk_exec_barrier(ex);   // the G-buffer pass's writes, and its depth back in the GENERAL layout
-    if (nreg) vkCmdCopyImageToBuffer(ex->cb, arm.image, VK_IMAGE_LAYOUT_GENERAL, s->buf, nreg, reg);
+    if (nreg) vkCmdCopyImageToBuffer(ex->cb, a_snap.image, VK_IMAGE_LAYOUT_GENERAL, s->buf, nreg, reg);
     if (s->rw) {
         VkBufferImageCopy rc = {.bufferOffset = 0, .bufferRowLength = (uint32_t)s->rw,
-                                .imageSubresource = {arm.aspect, arm.level, arm.layer, 1},
+                                .imageSubresource = {a_snap.aspect, a_snap.level, a_snap.layer, 1},
                                 .imageOffset = {s->rx, s->ry, 0}, .imageExtent = {(uint32_t)s->rw, (uint32_t)s->rh, 1}};
-        vkCmdCopyImageToBuffer(ex->cb, arm.image, VK_IMAGE_LAYOUT_GENERAL, s->reg_buf, 1, &rc);
+        vkCmdCopyImageToBuffer(ex->cb, a_snap.image, VK_IMAGE_LAYOUT_GENERAL, s->reg_buf, 1, &rc);
     }
     ex->recorded++;
     __atomic_store_n(&s->busy, 1, __ATOMIC_RELEASE);

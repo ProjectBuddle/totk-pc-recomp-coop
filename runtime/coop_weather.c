@@ -224,15 +224,19 @@ void coop_weather_targets_mine(const int8_t *t) {
 // (a load) does, so the sky is the reference's at once; later changes blend as the game's own do.
 int coop_weather_target(uint64_t climate, int own, uint64_t area) {
     int32_t i = -1;
-    if (!g_tgt_have || !rd(climate + CLIMATE_INDEX, &i, 4) || i < 0 || i >= NCLIMATE) return own;
-    int ref = g_tgt_ref[i];
-    if (ref < 0) return own;
+    if (!rd(climate + CLIMATE_INDEX, &i, 4) || i < 0 || i >= NCLIMATE) return own;
+    plat_mutex_lock(&g_lock);
+    int have = g_tgt_have;
+    int ref = have ? g_tgt_ref[i] : -1;
+    int gen = g_snap_gen;
+    plat_mutex_unlock(&g_lock);
+    if (!have || ref < 0) return own;
     if (g_tgt_logged[i] != (int8_t)(ref != own ? ref : -2)) {
         g_tgt_logged[i] = (int8_t)(ref != own ? ref : -2);
         if (ref != own) rt_log("coop: weather: climate %d shows the reference's %d (this game's own would be %d)", i, ref, own);
         else rt_log("coop: weather: climate %d shows the reference's %d, the same as this game's own", i, ref);
     }
-    int gen = g_snap_gen, k = 0, free_k = -1;
+    int k = 0, free_k = -1;
     for (; k < 8 && g_snapped[k].area != area; k++)
         if (free_k < 0 && (!g_snapped[k].area || g_snapped[k].gen != gen)) free_k = k;
     if (gen && plausible(area) && (k == 8 || g_snapped[k].gen != gen)) {   // this area object, once per join / reference change

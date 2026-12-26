@@ -86,8 +86,12 @@ void coop_ground_tick(Cpu *c, uint64_t banc) {
                                      (unsigned long long)banc, (unsigned long long)scene, nmod, (unsigned long long)scb, (unsigned long long)vt);
         return;
     }
-    static int found;
-    if (!found) found = 1, rt_log("ground: map collision manager 0x%llx (BancLoadMgr 0x%llx)", (unsigned long long)scb, (unsigned long long)banc);
+    static uint64_t last_scb;
+    if (scb != last_scb) {
+        if (last_scb) memset(g_gr, 0, sizeof g_gr);   // StaticCompoundBodyMgr recreated (map reload / transition): drop stale table
+        last_scb = scb;
+        rt_log("ground: map collision manager 0x%llx (BancLoadMgr 0x%llx)", (unsigned long long)scb, (unsigned long long)banc);
+    }
     uint8_t my_minus = 0;
     uint64_t sp = 0;
     char sname[16] = "";

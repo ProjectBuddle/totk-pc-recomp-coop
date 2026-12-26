@@ -33,7 +33,7 @@
 #include "platform/platform.h"
 
 static const uint64_t kFlagsGlobal = 0x7003ad66b0ull, kBoolVtable = 0x70039403d0ull;
-enum { IA_TABLE = 3, IA_BYTES = 64, SA_TABLE = 17, SA_BYTES = 144, SA_ELEM = 0x50, INT_TABLE = 2, INT_BYTES = 40, INT_VALUE_AT = 28, ENUM_TABLE = 6, ENUM_BYTES = 56, ENUM_VALUE_AT = 28, VEC3_TABLE = 10, VEC3_BYTES = 64, VEC3_VALUE_AT = 0x24, S64_TABLE = 16, S64_BYTES = 264, ENTRY_BYTES = 24, VALUE_AT = 22, MAX_FLAGS = 200000, RING = 4096, BURST = 24, POLL_MS = 250, TABLE_STRIDE = 0x60,
+enum { IA_TABLE = 3, IA_BYTES = 64, SA_TABLE = 17, SA_BYTES = 144, SA_ELEM = 0x50, INT_TABLE = 2, INT_BYTES = 40, INT_VALUE_AT = 28, ENUM_TABLE = 6, ENUM_BYTES = 56, ENUM_VALUE_AT = 28, EA_TABLE = 7, VEC3_TABLE = 10, VEC3_BYTES = 64, VEC3_VALUE_AT = 0x24, S64_TABLE = 16, S64_BYTES = 264, ENTRY_BYTES = 24, VALUE_AT = 22, MAX_FLAGS = 200000, RING = 4096, BURST = 24, POLL_MS = 250, TABLE_STRIDE = 0x60,
        MAX_TABLES = 24 };
 
 typedef struct {   // one table of the manager
@@ -46,10 +46,12 @@ typedef struct {   // one table of the manager
 
 static struct {
     int ok;
+    uint64_t mgr;             // last resolved GameDataMgr pointer (re-resolves on relocation)
     Table b;                  // the bool table
     Table e;                  // the enum table (a quest's step: Step_<quest>), count 0 when it was not found
     Table n;                  // the int table (PlayerStatus.Life...), count 0 when it was not found
     Table ia, sa;             // the int array and String64 array tables (Pouch.Weapon.EquipIndex, ...Content.Name)
+    Table ea, v3, s64;        // cached EnumArray (table 7), Vec3 (table 10), String64 (table 16) tables
     Table other[MAX_TABLES];  // the others, for the log
     int nother;
     GameFlagChange ring[RING];
@@ -92,8 +94,9 @@ static int table_at(uint64_t rec, Table *t, int whole) {
     t->hash_of = calloc(count, 4);
     t->was = malloc((uint64_t)count * (whole ? stride : 1));
     t->runs = whole ? calloc(count, 1) : NULL;
-    if (!slots || !t->hash_of || !t->was || !rd(w[3], slots, 8ull * cap)) {
-        free(slots), free(t->hash_of), free(t->was);
+    if (!slots || !t->hash_of || !t->was || (whole && !t->runs) || !rd(w[3], slots, 8ull * cap)) {
+        free(slots), free(t->hash_of), free(t->was), free(t->runs);
+        memset(t, 0, sizeof *t);
         return 0;
     }
     for (uint32_t i = 0; i < cap; i++)
@@ -108,25 +111,41 @@ static int table_at(uint64_t rec, Table *t, int whole) {
 
 static uint32_t number_of(const Table *t, uint32_t hash);   // NONE: not there
 
+static void table_free(Table *t) {
+    free(t->hash_of), free(t->was), free(t->runs);
+    memset(t, 0, sizeof *t);
+}
+
 // The bool table (and, for the log, the others), found and checked once a save runs; 0 until then or on another version.
 static int ready(int with_others) {
-    if (F.ok) return 1;
     if (!RT_V143) return 0;
     uint64_t p = 0, vt = 0;
+    if (F.ok) {
+        if (rd(kFlagsGlobal, &p, 8) && p == F.mgr) return 1;
+        // GameDataMgr moved on reload: drop cached tables and re-resolve cleanly
+        table_free(&F.b); table_free(&F.e); table_free(&F.n); table_free(&F.ia); table_free(&F.sa);
+        table_free(&F.ea); table_free(&F.v3); table_free(&F.s64);
+        for (int i = 0; i < F.nother; i++) table_free(&F.other[i]);
+        F.nother = 0; F.ok = 0; F.mgr = 0;
+    }
     if (!rd(kFlagsGlobal, &p, 8) || !p || !rd(p + 8, &vt, 8) || vt != kBoolVtable || !table_at(p + 8, &F.b, 0)) return 0;
+    F.mgr = p;
     // the enums six tables on: 56-byte entries whose value (the hash of its name) is the word at +28
     if (!table_at(p + 8 + ENUM_TABLE * TABLE_STRIDE, &F.e, 1) || F.e.stride != ENUM_BYTES) {
         rt_log("flags: no enum table where 1.4.3 has it; quests are not followed");
-        memset(&F.e, 0, sizeof F.e);
+        table_free(&F.e);
     }
     if (!table_at(p + 8 + INT_TABLE * TABLE_STRIDE, &F.n, 1) || F.n.stride != INT_BYTES) {
         rt_log("flags: no int table where 1.4.3 has it");
-        memset(&F.n, 0, sizeof F.n);
+        table_free(&F.n);
     }
     // the arrays: int arrays three tables on (64-byte entries: +0x20 the element count, +0x28 the elements), String64
     // arrays 17 on (144-byte entries: +0x70 the count, +0x78 the elements, 0x50 bytes each with the text at +0xc)
-    if (!table_at(p + 8 + IA_TABLE * TABLE_STRIDE, &F.ia, 1) || F.ia.stride != IA_BYTES) memset(&F.ia, 0, sizeof F.ia);
-    if (!table_at(p + 8 + SA_TABLE * TABLE_STRIDE, &F.sa, 1) || F.sa.stride != SA_BYTES) memset(&F.sa, 0, sizeof F.sa);
+    if (!table_at(p + 8 + IA_TABLE * TABLE_STRIDE, &F.ia, 1) || F.ia.stride != IA_BYTES) table_free(&F.ia);
+    if (!table_at(p + 8 + SA_TABLE * TABLE_STRIDE, &F.sa, 1) || F.sa.stride != SA_BYTES) table_free(&F.sa);
+    if (!table_at(p + 8 + EA_TABLE * TABLE_STRIDE, &F.ea, 1)) table_free(&F.ea);
+    if (!table_at(p + 8 + VEC3_TABLE * TABLE_STRIDE, &F.v3, 1) || F.v3.stride != VEC3_BYTES) table_free(&F.v3);
+    if (!table_at(p + 8 + S64_TABLE * TABLE_STRIDE, &F.s64, 1) || F.s64.stride != S64_BYTES) table_free(&F.s64);
     for (int k = -8; with_others && k <= 16 && F.nother < MAX_TABLES; k++)
         if (k && table_at(p + 8 + (int64_t)k * TABLE_STRIDE, &F.other[F.nother], 1)) {
             rt_log("flags: table %+d: %u entries of %u bytes", k, F.other[F.nother].count, F.other[F.nother].stride);
@@ -158,11 +177,13 @@ int game_flag_set(uint32_t hash, int value) {
     plat_mutex_lock(&lock);
     uint32_t k;
     uint8_t was = 0;
-    int ok = F.ok && (k = number_of(&F.b, hash)) != NONE;
+    int ok = ready(0) && (k = number_of(&F.b, hash)) != NONE;
     uint64_t at = ok ? F.b.entries + (uint64_t)ENTRY_BYTES * k + VALUE_AT : 0;
-    if (ok && (ok = plat_mem_readable(at, 1) && rd(at, &was, 1))) {
-        *(volatile uint8_t *)(uintptr_t)at = (uint8_t)(value != 0);
-        F.b.was[k] = (uint8_t)(value != 0);
+    if (ok && (ok = plat_mem_readable(at, 2) && rd(at, &was, 1))) {
+        uint8_t nv = (uint8_t)(value != 0);
+        *(volatile uint8_t *)(uintptr_t)at = nv;
+        *(volatile uint8_t *)(uintptr_t)(at + 1) = nv;   // saved copy too
+        F.b.was[k] = nv;
     }
     plat_mutex_unlock(&lock);
     if (ok) rt_log("flags: %08x set to %d (was %d)", hash, value != 0, was);
@@ -463,30 +484,42 @@ int game_str_array_get(uint32_t hash, int i, char out[64]) {
     return ok;
 }
 
-// A Vector3f flag (PlayerStatus.SavePos: where the last save put Link). The Vector3f table is the manager's table 10 in
-// 1.4.3: 64-byte entries with the value at +0x24 and a copy at +0x30 (TOTK_ARRAY_PROBE, coop-tests 64).
-int game_vec3_get(uint32_t hash, float out[3]) {
+// Element i of an enum array flag (e.g., Pouch.Armor.Content.ColorVariation 0x183e2a32).
+int game_enum_array_get(uint32_t hash, int i, uint32_t *value) {
     plat_mutex_lock(&lock);
-    uint64_t p = 0;
-    Table t = {0};
-    uint32_t k = 0;
-    int ok = ready(0) && rd(kFlagsGlobal, &p, 8) && p && table_at(p + 8 + VEC3_TABLE * TABLE_STRIDE, &t, 1) &&
-             t.stride == VEC3_BYTES && (k = number_of(&t, hash)) != NONE && rd(t.entries + (uint64_t)VEC3_BYTES * k + VEC3_VALUE_AT, out, 12);
-    free(t.hash_of), free(t.was), free(t.runs);
+    uint32_t k, count = 0;
+    uint64_t at = 0;
+    int ok = ready(0) && F.ea.count && i >= 0 && (k = number_of(&F.ea, hash)) != NONE &&
+             rd(F.ea.entries + (uint64_t)F.ea.stride * k + 0x20, &count, 4) && (uint32_t)i < count &&
+             rd(F.ea.entries + (uint64_t)F.ea.stride * k + 0x28, &at, 8) && rd(at + 4ull * (uint64_t)i, value, 4);
     plat_mutex_unlock(&lock);
     return ok;
 }
 
-// Test writes (research): element i of an int array flag, and the text of element i of a String64 array flag (the
-// 64-byte text at +0xc of its 0x50-byte element, as game_str_array_get reads it). 0 when not found.
+// A Vector3f flag (PlayerStatus.SavePos: where the last save put Link). Cached F.v3 eliminates per-call table scans.
+int game_vec3_get(uint32_t hash, float out[3]) {
+    plat_mutex_lock(&lock);
+    uint32_t k = 0;
+    int ok = ready(0) && F.v3.count && (k = number_of(&F.v3, hash)) != NONE &&
+             rd(F.v3.entries + (uint64_t)VEC3_BYTES * k + VEC3_VALUE_AT, out, 12);
+    plat_mutex_unlock(&lock);
+    return ok;
+}
+
+// Element i of an int array flag (live AND saved copy at +0x30/+0x38 so take-backs persist across saves). 0 when not found.
 int game_int_array_set(uint32_t hash, int i, int32_t value) {
     plat_mutex_lock(&lock);
-    uint32_t k, count = 0;
-    uint64_t at = 0;
+    uint32_t k, count = 0, scount = 0;
+    uint64_t at = 0, sat = 0;
     int ok = ready(0) && F.ia.count && i >= 0 && (k = number_of(&F.ia, hash)) != NONE &&
              rd(F.ia.entries + (uint64_t)IA_BYTES * k + 0x20, &count, 4) && (uint32_t)i < count &&
              rd(F.ia.entries + (uint64_t)IA_BYTES * k + 0x28, &at, 8) && at && rd(at + 4ull * (uint64_t)i, &(int32_t){0}, 4);
-    if (ok) *(volatile int32_t *)(uintptr_t)(at + 4ull * (uint64_t)i) = value;
+    if (ok) {
+        *(volatile int32_t *)(uintptr_t)(at + 4ull * (uint64_t)i) = value;
+        if (rd(F.ia.entries + (uint64_t)IA_BYTES * k + 0x30, &scount, 4) && (uint32_t)i < scount &&
+            rd(F.ia.entries + (uint64_t)IA_BYTES * k + 0x38, &sat, 8) && sat && plat_mem_readable(sat + 4ull * (uint64_t)i, 4))
+            *(volatile int32_t *)(uintptr_t)(sat + 4ull * (uint64_t)i) = value;
+    }
     plat_mutex_unlock(&lock);
     return ok;
 }
@@ -505,21 +538,17 @@ int game_str_array_set(uint32_t hash, int i, const char *text) {
     return ok;
 }
 
-// Writes (co-op respawn by map reload): a Vector3f flag's value (and its copy at +0x30), an enum flag's value (the
-// hash of the value's name, at +28). 0 when not found.
+// Writes (co-op respawn by map reload): a Vector3f flag's value (and its copy at +0x30), an enum flag's value (and its copy at +32).
 int game_vec3_set(uint32_t hash, const float v[3]) {
     plat_mutex_lock(&lock);
-    uint64_t p = 0;
-    Table t = {0};
     uint32_t k = 0;
     float was[3];
-    int ok = ready(0) && rd(kFlagsGlobal, &p, 8) && p && table_at(p + 8 + VEC3_TABLE * TABLE_STRIDE, &t, 1) &&
-             t.stride == VEC3_BYTES && (k = number_of(&t, hash)) != NONE && rd(t.entries + (uint64_t)VEC3_BYTES * k + VEC3_VALUE_AT, was, 12);
+    int ok = ready(0) && F.v3.count && (k = number_of(&F.v3, hash)) != NONE &&
+             rd(F.v3.entries + (uint64_t)VEC3_BYTES * k + VEC3_VALUE_AT, was, 12);
     if (ok) {
-        memcpy((void *)(uintptr_t)(t.entries + (uint64_t)VEC3_BYTES * k + VEC3_VALUE_AT), v, 12);
-        memcpy((void *)(uintptr_t)(t.entries + (uint64_t)VEC3_BYTES * k + 0x30), v, 12);
+        memcpy((void *)(uintptr_t)(F.v3.entries + (uint64_t)VEC3_BYTES * k + VEC3_VALUE_AT), v, 12);
+        memcpy((void *)(uintptr_t)(F.v3.entries + (uint64_t)VEC3_BYTES * k + 0x30), v, 12);
     }
-    free(t.hash_of), free(t.was), free(t.runs);
     plat_mutex_unlock(&lock);
     return ok;
 }
@@ -527,23 +556,23 @@ int game_vec3_set(uint32_t hash, const float v[3]) {
 int game_enum_set(uint32_t hash, uint32_t value) {
     plat_mutex_lock(&lock);
     uint32_t k = 0, was = 0;
-    int ok = ready(0) && F.e.count && (k = number_of(&F.e, hash)) != NONE && rd(F.e.entries + (uint64_t)ENUM_BYTES * k + ENUM_VALUE_AT, &was, 4);
-    if (ok) *(volatile uint32_t *)(uintptr_t)(F.e.entries + (uint64_t)ENUM_BYTES * k + ENUM_VALUE_AT) = value;
+    int ok = ready(0) && F.e.count && (k = number_of(&F.e, hash)) != NONE &&
+             plat_mem_readable(F.e.entries + (uint64_t)ENUM_BYTES * k + ENUM_VALUE_AT, 8) &&
+             rd(F.e.entries + (uint64_t)ENUM_BYTES * k + ENUM_VALUE_AT, &was, 4);
+    if (ok) {
+        *(volatile uint32_t *)(uintptr_t)(F.e.entries + (uint64_t)ENUM_BYTES * k + ENUM_VALUE_AT) = value;
+        *(volatile uint32_t *)(uintptr_t)(F.e.entries + (uint64_t)ENUM_BYTES * k + ENUM_VALUE_AT + 4) = value;   // saved copy
+    }
     plat_mutex_unlock(&lock);
     return ok;
 }
 
-// A String64 flag (Sequence_CurrentBanc: the map, "MainField"): the manager's table 16 in 1.4.3, 264-byte entries; the
-// value is a pointer at +0x68 (a copy at +0xb8) straight to its 64-byte text (the u32 capacity 0x40 sits just before it;
-// TOTK_ARRAY_PROBE, coop-tests 81).
+// A String64 flag (Sequence_CurrentBanc: the map, "MainField"): cached F.s64 eliminates per-call table scans.
 static uint64_t s64_text(uint32_t hash, int copy) {
-    uint64_t p = 0, obj = 0;
-    Table t = {0};
+    uint64_t obj = 0;
     uint32_t k = 0;
-    if (ready(0) && rd(kFlagsGlobal, &p, 8) && p && table_at(p + 8 + S64_TABLE * TABLE_STRIDE, &t, 1) && t.stride == S64_BYTES &&
-        (k = number_of(&t, hash)) != NONE)
-        rd(t.entries + (uint64_t)S64_BYTES * k + (copy ? 0xb8 : 0x68), &obj, 8);
-    free(t.hash_of), free(t.was), free(t.runs);
+    if (ready(0) && F.s64.count && (k = number_of(&F.s64, hash)) != NONE)
+        rd(F.s64.entries + (uint64_t)S64_BYTES * k + (copy ? 0xb8 : 0x68), &obj, 8);
     return obj;
 }
 
@@ -572,7 +601,7 @@ int game_str64_set(uint32_t hash, const char *text) {
 int game_enum_get(uint32_t hash, uint32_t *value) {
     plat_mutex_lock(&lock);
     uint32_t k;
-    int ok = F.ok && F.e.count && (k = number_of(&F.e, hash)) != NONE && rd(F.e.entries + (uint64_t)ENUM_BYTES * k + ENUM_VALUE_AT, value, 4);
+    int ok = ready(0) && F.e.count && (k = number_of(&F.e, hash)) != NONE && rd(F.e.entries + (uint64_t)ENUM_BYTES * k + ENUM_VALUE_AT, value, 4);
     plat_mutex_unlock(&lock);
     return ok;
 }

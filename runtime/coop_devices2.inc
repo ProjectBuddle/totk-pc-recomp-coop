@@ -16,7 +16,7 @@
 // device states. The game where that happened sends the group's new state once its devices have it ("v <key> <st> <player> g", key of
 // one of its devices); its player switched it, so its battery pays and the group runs free in the others' games, which set every
 // device of their copy to that state. The last player to switch it pays. Lone devices (no build) keep the per-device path below.
-#define DEV2_MAX 64
+#define DEV2_MAX 256
 #define DEV2_NEAR_M 80.0f
 #define DEV2_RESEND_S 3.0
 // mine: this game's player switched it last (d2: a copy's "on" resend made the host's own device free, so it stopped draining the
@@ -25,42 +25,74 @@
 // a resend keyed on the byte said "on" again; the resend now follows what was sent).
 static struct { uint64_t key, a; int st, expect, mine, sst; double sent; } g_dev2[DEV2_MAX];   // the game thread
 static int g_ndev2;
-static struct { uint64_t key; int st, from; } g_dev2_in[32];   // v lines in (g_lock)
+static struct { uint64_t key; int st, from; } g_dev2_in[64];   // v lines in (g_lock)
 static int g_ndev2_in;
 
 // Devices another player switched on, here (2026-11-29, both batteries drained in d1: the copy, switched on through this game's Link,
-// was the player's to pay). coop_hooks.c host_gear_user makes them user 2 (free) in the gear update; read on the game's threads without
-// the lock (a short list of actor addresses). A switch by this game's own player makes it ours again (it pays).
-#define DEV2_FREE 64
-static volatile uint64_t g_dev2_free[DEV2_FREE];
-// fix/coop-build-owner (Saito 2026-12-05): the device's key with it. Autobuild remakes a build's parts and the game hands out the same
-// actor addresses again (the stick a001f0190000000f and its successor ...12 both at 0x1c6147218): a new fan at an old free fan's address
-// "ran free" before anyone had switched it. dev2_free_check drops entries whose address now holds another thing.
+// was the player's to pay). coop_hooks.c host_gear_user makes them user 2 (free) in the gear update; read on the game's threads with
+// atomic loads (no lock). A switch by this game's own player makes it ours again (it pays).
+#define DEV2_FREE 256
+static uint64_t g_dev2_free[DEV2_FREE];
 static uint64_t g_dev2_free_key[DEV2_FREE];   // the game thread
 static void dev2_free_set(uint64_t a, int on) {   // the game thread
+    if (!a) return;
     int k = -1;
-    for (int i = 0; i < DEV2_FREE; i++) if (g_dev2_free[i] == a) k = i;
-    if (on && k < 0) for (int i = 0; i < DEV2_FREE && k < 0; i++) if (!g_dev2_free[i]) k = i, g_dev2_free[i] = a;
+    for (int i = 0; i < DEV2_FREE; i++)
+        if (__atomic_load_n(&g_dev2_free[i], __ATOMIC_RELAXED) == a) { k = i; break; }
+    if (on && k < 0) {
+        for (int i = 0; i < DEV2_FREE; i++)
+            if (!__atomic_load_n(&g_dev2_free[i], __ATOMIC_RELAXED)) {
+                k = i;
+                g_dev2_free_key[k] = p2_key(a);
+                __atomic_store_n(&g_dev2_free[k], a, __ATOMIC_RELEASE);
+                return;
+            }
+    }
     if (on && k >= 0) g_dev2_free_key[k] = p2_key(a);
-    if (!on && k >= 0) g_dev2_free[k] = 0, g_dev2_free_key[k] = 0;
+    if (!on && k >= 0) {
+        __atomic_store_n(&g_dev2_free[k], 0, __ATOMIC_RELEASE);
+        g_dev2_free_key[k] = 0;
+    }
+}
+typedef struct { uint64_t build; int on; } Dev2FreeBuildCtx;
+static int dev2_free_build_cb(uint64_t x, const char *name, void *ctx) {
+    (void)name;
+    Dev2FreeBuildCtx *fc = ctx;
+    if (actor_build(x) == fc->build && dev_state(x) >= 0) dev2_free_set(x, fc->on);
+    return 0;
+}
+// Mark a device and every sibling device in its glued build free (or paid) together so no sibling fan/beam drains a non-owner's battery.
+static void dev2_free_build(uint64_t a, int on) {
+    if (!a) return;
+    dev2_free_set(a, on);
+    uint64_t b = actor_build(a);
+    if (b) {
+        Dev2FreeBuildCtx fc = {b, on};
+        each_actor(dev2_free_build_cb, &fc);
+    }
 }
 static void dev2_free_check(void) {   // the game thread (devices2_tick, 4 times a second)
-    for (int i = 0; i < DEV2_FREE; i++)
-        if (g_dev2_free[i] && p2_key(g_dev2_free[i]) != g_dev2_free_key[i]) {
-            rt_log("coop: devices2: actor %#llx no longer holds device %016llx: not free any more", (unsigned long long)g_dev2_free[i],
+    for (int i = 0; i < DEV2_FREE; i++) {
+        uint64_t a = __atomic_load_n(&g_dev2_free[i], __ATOMIC_RELAXED);
+        if (a && p2_key(a) != g_dev2_free_key[i]) {
+            rt_log("coop: devices2: actor %#llx no longer holds device %016llx: not free any more", (unsigned long long)a,
                    (unsigned long long)g_dev2_free_key[i]);
-            g_dev2_free[i] = 0, g_dev2_free_key[i] = 0;
+            __atomic_store_n(&g_dev2_free[i], 0, __ATOMIC_RELEASE);
+            g_dev2_free_key[i] = 0;
         }
+    }
 }
 int coop_dev_free(uint64_t actor) {   // the game's threads, every frame per device the player would pay for
+    if (!actor) return 0;
     for (int i = 0; i < DEV2_FREE; i++)
-        if (g_dev2_free[i] == actor) {
-            static volatile uint64_t told[16];   // once per device (2026-11-30: which devices ran free here, for the loose-device check)
+        if (__atomic_load_n(&g_dev2_free[i], __ATOMIC_ACQUIRE) == actor) {
+            static uint64_t told[16];
             int seen = 0;
-            for (int k = 0; k < 16; k++) if (told[k] == actor) seen = 1;
+            for (int k = 0; k < 16; k++) if (__atomic_load_n(&told[k], __ATOMIC_RELAXED) == actor) seen = 1;
             if (!seen) {
-                static volatile int tn;
-                told[tn++ & 15] = actor;
+                static int tn;
+                int slot = __atomic_fetch_add(&tn, 1, __ATOMIC_RELAXED) & 15;
+                __atomic_store_n(&told[slot], actor, __ATOMIC_RELAXED);
                 rt_log("coop: devices2: device %#llx runs free here (the other player's switch): this game's battery doesn't pay", (unsigned long long)actor);
             }
             return 1;
@@ -108,12 +140,24 @@ static void drive_set(uint64_t build, uint64_t part, int on, const char *pname) 
         rt_log("coop: devices2: build %#llx let go here (%s switched it off)", (unsigned long long)build, pname);
     }
 }
-static void drive_check(void) {   // the game thread: a driven build whose switching part is gone (or now another thing) is let go
-    for (int i = 0; i < g_ndrive; i++)
-        if (p2_key(g_drive[i].part) != g_drive[i].key || actor_build(g_drive[i].part) != g_drive[i].build) {
-            rt_log("coop: devices2: build %#llx let go here (its switching part is gone)", (unsigned long long)g_drive[i].build);
+static void drive_check(void) {   // the game thread: a driven build whose steering stick is gone or far from Link is let go
+    uint64_t link = player_actor();
+    float lp[3] = {0, 0, 0};
+    int have_l = link && rd(link + POS_AT, lp, 12);
+    for (int i = 0; i < g_ndrive; i++) {
+        int gone = p2_key(g_drive[i].part) != g_drive[i].key || actor_build(g_drive[i].part) != g_drive[i].build;
+        if (!gone && have_l) {
+            float pp[3];
+            if (rd(g_drive[i].part + POS_AT, pp, 12)) {
+                float dx = lp[0] - pp[0], dy = lp[1] - pp[1], dz = lp[2] - pp[2];
+                if (dx * dx + dy * dy + dz * dz > 4.5f * 4.5f) gone = 1;
+            }
+        }
+        if (gone) {
+            rt_log("coop: devices2: build %#llx let go here (steering stick gone or dismounted)", (unsigned long long)g_drive[i].build);
             g_drive[i--] = g_drive[--g_ndrive];
         }
+    }
 }
 // Who sent a switch to device a: 1 = this game's Link, 2 = a part of a's build (name in out), 0 = something else (out: its id).
 typedef struct { uint64_t build, part; uint32_t id; } SenderWalk;
@@ -371,19 +415,20 @@ void coop_dev_msg(uint64_t actor, uint32_t type, uint32_t sender) {   // any thr
     plat_mutex_unlock(&g_lock);
 }
 #define DEVM_WAIT_FRAMES 90
-// A loose device's hit switch (coop_hooks.c host_dev_switch, any thread; Fable loose-device-re 2026-11-30): a hit never becomes a
-// message, so the message path never saw it (no sync, and a device the other player had switched stayed free here: no drain).
-static struct { uint64_t a; int st; } g_devh_ev[32];   // (g_lock)
+// A device switch call (coop_hooks.c host_dev_switch, any thread): captures both loose-device hits AND battery-depletion/recovery transitions
+// on owned devices so remote copies shut off in unison the instant the owner's EnergyGauge hits 0!
+static struct { uint64_t a; int st, is_hit; } g_devh_ev[64];   // (g_lock)
 static int g_ndevh_ev;
 void coop_dev_switched(uint64_t actor, int on, int now, uint8_t m40, uint8_t m9c, uint8_t g8d) {
     if (!g_role || !dev2_on() || !actor) return;
     static int said;
     int hit = !(m40 & 3) && !(m9c & 0x80) && (g8d & 2) && now == on;
+    int state_change = (now == on);
     if (said < 60) said++, rt_log("coop: devices2: switch call: actor %#llx asked %s -> %s, message bits %#x %#x, gear %#x: %s", (unsigned long long)actor,
-                                 on ? "on" : "off", now ? "on" : "off", m40, m9c, g8d, hit ? "a hit" : "not a hit");
-    if (!hit) return;
+                                 on ? "on" : "off", now ? "on" : "off", m40, m9c, g8d, hit ? "a hit" : "non-hit");
+    if (!hit && !state_change) return;
     plat_mutex_lock(&g_lock);
-    if (g_ndevh_ev < 32) g_devh_ev[g_ndevh_ev].a = actor, g_devh_ev[g_ndevh_ev++].st = on;
+    if (g_ndevh_ev < 64) g_devh_ev[g_ndevh_ev].a = actor, g_devh_ev[g_ndevh_ev].st = on ? 1 : 0, g_devh_ev[g_ndevh_ev++].is_hit = hit;
     plat_mutex_unlock(&g_lock);
 }
 static struct { uint64_t a; uint32_t type, sender; int st0, frames; } g_devm_wait[64];
@@ -433,7 +478,7 @@ static void devm_switched(Cpu *c, double wall, uint64_t a, int st, const char *w
         uint64_t part = 0;
         char who[48];
         int cls = dev2_sender(a, sender, &part, who, sizeof who);
-        if (cls == 2) drive_set(build, part, st, who);   // its steering stick (or the build's own group switch): held / let go here
+        if (cls == 2 && strstr(who, "ControlStick")) drive_set(build, part, st, who);   // only a steering stick latches driven state
         else if (cls == 0 && !p2_is_mine(key) && dev2_own_stick(sender, who, sizeof who)) {   // TASK-174
             rt_log("coop: devices2: %s (%016llx) switched %s here by %s, which this game's Link holds (its build here is split: a bond not "
                    "applied): this player's switch", nm, (unsigned long long)key, st ? "on" : "off", who);
@@ -449,7 +494,7 @@ static void devm_switched(Cpu *c, double wall, uint64_t a, int st, const char *w
     if (driven)
         rt_log("coop: devices2: %s (%016llx) switched here while another game had it: %d part(s) ours now", nm, (unsigned long long)key, parts);
     g_dev2[i].st = st, g_dev2[i].expect = -1, g_dev2[i].mine = 1, g_dev2[i].key = key;
-    dev2_free_set(a, 0);   // this game's player switched it: its battery pays
+    dev2_free_build(a, 0);   // this game's player switched it: its battery pays for the build
     dev2_send(key, st), g_dev2[i].sent = wall, g_dev2[i].sst = st;
     rt_log("coop: devices2: %s (%016llx) switched %s here (%s%s): to the others, our battery pays", nm,
            (unsigned long long)key, st ? "on" : "off", why, actor_build(a) ? ", in a build" : "");
@@ -486,12 +531,27 @@ static void devm_tick(Cpu *c, double wall) {
         snprintf(why, sizeof why, "message %#x, byte %d -> %d", type, raw0, raw);
         devm_switched(c, wall, a, st, why, 1, sender);
     }
-    static struct { uint64_t a; int st; } hv[32];
+    static struct { uint64_t a; int st, is_hit; } hv[64];
     int nh;
     plat_mutex_lock(&g_lock);
     nh = g_ndevh_ev, memcpy(hv, g_devh_ev, sizeof hv[0] * (size_t)nh), g_ndevh_ev = 0;
     plat_mutex_unlock(&g_lock);
-    for (int k = 0; k < nh; k++) devm_switched(c, wall, hv[k].a, hv[k].st, "a hit, no message", 0, 0);
+    for (int k = 0; k < nh; k++) {
+        if (hv[k].is_hit) {
+            devm_switched(c, wall, hv[k].a, hv[k].st, "a hit, no message", 0, 0);
+        } else {
+            // Non-hit transition (e.g., owner's battery depleted -> 0, or recharged -> 1): immediately propagate for owned devices!
+            for (int i = 0; i < g_ndev2; i++) {
+                if (g_dev2[i].a == hv[k].a && g_dev2[i].mine && g_dev2[i].sst != hv[k].st) {
+                    g_dev2[i].st = hv[k].st, g_dev2[i].sst = hv[k].st, g_dev2[i].sent = wall;
+                    dev2_send(g_dev2[i].key, hv[k].st);
+                    rt_log("coop: devices2: owned device %016llx %s (battery/state transition): broadcast immediately",
+                           (unsigned long long)g_dev2[i].key, hv[k].st ? "on" : "off");
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static void dev2_line(const char *line) {   // network threads
@@ -508,7 +568,7 @@ static void dev2_line(const char *line) {   // network threads
     }
     int k = 0;
     while (k < g_ndev2_in && g_dev2_in[k].key != key) k++;   // the newest state per device
-    if (k == g_ndev2_in && g_ndev2_in < 32) g_ndev2_in++;
+    if (k == g_ndev2_in && g_ndev2_in < 64) g_ndev2_in++;
     if (k < g_ndev2_in) g_dev2_in[k].key = key, g_dev2_in[k].st = st, g_dev2_in[k].from = from;
     plat_mutex_unlock(&g_lock);
 }
@@ -543,10 +603,16 @@ static void devices2_tick(Cpu *c) {
         memset(&d, 0, sizeof d);
         if (link && rd(link + POS_AT, d.me, 12)) each_actor(dev2_scan, &d);
         dev2_free_check(), drive_check();   // fix/coop-build-owner
-        for (int i = 0; i < g_ndev2; i++) {   // gone or far: forgotten
+        for (int i = 0; i < g_ndev2; i++) {   // gone or far: forgotten (NEVER evict g_dev2_free merely for >80m distance!)
             int here = 0;
             for (int j = 0; j < d.n && !here; j++) here = d.a[j] == g_dev2[i].a;
-            if (!here || p2_key(g_dev2[i].a) != g_dev2[i].key) dev2_free_set(g_dev2[i].a, 0), g_dev2[i--] = g_dev2[--g_ndev2];
+            if (p2_key(g_dev2[i].a) != g_dev2[i].key) {
+                dev2_free_set(g_dev2[i].a, 0);
+                g_dev2[i--] = g_dev2[--g_ndev2];
+            } else if (!here) {
+                // Out of 80m scan range but still live: drop from g_dev2 tracking, keep g_dev2_free intact so distant remote builds don't drain local battery!
+                g_dev2[i--] = g_dev2[--g_ndev2];
+            }
         }
         for (int j = 0; j < d.n; j++) {
             uint64_t a = d.a[j], key = p2_key(a);
@@ -558,14 +624,19 @@ static void devices2_tick(Cpu *c) {
                 if (g_ndev2 == DEV2_MAX) continue;
                 g_dev2[i].key = key, g_dev2[i].a = a, g_dev2[i].st = st, g_dev2[i].expect = -1, g_dev2[i].mine = 0, g_dev2[i].sst = -1, g_dev2[i].sent = wall, g_ndev2++;
             }
-            if (st != g_dev2[i].st) {   // 2026-11-30: no longer a switch by itself (devm_tick has the game's switches); kept up to date
+            if (st != g_dev2[i].st) {
                 g_dev2[i].st = st;
                 if (g_dev2[i].expect == st) g_dev2[i].expect = -1;
+                else if (g_dev2[i].mine && g_dev2[i].sst != st) {
+                    // Fallback catch for owned device turning off (e.g. battery depleted) or back on
+                    g_dev2[i].sst = st, g_dev2[i].sent = wall;
+                    dev2_send(key, st);
+                }
             } else if (g_dev2[i].sst == 1 && g_dev2[i].mine && wall - g_dev2[i].sent >= DEV2_RESEND_S)
                 dev2_send(key, st), g_dev2[i].sent = wall;   // on: again for a copy made later
         }
     }
-    static struct { uint64_t key; int st, from; } in[32];
+    static struct { uint64_t key; int st, from; } in[64];
     int nin;
     plat_mutex_lock(&g_lock);
     nin = g_ndev2_in, memcpy(in, g_dev2_in, sizeof in[0] * (size_t)nin), g_ndev2_in = 0;
@@ -583,12 +654,15 @@ static void devices2_tick(Cpu *c) {
         while (i < g_ndev2 && g_dev2[i].a != a) i++;
         if (i < g_ndev2 && g_dev2[i].key != in[k].key) g_dev2[i] = g_dev2[--g_ndev2], i = g_ndev2;   // the address holds another thing now
         int mine = a && i < g_ndev2 && g_dev2[i].mine;
-        if (st >= 0 && in[k].st && !mine) dev2_free_set(a, 1);   // on in the other player's game (not ours): theirs to pay, here too if on already
-        if (st < 0 || (st != 0) == (in[k].st != 0)) continue;   // not here, or already so
+        if (st >= 0 && in[k].st && !mine) dev2_free_build(a, 1);   // on in the other player's game (not ours): entire build free here
+        if (st < 0 || (st != 0) == (in[k].st != 0)) {
+            if (st == 0 && !in[k].st && !mine && a) dev2_free_set(a, 0);
+            continue;
+        }
         if (i == g_ndev2 && g_ndev2 < DEV2_MAX)
             g_dev2[i].key = in[k].key, g_dev2[i].a = a, g_dev2[i].st = st ? 1 : 0, g_dev2[i].sent = wall, g_ndev2++;
         if (i < g_ndev2) g_dev2[i].expect = in[k].st ? 1 : 0, g_dev2[i].mine = 0, g_dev2[i].sst = -1;   // switched by the other player: theirs now
-        dev2_free_set(a, 1);   // the other player's: it runs free here
+        dev2_free_build(a, in[k].st ? 1 : 0);   // the other player's: entire build runs free here while on
         int parts = dev2_own(a, in[k].key, 0);   // and theirs to run: follow that game for the device and its build
         long long seq = dev_switch(c, a, in[k].st != 0);
         char nm[48] = "";

@@ -16,19 +16,23 @@
 #define GLUE_BODY_OF 0x7000456d70ull   // (phys, body index) -> rigid body
 #define GLUE_WAIT_S 30.0   // TASK-174: was 5 (a bond for parts still loading here was dropped for good: a split build, devices that didn't answer)
 #define GLUE_KEY_WAIT_S 3.0   // a bond made here whose part has no key yet: kept this long (Autobuild's zonaite parts)
+#define GLUE_UNGLUE_WAIT_S 10.0   // timeout for held-deferred unglue so it never sits forever
+#define GLUE_RESEND_S 3.0     // periodic re-announcement of active owned glue bonds for late joiners / far peers
 #define GUEST_JOINT_REMOVE_C 0x7001cf54d4ull   // (actor+0x378, joint, destroy, soft): the game's own removal of one joint
+#define GLUE_Q_MAX 128
 typedef struct { uint64_t ka, kb; int ia, ib, author, wait_logged; float t[12]; double at; char op; } GlueMsg;   // wait_logged: an unglue waiting for a held build was logged
-static struct { uint64_t rba, rbb, joint; float t[12]; } g_glue_made[32];   // the hook's notes (g_lock)
-static struct { uint64_t rba, rbb, joint; } g_glue_gone[32];   // joints removed by the player here (g_lock)
+static struct { uint64_t rba, rbb, joint; float t[12]; } g_glue_made[GLUE_Q_MAX];   // the hook's notes (g_lock)
+static struct { uint64_t rba, rbb, joint; } g_glue_gone[GLUE_Q_MAX];   // joints removed by the player here (g_lock)
 static int g_nglue_gone;
-// Every glue joint between shared parts here (ours and the others' made here), so another game's unglue removes this game's own one.
-#define GLUE_JOINTS 128
-static struct { uint64_t ka, kb, joint; } g_glue_j[GLUE_JOINTS];   // the game thread
+// Every glue joint between shared parts here (ours and the others' made here), so another game's unglue removes this game's own one
+// and active owned bonds can be re-announced for late joiners.
+#define GLUE_JOINTS 256
+static struct { uint64_t ka, kb, joint; int ia, ib; float t[12]; double resend_at; } g_glue_j[GLUE_JOINTS];   // the game thread
 static int g_nglue_j;
 static __thread int t_glue_applying;   // the mod itself is making or removing a bond (not the player's: never sent)
 static __thread uint64_t t_glue_applied;   // the joint the mod's bond call made
 static int g_nglue_made;
-static GlueMsg g_glue_in[32];   // "g +" lines in (g_lock)
+static GlueMsg g_glue_in[GLUE_Q_MAX];   // "g +" / "g -" lines in (g_lock)
 static int g_nglue_in;
 
 static int glue_on(void) {
@@ -102,7 +106,7 @@ void coop_glue_made(uint64_t joint) {
     if (g_role && said++ < 20) rt_log("coop: glue: joint %#llx made (finalise noted: %d)", (unsigned long long)joint, have);
     if (!g_role || !joint || !have || !glue_on()) return;
     plat_mutex_lock(&g_lock);
-    if (g_nglue_made < 32)
+    if (g_nglue_made < GLUE_Q_MAX)
         g_glue_made[g_nglue_made].rba = t_glue.rba, g_glue_made[g_nglue_made].rbb = t_glue.rbb, g_glue_made[g_nglue_made].joint = joint,
         memcpy(g_glue_made[g_nglue_made].t, t_glue.t, 48), g_nglue_made++;
     plat_mutex_unlock(&g_lock);
@@ -112,10 +116,12 @@ void coop_glue_made(uint64_t joint) {
 // ([joint+0xec], what the finalise and the bond call set) that are destroyed, and not ones the mod removes itself.
 void coop_glue_unbond(uint64_t joint, int destroy) {
     if (!g_role || !destroy || t_glue_applying || !plausible(joint) || !glue_on()) return;
-    if (!*(volatile uint8_t *)(uintptr_t)(joint + 0xec)) return;
-    uint64_t rba = *(volatile uint64_t *)(uintptr_t)(joint + 0x100), rbb = *(volatile uint64_t *)(uintptr_t)(joint + 0x108);
+    uint8_t is_glue = 0;
+    uint64_t rba = 0, rbb = 0;
+    if (!rd(joint + 0xec, &is_glue, 1) || !is_glue) return;
+    rd(joint + 0x100, &rba, 8), rd(joint + 0x108, &rbb, 8);
     plat_mutex_lock(&g_lock);
-    if (g_nglue_gone < 32) g_glue_gone[g_nglue_gone].rba = rba, g_glue_gone[g_nglue_gone].rbb = rbb, g_glue_gone[g_nglue_gone].joint = joint, g_nglue_gone++;
+    if (g_nglue_gone < GLUE_Q_MAX) g_glue_gone[g_nglue_gone].rba = rba, g_glue_gone[g_nglue_gone].rbb = rbb, g_glue_gone[g_nglue_gone].joint = joint, g_nglue_gone++;
     plat_mutex_unlock(&g_lock);
 }
 // The known glue joints for the destroy hook (any thread): a copy of the table's joint pointers under g_lock; g_glue_nknown is read
@@ -133,17 +139,36 @@ void coop_glue_destroyed(uint64_t obj) {
     plat_mutex_lock(&g_lock);
     int known = 0;
     for (int i = 0; i < g_glue_nknown; i++) if (g_glue_known[i] == obj) known = 1;
-    if (known && g_nglue_gone < 32) {
-        uint64_t rba = *(volatile uint64_t *)(uintptr_t)(obj + 0x100), rbb = *(volatile uint64_t *)(uintptr_t)(obj + 0x108);
+    if (known && g_nglue_gone < GLUE_Q_MAX) {
+        uint64_t rba = 0, rbb = 0;
+        rd(obj + 0x100, &rba, 8), rd(obj + 0x108, &rbb, 8);
         g_glue_gone[g_nglue_gone].rba = rba, g_glue_gone[g_nglue_gone].rbb = rbb, g_glue_gone[g_nglue_gone].joint = obj, g_nglue_gone++;
     }
     plat_mutex_unlock(&g_lock);
 }
-static void glue_j_put(uint64_t ka, uint64_t kb, uint64_t joint) {
+static int glue_pair_match(uint64_t ka, int ia, uint64_t kb, int ib, int idx) {
+    return (g_glue_j[idx].ka == ka && g_glue_j[idx].ia == ia && g_glue_j[idx].kb == kb && g_glue_j[idx].ib == ib) ||
+           (g_glue_j[idx].ka == kb && g_glue_j[idx].ia == ib && g_glue_j[idx].kb == ka && g_glue_j[idx].ib == ia);
+}
+static int glue_j_has_pair(uint64_t ka, int ia, uint64_t kb, int ib) {
+    for (int i = 0; i < g_nglue_j; i++)
+        if (glue_pair_match(ka, ia, kb, ib, i)) return 1;
+    return 0;
+}
+static void glue_j_put(uint64_t ka, int ia, uint64_t kb, int ib, const float t[12], uint64_t joint, double wall) {
     if (!joint) return;
-    for (int i = 0; i < g_nglue_j; i++) if (g_glue_j[i].joint == joint) { g_glue_j[i].ka = ka, g_glue_j[i].kb = kb; return; }
+    for (int i = 0; i < g_nglue_j; i++)
+        if (g_glue_j[i].joint == joint) {
+            g_glue_j[i].ka = ka, g_glue_j[i].ia = ia, g_glue_j[i].kb = kb, g_glue_j[i].ib = ib;
+            if (t) memcpy(g_glue_j[i].t, t, 48);
+            g_glue_j[i].resend_at = wall + GLUE_RESEND_S;
+            return;
+        }
     if (g_nglue_j == GLUE_JOINTS) memmove(g_glue_j, g_glue_j + 1, sizeof g_glue_j[0] * (GLUE_JOINTS - 1)), g_nglue_j--;
-    g_glue_j[g_nglue_j].ka = ka, g_glue_j[g_nglue_j].kb = kb, g_glue_j[g_nglue_j].joint = joint, g_nglue_j++;
+    g_glue_j[g_nglue_j].ka = ka, g_glue_j[g_nglue_j].ia = ia, g_glue_j[g_nglue_j].kb = kb, g_glue_j[g_nglue_j].ib = ib;
+    if (t) memcpy(g_glue_j[g_nglue_j].t, t, 48);
+    else memset(g_glue_j[g_nglue_j].t, 0, 48);
+    g_glue_j[g_nglue_j].joint = joint, g_glue_j[g_nglue_j].resend_at = wall + GLUE_RESEND_S, g_nglue_j++;
     glue_known_sync();
 }
 static void glue_j_forget(uint64_t joint) {
@@ -162,7 +187,7 @@ static void glue_line(const char *line) {
         if (sscanf(line, "g - %llx %llx %d", &ka, &kb, &m.author) != 3 || m.author == my_id()) return;
         m.ka = ka, m.kb = kb, m.at = p2_wall(), m.op = '-';
         plat_mutex_lock(&g_lock);
-        if (g_nglue_in < 32) g_glue_in[g_nglue_in++] = m;
+        if (g_nglue_in < GLUE_Q_MAX) g_glue_in[g_nglue_in++] = m;
         plat_mutex_unlock(&g_lock);
         return;
     }
@@ -172,7 +197,7 @@ static void glue_line(const char *line) {
         return;
     m.ka = ka, m.kb = kb, m.at = p2_wall();
     plat_mutex_lock(&g_lock);
-    if (g_nglue_in < 32) g_glue_in[g_nglue_in++] = m;
+    if (g_nglue_in < GLUE_Q_MAX) g_glue_in[g_nglue_in++] = m;
     plat_mutex_unlock(&g_lock);
 }
 
@@ -225,16 +250,26 @@ static uint64_t glue_actor(uint64_t key, double wall) {   // this game's actor f
     return a && rd(a + 0x24, &st, 4) && st == 4 ? a : 0;
 }
 
+static uint64_t glue_body_at(Cpu *c, uint64_t a, int idx) {
+    if (!a) return 0;
+    uint64_t pc = comp_at(a, 0x50), phys = 0;
+    if (pc && rd(pc + 0x20, &phys, 8) && plausible(phys)) {
+        uint64_t rb = rt_call(c, GLUE_BODY_OF, 2, phys, (uint64_t)idx);
+        if (plausible(rb)) return rb;
+    }
+    return p2_rb(a);
+}
+
 // The game thread (from coop_tick, after p2_tick).
 static void glue_tick(Cpu *c) {
     if (!g_role || !glue_on()) return;
     double wall = p2_wall();
     // made: this tick's bonds plus the ones still waiting for a key (2026-11-30, Autobuild: a zonaite part Build made real is
     // registered by the next actor walk, its joint is made in the same or the next frame: the bond waits, it isn't dropped).
-    static struct { uint64_t rba, rbb, joint; float t[12]; double since; } made[64];
+    static struct { uint64_t rba, rbb, joint; float t[12]; double since; } made[GLUE_Q_MAX];
     static int nmade;
     plat_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nglue_made && nmade < 64; i++)
+    for (int i = 0; i < g_nglue_made && nmade < GLUE_Q_MAX; i++)
         made[nmade].rba = g_glue_made[i].rba, made[nmade].rbb = g_glue_made[i].rbb, made[nmade].joint = g_glue_made[i].joint,
         memcpy(made[nmade].t, g_glue_made[i].t, 48), made[nmade++].since = wall;
     g_nglue_made = 0;
@@ -258,33 +293,58 @@ static void glue_tick(Cpu *c) {
             continue;
         }
         if (wall - made[i].since > 0.05) rt_log("coop: glue: %s + %s: key there after %.2f s", na, nb, wall - made[i].since);
+        int ia = glue_body_index(made[i].rba), ib = glue_body_index(made[i].rbb);
         const float *t = made[i].t;
         char line[400];
         int n = snprintf(line, sizeof line, "g + %llx %d %llx %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %d\n",
-                         (unsigned long long)ka, glue_body_index(made[i].rba), (unsigned long long)kb, glue_body_index(made[i].rbb), t[0], t[1], t[2],
+                         (unsigned long long)ka, ia, (unsigned long long)kb, ib, t[0], t[1], t[2],
                          t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], my_id());
         plat_mutex_lock(&g_lock);
         p2_out(line, n);
         plat_mutex_unlock(&g_lock);
         glue_take(ka, a), glue_take(kb, b);
         int parts = glue_build_owner(a, b, 1);   // the whole build is this game's (the last to glue owns it)
-        glue_j_put(ka, kb, made[i].joint);
+        glue_j_put(ka, ia, kb, ib, t, made[i].joint, wall);
         rt_log("coop: glue: %s (%016llx) + %s (%016llx) glued here: to the others, the build (%d parts) ours now (B in A %.3f %.3f %.3f)", na,
                (unsigned long long)ka, nb, (unsigned long long)kb, parts, t[3], t[7], t[11]);
         made[i--] = made[--nmade];
     }
-    static struct { uint64_t rba, rbb, joint; } gone[32];
+    // Periodically re-announce active owned glue bonds so late joiners / approaching peers reconstruct builds cleanly
+    for (int i = 0; i < g_nglue_j; i++) {
+        if (wall < g_glue_j[i].resend_at) continue;
+        g_glue_j[i].resend_at = wall + GLUE_RESEND_S;
+        uint8_t is_glue = 0;
+        if (!plausible(g_glue_j[i].joint) || !rd(g_glue_j[i].joint + 0xec, &is_glue, 1) || !is_glue) {
+            glue_j_forget(g_glue_j[i].joint);
+            i--;
+            continue;
+        }
+        int own = 0;
+        for (int k = 0; k < g_np2o && !own; k++)
+            own = g_p2o[k].ph == g_glue_j[i].ka || g_p2o[k].ph == g_glue_j[i].kb;
+        if (!own) continue;
+        const float *t = g_glue_j[i].t;
+        char line[400];
+        int n = snprintf(line, sizeof line, "g + %llx %d %llx %d %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %d\n",
+                         (unsigned long long)g_glue_j[i].ka, g_glue_j[i].ia, (unsigned long long)g_glue_j[i].kb, g_glue_j[i].ib,
+                         t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], my_id());
+        plat_mutex_lock(&g_lock);
+        p2_out(line, n);
+        plat_mutex_unlock(&g_lock);
+    }
+    static struct { uint64_t rba, rbb, joint; } gone[GLUE_Q_MAX];
     int ngone;
     plat_mutex_lock(&g_lock);
     ngone = g_nglue_gone, memcpy(gone, g_glue_gone, sizeof gone[0] * (size_t)ngone), g_nglue_gone = 0;
     plat_mutex_unlock(&g_lock);
     for (int i = 0; i < ngone; i++) {   // the player unglued here (or a glued part went): the others remove theirs
-        static uint64_t recent[16];   // one joint is reported by both hooks (0x1cf54d4 and 0xa14340): sent once
+        static struct { uint64_t joint; double at; } recent[32];   // one joint is reported by both hooks (0x1cf54d4 and 0xa14340): sent once (2s window prevents ABA reuse bug)
         static int rn;
         int dup = 0;
-        for (int k = 0; k < 16; k++) if (recent[k] == gone[i].joint) dup = 1;
+        for (int k = 0; k < 32; k++)
+            if (recent[k].joint == gone[i].joint && wall - recent[k].at < 2.0) dup = 1;
         if (dup) continue;
-        recent[rn] = gone[i].joint, rn = (rn + 1) % 16;
+        recent[rn].joint = gone[i].joint, recent[rn].at = wall, rn = (rn + 1) % 32;
         uint64_t ka = 0, kb = 0;
         for (int k = 0; k < g_nglue_j; k++) if (g_glue_j[k].joint == gone[i].joint) ka = g_glue_j[k].ka, kb = g_glue_j[k].kb;
         if (!ka) {   // a joint not in the table (glued before this session, or by the game itself): by its bodies
@@ -300,51 +360,67 @@ static void glue_tick(Cpu *c) {
         plat_mutex_unlock(&g_lock);
         rt_log("coop: glue: bond %016llx + %016llx removed here: to the others", (unsigned long long)ka, (unsigned long long)kb);
     }
-    static GlueMsg q[64];
+    static GlueMsg q[GLUE_Q_MAX];
     static int nq;
     plat_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nglue_in && nq < 64; i++) q[nq++] = g_glue_in[i];
+    for (int i = 0; i < g_nglue_in && nq < GLUE_Q_MAX; i++) q[nq++] = g_glue_in[i];
     g_nglue_in = 0;
     plat_mutex_unlock(&g_lock);
     for (int i = 0; i < nq; i++) {   // the others': the same bond here
         GlueMsg *m = &q[i], cur;   // cur: the message once it is taken off the queue (its slot then holds the last one)
         if (m->op == '-') {   // another player unglued: remove this game's joint between the same two parts
-            // Not while this game's player holds the build (Ultrahand/Recall): Ultrahand keeps its own pointers to the held build's
-            // joints and is only told of a removal on the game's own paths (shake-off, damage), so removing one under it with
-            // 0x1cf54d4 left Ultrahand on a freed joint (guest crash 2026-11-30: rt_dispatch into main+0x97df14 after the host's
-            // bomb unglued a build the guest held). The holder's game decides while it holds; the unglue waits and is applied
-            // once the build is let go, so both games end with the same bonds.
+            // Cancel any pending 'g +' between the same pair still waiting in q[]
+            for (int k = 0; k < nq; k++) {
+                if (k == i || q[k].op != '+') continue;
+                if ((q[k].ka == m->ka && q[k].kb == m->kb) || (q[k].ka == m->kb && q[k].kb == m->ka)) {
+                    q[k] = q[--nq];
+                    if (k < i) i--;
+                    k--;
+                }
+            }
+            m = &q[i];
             int held = 0;
             plat_mutex_lock(&g_lock);
             for (int k = 0; k < g_np2_held && !held; k++) held = g_p2_held[k] == m->ka || g_p2_held[k] == m->kb;
             plat_mutex_unlock(&g_lock);
             if (held) {
+                if (wall - m->at > GLUE_UNGLUE_WAIT_S) {
+                    rt_log("coop: glue: player %d unglued %016llx + %016llx: still held after %.0f s, dropped", m->author,
+                           (unsigned long long)m->ka, (unsigned long long)m->kb, GLUE_UNGLUE_WAIT_S);
+                    q[i--] = q[--nq];
+                    continue;
+                }
                 if (!m->wait_logged)
                     rt_log("coop: glue: player %d unglued %016llx + %016llx: held here, waits until it is let go", m->author,
                            (unsigned long long)m->ka, (unsigned long long)m->kb), m->wait_logged = 1;
                 continue;
             }
             cur = *m, m = &cur; q[i--] = q[--nq];
-            uint64_t a = glue_actor(m->ka, wall), b = glue_actor(m->kb, wall), ra = a ? p2_rb(a) : 0, rbb2 = b ? p2_rb(b) : 0;
+            uint64_t a = glue_actor(m->ka, wall), b = glue_actor(m->kb, wall);
             int done = 0;
-            for (int k = 0; k < g_nglue_j && !done; k++) {
-                if (!((g_glue_j[k].ka == m->ka && g_glue_j[k].kb == m->kb) || (g_glue_j[k].ka == m->kb && g_glue_j[k].kb == m->ka))) continue;
+            for (int k = 0; k < g_nglue_j; k++) {
+                int fwd = g_glue_j[k].ka == m->ka && g_glue_j[k].kb == m->kb;
+                int rev = g_glue_j[k].ka == m->kb && g_glue_j[k].kb == m->ka;
+                if (!fwd && !rev) continue;
                 uint64_t j = g_glue_j[k].joint, ja = 0, jb = 0;
-                // still a joint between these two bodies here (not one the game already removed and reused)
-                if (!a || !b || !rd(j + 0x100, &ja, 8) || !rd(j + 0x108, &jb, 8) || !((ja == ra && jb == rbb2) || (ja == rbb2 && jb == ra))) {
+                uint64_t ra = glue_body_at(c, fwd ? a : b, g_glue_j[k].ia);
+                uint64_t rb = glue_body_at(c, fwd ? b : a, g_glue_j[k].ib);
+                // still a joint between these two bodies (supporting multi-body actors like wheels/springs)
+                if (!a || !b || !rd(j + 0x100, &ja, 8) || !rd(j + 0x108, &jb, 8) || !((ja == ra && jb == rb) || (ja == rb && jb == ra))) {
                     glue_j_forget(j);
                     k--;
                     continue;
                 }
-                uint64_t owner = ja == ra ? a : b;
+                uint64_t owner = (ja == ra) ? (fwd ? a : b) : (fwd ? b : a);
                 t_glue_applying = 1;
                 rt_call(c, GUEST_JOINT_REMOVE_C, 4, owner + 0x378, j, (uint64_t)1, (uint64_t)0);
                 t_glue_applying = 0;
                 glue_j_forget(j);
-                done = 1;
+                k--;
+                done++;
             }
-            rt_log("coop: glue: player %d unglued %016llx + %016llx: %s", m->author, (unsigned long long)m->ka, (unsigned long long)m->kb,
-                   done ? "removed here too" : "no such bond here");
+            rt_log("coop: glue: player %d unglued %016llx + %016llx: %s (%d)", m->author, (unsigned long long)m->ka, (unsigned long long)m->kb,
+                   done ? "removed here too" : "no such bond here", done);
             continue;
         }
         uint64_t a = glue_actor(m->ka, wall), b = glue_actor(m->kb, wall);
@@ -364,10 +440,9 @@ static void glue_tick(Cpu *c) {
             continue;
         }
         uint64_t ba = actor_build(a), bb = actor_build(b);
-        if (ba && ba == bb) {
+        if (glue_j_has_pair(m->ka, m->ia, m->kb, m->ib)) {
             cur = *m, m = &cur; q[i--] = q[--nq];
-            glue_give(m->ka), glue_give(m->kb);   // the gluer's build now: follow its lines for both parts
-            rt_log("coop: glue: player %d's bond %s + %s: already one build here", m->author, na, nb);
+            glue_give(m->ka), glue_give(m->kb);   // already bonded between these exact bodies (e.g. periodic re-announce)
             continue;
         }
         uint64_t recv = comp_at(a, 0x480), pa = comp_at(a, 0x50), pb = comp_at(b, 0x50), physA = 0, physB = 0, d8 = 0;
@@ -402,7 +477,7 @@ static void glue_tick(Cpu *c) {
             static const uint8_t one = 1;
             wr(t_glue_applied + 0xec, &one, 1), wr(t_glue_applied + 0xef, &one, 1), wr(t_glue_applied + 0xf1, &one, 1);
         }
-        glue_j_put(m->ka, m->kb, t_glue_applied);
+        glue_j_put(m->ka, m->ia, m->kb, m->ib, m->t, t_glue_applied, wall);
         int given = glue_build_owner(a, b, 0);   // the gluer's build now: follow its lines for every part of it, not only these two
         rt_log("coop: glue: player %d's bond %s + %s made here (B put at %.2f %.2f %.2f); build %#llx %#llx -> %#llx %#llx, %d parts the gluer's", m->author,
                na, nb, pos[0], pos[1], pos[2], (unsigned long long)ba, (unsigned long long)bb, (unsigned long long)actor_build(a),

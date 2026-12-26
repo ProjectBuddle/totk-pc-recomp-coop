@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build Windows and Linux add-on + standalone server releases for TotK Recomp Multiplayer (v1.1.5 on v0.5.3).
+"""Build Windows and Linux add-on + standalone server releases for TotK Recomp Multiplayer (v2.0.0 on v0.5.4).
 
 Usage:
-    python3 tools/make_coop_addon.py --os linux --upstream-setup /path/to/unpacked-TotK-Setup-0.5.3 \
+    python3 tools/make_coop_addon.py --os linux --upstream-setup /path/to/unpacked-TotK-Setup-0.5.4 \
         --out build/coop-release [--sniper-sysroot /path/to/sniper-sysroot] [--astcenc PATH] [--verify]
-    python  tools/make_coop_addon.py --os windows --upstream-setup C:\\path\\to\\TotK-Setup-0.5.3 \
+    python  tools/make_coop_addon.py --os windows --upstream-setup C:\\path\\to\\TotK-Setup-0.5.4 \
         --out build/coop-release [--astcenc PATH] [--verify]
 
 No Nintendo game files, keys, or saves are read or packaged.
@@ -30,11 +30,11 @@ import addon_install  # noqa: E402
 import lines as code_lines  # noqa: E402
 import modules  # noqa: E402
 
-UPSTREAM_TAG = 'v0.5.3'
-UPSTREAM_URL = 'https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.5.3'
-DEFAULT_UPSTREAM_VERSION = '0.5.3+63570a36'
-DEFAULT_VERSION = '1.1.5-v0.5.3'
-CORE_LEVEL = 6
+UPSTREAM_TAG = 'v0.5.4'
+UPSTREAM_URL = 'https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.5.4'
+DEFAULT_UPSTREAM_VERSION = '0.5.4+b0bafd03'
+DEFAULT_VERSION = '2.0.0-v0.5.4'
+CORE_LEVEL = 7
 
 # Repo paths that belong to repo-only tooling/tests and do not go into the player add-on payload.
 SKIP_PREFIXES = (
@@ -114,8 +114,8 @@ def render_readme(upstream_version, addon_version):
     short_up = upstream_version.split('+')[0]
     return f"""# TotK Recomp Multiplayer ({addon_version})
 
-Online 4-player shared-world co-op for **TotK Recomp {short_up}** (`valentderah/totk-pc-recomp`), forward-ported from
-Josh & Saito's MIT-licensed TotK Recomp Multiplayer v1.1.5 add-on onto TotK Recomp `{upstream_version}`.
+Online 4-player shared-world co-op for **TotK Recomp {short_up}** (`valentderah/totk-pc-recomp`), upgraded and expanded
+from Josh & Saito's MIT-licensed TotK Recomp Multiplayer add-on onto TotK Recomp `{upstream_version}`.
 
 **This is an add-on.** It contains no game code, no game files, and no keys. First install TotK Recomp `{short_up}`
 from your own legally dumped copy of *Tears of the Kingdom* **1.4.3** (co-op requires game version **1.4.3**). The
@@ -163,7 +163,7 @@ Run the installer again and choose **Remove** (Linux CLI: `./install.sh --cli --
 ## Credits & License
 - **TotK Recomp**: Valiantsin Dzerakh and contributors (MIT)
 - **TotK Recomp Multiplayer**: Josh, Saito, and contributors (MIT)
-- **v0.5.3 Forward-Port & Release Automation**: ProjectBuddle/totk-pc-recomp-coop (MIT)
+- **v0.5.4 Overhaul & Release Automation**: ProjectBuddle/totk-pc-recomp-coop (MIT)
 
 *The Legend of Zelda: Tears of the Kingdom* is a trademark of Nintendo. Independent, non-commercial fan project.
 """

@@ -22,8 +22,8 @@
 #define SOLO_EXIT_M 5.0f     // a player inside counts until this far past the edge
 #define SOLO_KOROK_BUILDS 16
 typedef struct { int box, where; float a[4], ymin, ymax; char name[40]; } SoloArea;   // circle: a = x, z, r; box: x1, z1, x2, z2
-static SoloArea g_solo[SOLO_MAX], g_solo_new[SOLO_MAX];   // in use (game thread reads) / being received (network thread)
-static int g_nsolo, g_nsolo_new, g_solo_fresh;            // g_solo_lk
+static SoloArea g_solo[SOLO_MAX], g_solo_staged[SOLO_MAX], g_solo_new[SOLO_MAX];   // game thread active / staged (g_solo_lk) / being received (g_solo_lk)
+static int g_nsolo, g_nsolo_staged, g_nsolo_new, g_solo_fresh;            // g_nsolo is game thread only; staged/new/fresh under g_solo_lk
 static PlatMutex g_solo_lk = PLAT_MUTEX_INIT;
 static int g_solo_on_area[SOLO_MAX];       // the game thread: which areas are active now
 static int g_solo_in[SOLO_MAX][COOP_PLAYERS];   // the game thread: player id counted in area i (for the exit margin)
@@ -51,7 +51,8 @@ static void solo_line(const char *line) {
     plat_mutex_lock(&g_solo_lk);
     if (op == '[') g_nsolo_new = 0;
     else if (op == ']') {
-        memcpy(g_solo, g_solo_new, sizeof g_solo[0] * (size_t)g_nsolo_new), g_nsolo = g_nsolo_new, g_solo_fresh = 1;
+        memcpy(g_solo_staged, g_solo_new, sizeof g_solo_staged[0] * (size_t)g_nsolo_new);
+        g_nsolo_staged = g_nsolo_new, g_solo_fresh = 1;
     } else if (g_nsolo_new < SOLO_MAX) {
         SoloArea *s = &g_solo_new[g_nsolo_new];
         memset(s, 0, sizeof *s);
@@ -94,7 +95,11 @@ static void solo_tick(double t) {
     if (!solo_enabled()) return;
     plat_mutex_lock(&g_solo_lk);
     int fresh = g_solo_fresh;
-    g_solo_fresh = 0;
+    if (fresh) {
+        memcpy(g_solo, g_solo_staged, sizeof g_solo[0] * (size_t)g_nsolo_staged);
+        g_nsolo = g_nsolo_staged;
+        g_solo_fresh = 0;
+    }
     plat_mutex_unlock(&g_solo_lk);
     if (fresh) {   // a new list: every area starts inactive (the next lines below turn the right ones on again)
         memset(g_solo_on_area, 0, sizeof g_solo_on_area), memset(g_solo_in, 0, sizeof g_solo_in);
@@ -206,10 +211,10 @@ static void solo_key_mark_locked(uint64_t k) {
     if (fr >= 0) g_solo_keys[fr].k = k, g_solo_keys[fr].until = t + SOLO_KEY_S;
 }
 static void solo_key_mark(uint64_t k) { plat_mutex_lock(&g_lock); solo_key_mark_locked(k); plat_mutex_unlock(&g_lock); }
-static int solo_key_skip_locked(uint64_t k) {   // a line for k: drop it? (refreshes the key)
+static int solo_key_skip_locked(uint64_t k) {   // a line for k: drop it while active (do not refresh on remote lines)
     if (!k) return 0;
     double t = solo_now();
     for (int i = 0; i < SOLO_KEYS; i++)
-        if (g_solo_keys[i].k == k && g_solo_keys[i].until >= t) { g_solo_keys[i].until = t + SOLO_KEY_S; return 1; }
+        if (g_solo_keys[i].k == k && g_solo_keys[i].until >= t) return 1;
     return 0;
 }

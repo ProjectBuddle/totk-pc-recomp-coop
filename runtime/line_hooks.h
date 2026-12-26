@@ -71,6 +71,8 @@ int coop_menu_overlay_begin(void);           // ui/coop_menu.cpp, menu_overlay_f
 void coop_menu_overlay_draw(uint32_t width, uint32_t height, float scale, const char **shot);
                                              // ui/coop_menu.cpp, menu_overlay_frame (ImGui frame open): draws them; *shot
                                              // set by TOTK_COOP_SHOT. Off: nothing
+void coop_cutscene_input_filter(uint64_t *buttons);   // coop_cutscene.c, input.c input_poll: vote-skip gate and
+                                                      // synchronized X -> + skip pulse. Off: nothing
 const char *coop_ui_text(const char *lang, UiTextId id);   // coop_text.c, ui_text.c: as vr_ui_text. Off: NULL
 
 // ---- gyro line (gyro.c; Saito's solo build): the mouse as the controller's gyro, a Steam Frame controller's motion over the LAN

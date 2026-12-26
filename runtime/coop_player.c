@@ -36,7 +36,20 @@
 
 int coop_death_active(void);   // coop.c (TASK-141): a co-op death is playing out (Game Over screen, Retry, reload)
 
-enum { RING = 24, DELAY_MS = 90, AHEAD_MS = 200, HIDE_MS = 3000, GAP_MS = 1000, LOOK_MS = 5000, TRAVEL_M = 50, ANIM_MAX = 48 };
+enum {
+    RING = 64,
+    DELAY_MIN_MS = 50,
+    DELAY_MAX_MS = 140,
+    MAX_EXTRAP_MS = 80,
+    HIDE_MS = 3000,
+    GAP_MS = 1000,
+    LOOK_MS = 5000,
+    LOOK_POLL_MS = 200,
+    SKEL_SEND_MS = 33,
+    IDLE_SEND_MS = 80,
+    TRAVEL_M = 50,
+    ANIM_MAX = 48
+};
 
 // TASK-177: the glider (Parasail actor) a player has open, shown in the others' games as a copy (coop_peer.inc). Declared in
 // coop_player.c and coop_peer.inc (coop_player.h is the core line's): keep both copies the same.
@@ -51,6 +64,11 @@ int coop_player_glider(int k, float pos[3], float rot[4], float skel[GLIDER_BONE
 #endif
 typedef struct {
     float pos[3], q[4];      // q: the whole rotation (x, y, z, w)
+    float vel[3];            // world linear velocity (m/s) for Cubic Hermite interpolation
+    int has_vel;
+    uint64_t carrier_key;    // moving synced actor/build key Link is standing on or driving (0 none)
+    float cpos[3], cq[4];    // carrier-local position and quaternion
+    uint64_t uh_key;         // active Ultrahand/Autobuild grabbed key (0 none)
     int64_t t;               // the sender's clock
     char anim[ANIM_MAX];
     float frame;             // NAN when not sent
@@ -58,6 +76,8 @@ typedef struct {
     float charge;            // bow charge (0 none)
     int has_gst, zon[2];     // the gear-state field came; Zonai device on the weapon / shield switched on
     float batt[2];           // their battery: amount, capacity (energy units; capacity 0 none)
+    float batt_extra, batt_inf;
+    uint32_t batt_flags;
     int has_skel;            // the sender's skeleton (game_player_skeleton), per bone q x, y, z, w (x 32767) and
     int16_t skel[127][7];    // translation x, y, z (mm), in Link_RaulSkin's bone order
     int has_horse;           // TASK-139: the horse field came with a horse in it
@@ -75,14 +95,20 @@ static PlatMutex lock = PLAT_MUTEX_INIT;
 static struct {
     int known;
     char name[COOP_NAME], look[3][48];
+    uint32_t dye[3];         // ColorVariation enum hash for head/upper/lower
+    uint32_t parasail_pat;   // PlayerStatus.ParasailPattern enum hash
     char chr[32];            // the character they are drawn as, "" Link
     char equip[200];         // W line's 8th field
     Sample ring[RING];
     int n, head;
-    int64_t offset;          // this clock minus the sender's, the smallest seen lately
+    double offset;           // EMA estimate of (local_ms - sender_ms)
+    double jitter;           // EMA jitter estimate (ms) for adaptive playout delay
     uint64_t at_ms;          // when the last sample came
     int shown;               // seen lately (name tag)
     float feet[3];
+    uint64_t last_uh_key;
+    uint64_t last_carrier_key;
+    CoopBatteryState last_batt;
 } g[COOP_PLAYERS];
 static volatile int32_t g_relook = 1;
 static int g_echo;
@@ -237,82 +263,188 @@ static void horse_field(char *f, size_t cap) {   // the 14th field from a copy o
              l->tack[1], l->tack[2], l->ridden, h.pos[0], h.pos[1], h.pos[2], q[0], q[1], q[2], q[3], HORSE_BONES, sk64, bind, l->hands);
 }
 
+static void q_mul(const float a[4], const float b[4], float out[4]) {
+    float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    float l = sqrtf(x * x + y * y + z * z + w * w);
+    if (l > 1e-6f) out[0] = x / l, out[1] = y / l, out[2] = z / l, out[3] = w / l;
+    else out[0] = 0, out[1] = 0, out[2] = 0, out[3] = 1;
+}
+static void q_rot_vec(const float q[4], const float v[3], float out[3]) {
+    float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+    float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+    float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+    out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+static void q_slerp(const float a[4], const float b0[4], float u, float out[4]) {
+    float b[4] = {b0[0], b0[1], b0[2], b0[3]};
+    float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    if (d < 0) d = -d, b[0] = -b[0], b[1] = -b[1], b[2] = -b[2], b[3] = -b[3];
+    if (d > 0.9995f) {
+        float l = 0;
+        for (int c = 0; c < 4; c++) out[c] = a[c] + (b[c] - a[c]) * u, l += out[c] * out[c];
+        l = sqrtf(l);
+        for (int c = 0; c < 4; c++) out[c] = l > 1e-6f ? out[c] / l : (c == 3);
+        return;
+    }
+    if (d > 1.0f) d = 1.0f;
+    float th = acosf(d), s = sinf(th);
+    float wa = sinf((1.0f - u) * th) / s, wb = sinf(u * th) / s;
+    for (int c = 0; c < 4; c++) out[c] = a[c] * wa + b[c] * wb;
+}
+static int64_t adaptive_delay_ms(int k) {
+    int64_t d = (int64_t)llround(45.0 + 2.0 * g[k].jitter);
+    if (d < DELAY_MIN_MS) d = DELAY_MIN_MS;
+    if (d > DELAY_MAX_MS) d = DELAY_MAX_MS;
+    return d;
+}
+
 size_t coop_player_lines(char *out, size_t cap, int id) {
     float p[3], q[4], frame;
-    static char anim[64];
+    static char anim[64], last_anim[64];
     static char look_sent[3][48], chr_sent[32], equip_sent[200];
-    static uint64_t look_at, look_check;
+    static uint32_t dye_sent[3], pat_sent;
+    static uint64_t look_at, look_check, last_p_ms, last_skel_ms;
+    static float last_p[3], last_q[4];
+    static int have_last_p;
+    static uint64_t last_carrier_probe;
     int life;
     size_t len = 0;
-    // dead: the others' copy of him freezes, then goes; except while a co-op death plays out (TASK-141: his death animation
-    // and the body lying there reach the others through the streamed skeleton, until the reload takes the world away)
     if (game_player_life(&life, NULL) && life <= 0 && !coop_death_active()) return 0;
     if (!game_player_pos(p) || !game_player_quat(q)) return 0;  // no world: loading, the title
     uint64_t now = plat_now_ms();
     char look[3][48] = {{0}};
-    if (g_relook || now - look_check >= 1000) {
+    if (g_relook || now - look_check >= LOOK_POLL_MS) {
         look_check = now;
         int ok = game_player_armor(look);
-        if (!ok) memcpy(look, look_sent, sizeof look);   // unread this time: as before (the name still goes)
+        if (!ok) memcpy(look, look_sent, sizeof look);
         static int why;
         if (!ok && !why++) rt_log("coop: worn armor not read");
+        uint32_t dye[3] = {0, 0, 0}, pat = 0;
+        if (!game_player_armor_dye(dye)) memcpy(dye, dye_sent, sizeof dye);
+        if (!game_player_parasail_pattern(&pat)) pat = pat_sent;
         const char *ch = my_char();
         int chr_new = strcmp(ch, chr_sent) != 0;
         char eq[5][64], equip[200] = "";
-        if (game_player_equip(eq))   // PROP-010: the 8th field, what the others' actor copy of him is armed with
+        if (game_player_equip(eq))
             snprintf(equip, sizeof equip, "%s%s%s|%s%s%s|%s", eq[0], eq[3][0] ? "+" : "", eq[3], eq[1], eq[4][0] ? "+" : "", eq[4], eq[2]);
         else
             snprintf(equip, sizeof equip, "%s", equip_sent);
         int equip_new = strcmp(equip, equip_sent) != 0;
-        if ((g_relook || chr_new || equip_new || memcmp(look, look_sent, sizeof look) || now - look_at >= LOOK_MS)) {
-            // the 7th field (the character) is new: an older game reads the first six and draws Link
-            len += (size_t)snprintf(out + len, cap - len, "W\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", id, my_name(), look[0], look[1], look[2], ch, equip);
+        int dye_new = memcmp(dye, dye_sent, sizeof dye) != 0 || pat != pat_sent;
+        if (g_relook || chr_new || equip_new || dye_new || memcmp(look, look_sent, sizeof look) || now - look_at >= LOOK_MS) {
+            len += (size_t)snprintf(out + len, cap - len, "W\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%x,%x,%x,%x\n",
+                                    id, my_name(), look[0], look[1], look[2], ch, equip, dye[0], dye[1], dye[2], pat);
             if (equip_new) rt_log("coop: armed with %s", equip);
             snprintf(equip_sent, sizeof equip_sent, "%s", equip);
             if (g_relook || memcmp(look, look_sent, sizeof look))
                 rt_log("coop: wearing head '%s' upper '%s' lower '%s'", look[0], look[1], look[2]);
             if (g_relook || chr_new) rt_log("coop: drawn in the others' games as %s", *ch ? ch : "Link");
-            memcpy(look_sent, look, sizeof look), look_at = now, g_relook = 0;
+            memcpy(look_sent, look, sizeof look), memcpy(dye_sent, dye, sizeof dye), pat_sent = pat, look_at = now, g_relook = 0;
             snprintf(chr_sent, sizeof chr_sent, "%s", ch);
         }
     }
+    // Compute world velocity from previous sample
+    float vel[3] = {0, 0, 0};
+    int moved = !have_last_p;
+    if (have_last_p && now > last_p_ms) {
+        float dt = (float)(now - last_p_ms) / 1000.0f;
+        float dp = fabsf(p[0] - last_p[0]) + fabsf(p[1] - last_p[1]) + fabsf(p[2] - last_p[2]);
+        float dq = fabsf(q[0] - last_q[0]) + fabsf(q[1] - last_q[1]) + fabsf(q[2] - last_q[2]) + fabsf(q[3] - last_q[3]);
+        if (dp > 0.004f || dq > 0.002f) moved = 1;
+        if (dt > 0.002f && dt < 0.5f && dp < 25.0f) {
+            for (int c = 0; c < 3; c++) vel[c] = (p[c] - last_p[c]) / dt;
+        }
+    }
+    // Carrier-relative transform when standing on / steering a moving synced craft
+    float cp[3] = {0, 0, 0}, cq[4] = {0, 0, 0, 1};
+    uint64_t carrier = coop_p2_carrier_near(p, cp, cq);
+    char car_fld[160] = "";
+    if (carrier) {
+        float inv_q[4] = {-cq[0], -cq[1], -cq[2], cq[3]};
+        float rel[3] = {p[0] - cp[0], p[1] - cp[1], p[2] - cp[2]}, lp[3], lq[4];
+        q_rot_vec(inv_q, rel, lp);
+        q_mul(inv_q, q, lq);
+        snprintf(car_fld, sizeof car_fld, "%llx,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f",
+                 (unsigned long long)carrier, lp[0], lp[1], lp[2], lq[0], lq[1], lq[2], lq[3]);
+        moved = 1;
+    }
+    if (carrier != last_carrier_probe) {
+        static int probe_c = -1;
+        if (probe_c < 0) { const char *e = getenv("TOTK_COOP_PROBE_CARRIER"); probe_c = e && atoi(e) > 0; }
+        if (probe_c) rt_log("coop: carrier probe: %016llx -> %016llx", (unsigned long long)last_carrier_probe, (unsigned long long)carrier);
+        last_carrier_probe = carrier;
+    }
+    uint64_t uh_key = coop_p2_local_uh_key();
+    if (uh_key) moved = 1;
+
     char an[96] = "";
+    anim[0] = 0;
     if (game_player_anim(anim, ANIM_MAX, &frame)) {
         if (isfinite(frame)) snprintf(an, sizeof an, "%s:%.2f", anim, frame);
         else snprintf(an, sizeof an, "%s", anim);
     }
+    int anim_changed = strcmp(anim, last_anim) != 0;
+    if (anim_changed) moved = 1;
+
+    int gst[3] = {0, 0, 0}, nocked = 0;
+    float charge = 0;
+    char gs[96] = "";
+    int zon[2] = {0, 0};
+    CoopBatteryState bst;
+    memset(&bst, 0, sizeof bst);
+    game_player_zonai(zon);
+    if (!coop_battery_own_ext(&bst)) {
+        float b2[2] = {0, 0};
+        if (coop_battery_own(b2)) bst.amount = b2[0], bst.capacity = b2[1];
+    }
+    if (game_player_gear_state(gst, &charge, &nocked))
+        snprintf(gs, sizeof gs, "%d,%d,%d,%.3f,%d,%d,%d,%.0f,%.0f", gst[0], gst[1], gst[2], charge, nocked, zon[0], zon[1], bst.amount, bst.capacity);
+    if (nocked || charge > 0.01f || (bst.flags & 4)) moved = 1;
+
+    // Adaptive cadence: throttle idle players to ~12.5 Hz (80 ms); active players send at full 60 Hz!
+    if (!moved && have_last_p && now - last_p_ms < IDLE_SEND_MS) return len;
+
+    memcpy(last_p, p, 12), memcpy(last_q, q, 16), last_p_ms = now, have_last_p = 1;
+    snprintf(last_anim, sizeof last_anim, "%s", anim);
+
+    // Adaptive skeleton cadence: send full 127-bone skeleton at 30 Hz (or on animation change) to halve bandwidth while keeping 60 Hz root motion
     static uint8_t sk[127][0x60];
     static int16_t packed[127][7];
     static char skel[2600];
     skel[0] = 0;
-    // TASK-179: Link's pose as the game finished it (the world-calc hook's snapshot); a direct read only when none is recent
     static uint32_t n_snap, n_direct;
     static uint64_t said_at;
-    int got = game_player_pose_snapshot(sk) == 127 ? (n_snap++, 1) : game_player_skeleton(sk) == 127 ? (n_direct++, 1) : 0;
+    int want_skel = !last_skel_ms || anim_changed || (now - last_skel_ms >= SKEL_SEND_MS);
+    if (want_skel) {
+        int got = game_player_pose_snapshot(sk) == 127 ? (n_snap++, 1) : game_player_skeleton(sk) == 127 ? (n_direct++, 1) : 0;
+        if (got) {
+            for (int i = 0; i < 127; i++) skel_pack(sk[i], packed[i]);
+            b64_enc((const uint8_t *)packed, sizeof packed, skel);
+            last_skel_ms = now;
+        }
+    }
     if (now - (int64_t)said_at >= 60000) {
         if (said_at) rt_log("coop: pose sent: %u from the finished frame, %u read directly (no recent capture; %u captures in all)", n_snap, n_direct,
                             game_player_pose_captures());
         said_at = (uint64_t)now, n_snap = n_direct = 0;
     }
-    if (got) {   // PROP-010: a 12th field, Link's skeleton for the others' actor copy of him
-        for (int i = 0; i < 127; i++) skel_pack(sk[i], packed[i]);
-        b64_enc((const uint8_t *)packed, sizeof packed, skel);
-    }
-    int gst[3] = {0, 0, 0}, nocked = 0;
-    float charge = 0;
-    char gs[96] = "";
-    int zon[2] = {0, 0};
-    float batt[2] = {0, 0};
-    game_player_zonai(zon);
-    if (!coop_battery_own(batt)) batt[0] = batt[1] = 0;
-    if (game_player_gear_state(gst, &charge, &nocked))
-        snprintf(gs, sizeof gs, "%d,%d,%d,%.3f,%d,%d,%d,%.0f,%.0f", gst[0], gst[1], gst[2], charge, nocked, zon[0], zon[1], batt[0], batt[1]);
+
+    char vel_fld[48];
+    snprintf(vel_fld, sizeof vel_fld, "%.3f,%.3f,%.3f", vel[0], vel[1], vel[2]);
+    char ext_fld[80];
+    snprintf(ext_fld, sizeof ext_fld, "%llx,%.1f,%.1f,%u", (unsigned long long)uh_key, bst.extra, bst.inf_timer, bst.flags);
+
     static char horse[2048];   // ~1.2 KB: 880 base64 bones + look, transform, bind
     horse_field(horse, sizeof horse);
-    static char glider[768];   // TASK-177: ~600 B at 32 bones
+    static char glider[1024];  // TASK-177 widened from 768 so 32-bone gliders with bind never truncate
     glider_field(glider, sizeof glider);
     int k = snprintf(out + len, cap - len, "P\t%d\t%lld\t%.3f\t%.3f\t%.3f\t%.4f,%.4f,%.4f,%.4f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", id, (long long)now,
-                     p[0], p[1], p[2], q[0], q[1], q[2], q[3], an, "", "", "", skel, gs, horse, glider);
+                     p[0], p[1], p[2], q[0], q[1], q[2], q[3], an, vel_fld, car_fld, ext_fld, skel, gs, horse, glider);
     if (k <= 0 || (size_t)k >= cap - len) return len;
     return len + (size_t)k;
 }
@@ -324,17 +456,37 @@ void coop_player_connected(void) { g_relook = 1; }
 static void take_sample(int id, const Sample *s) {
     uint64_t now = plat_now_ms();
     int fresh = g[id].n == 0;
-    if (!fresh) {   // the sender's clock went back, a long gap, or fast travel: start over
+    if (!fresh) {   // the sender's clock went back, a long gap, or fast travel: start over cleanly (snap, never streak)
         const Sample *last = &g[id].ring[(g[id].head + RING - 1) % RING];
         float d = hypotf(s->pos[0] - last->pos[0], s->pos[2] - last->pos[2]) + fabsf(s->pos[1] - last->pos[1]);
         if (s->t <= last->t || s->t - last->t > GAP_MS || d > TRAVEL_M) fresh = 1;
     }
-    int64_t off = (int64_t)now - s->t;
-    if (fresh) g[id].n = 0, g[id].head = 0, g[id].offset = off;
-    g[id].offset = off < g[id].offset ? off : g[id].offset + 1;   // the fastest delivery, creeping back up
+    double off = (double)((int64_t)now - s->t);
+    if (fresh) {
+        g[id].n = 0, g[id].head = 0;
+        g[id].offset = off;
+        g[id].jitter = 10.0;
+    } else {
+        double err = off - g[id].offset;
+        // Fast pull-down on lower-latency packets, gentle EMA drift upward (eliminates the +62.5 ms/s sawtooth bug)
+        if (err < 0) g[id].offset += err * 0.15;
+        else g[id].offset += err * 0.01;
+        double ae = fabs(err);
+        if (ae > 100.0) ae = 100.0;
+        g[id].jitter = g[id].jitter * 0.92 + ae * 0.08;
+    }
     g[id].ring[g[id].head] = *s;
     g[id].head = (g[id].head + 1) % RING;
     if (g[id].n < RING) g[id].n++;
+    g[id].last_uh_key = s->uh_key;
+    g[id].last_carrier_key = s->carrier_key;
+    if (s->has_gst) {
+        g[id].last_batt.amount = s->batt[0];
+        g[id].last_batt.capacity = s->batt[1];
+        g[id].last_batt.extra = s->batt_extra;
+        g[id].last_batt.inf_timer = s->batt_inf;
+        g[id].last_batt.flags = s->batt_flags;
+    }
     if (!g[id].known || now - g[id].at_ms > HIDE_MS)
         rt_log("coop: player %d (%s) at %.1f %.1f %.1f, pose %s", id, g[id].name, s->pos[0], s->pos[1], s->pos[2],
                s->has_skel ? "yes" : "no");
@@ -364,6 +516,12 @@ void coop_player_line(char *line) {
         memset(g[id].chr, 0, sizeof g[id].chr);
         if (n >= 7 && char_valid(f[6])) snprintf(g[id].chr, sizeof g[id].chr, "%s", f[6]);
         if (n >= 8) snprintf(g[id].equip, sizeof g[id].equip, "%s", f[7]);
+        if (n >= 9 && f[8][0]) {
+            unsigned d0 = 0, d1 = 0, d2 = 0, pat = 0;
+            if (sscanf(f[8], "%x,%x,%x,%x", &d0, &d1, &d2, &pat) >= 3) {
+                g[id].dye[0] = d0, g[id].dye[1] = d1, g[id].dye[2] = d2, g[id].parasail_pat = pat;
+            }
+        }
         plat_mutex_unlock(&lock);
         return;
     }
@@ -389,10 +547,39 @@ void coop_player_line(char *line) {
         if (isfinite(fr) && fr >= 0 && fr < 1e5f) s.frame = fr;
     }
     snprintf(s.anim, sizeof s.anim, "%s", f[7]);
-    // f[8..10]: the old figure's palette, gear and right arm (no longer sent: empty); f[11] the skeleton, f[12] the gear state
+    // f[8]: velocity (vx,vy,vz)
+    if (f[8][0] && sscanf(f[8], "%f,%f,%f", &s.vel[0], &s.vel[1], &s.vel[2]) == 3 &&
+        isfinite(s.vel[0] + s.vel[1] + s.vel[2]) && fabsf(s.vel[0]) < 200.0f && fabsf(s.vel[1]) < 200.0f && fabsf(s.vel[2]) < 200.0f) {
+        s.has_vel = 1;
+    }
+    // f[9]: carrier-relative transform (key,lx,ly,lz,lqx,lqy,lqz,lqw)
+    if (f[9][0]) {
+        unsigned long long ck = 0;
+        float lp[3], lq[4];
+        if (sscanf(f[9], "%llx,%f,%f,%f,%f,%f,%f,%f", &ck, &lp[0], &lp[1], &lp[2], &lq[0], &lq[1], &lq[2], &lq[3]) == 8 && ck) {
+            float ql = sqrtf(lq[0] * lq[0] + lq[1] * lq[1] + lq[2] * lq[2] + lq[3] * lq[3]);
+            if (ql > 0.5f && ql < 1.5f && isfinite(lp[0] + lp[1] + lp[2])) {
+                s.carrier_key = ck;
+                memcpy(s.cpos, lp, 12);
+                for (int c = 0; c < 4; c++) s.cq[c] = lq[c] / ql;
+            }
+        }
+    }
+    // f[10]: Ultrahand grab key + extended battery state (uh_key,extra,inf_timer,flags)
+    if (n >= 11 && f[10][0]) {
+        unsigned long long uk = 0;
+        float be = 0, bi = 0;
+        unsigned bf = 0;
+        if (sscanf(f[10], "%llx,%f,%f,%u", &uk, &be, &bi, &bf) >= 1) {
+            s.uh_key = uk;
+            if (isfinite(be) && be >= 0) s.batt_extra = be;
+            if (isfinite(bi) && bi >= 0) s.batt_inf = bi;
+            s.batt_flags = bf;
+        }
+    }
     s.has_gst = n >= 13 && sscanf(f[12], "%d,%d,%d,%f,%d,%d,%d,%f,%f", &s.gst[0], &s.gst[1], &s.gst[2], &s.charge, &s.nocked, &s.zon[0], &s.zon[1],
                                   &s.batt[0], &s.batt[1]) >= 5;   // PROP-010
-    s.has_skel = n >= 12 && b64_dec(f[11], (uint8_t *)s.skel, sizeof s.skel) == sizeof s.skel;   // PROP-010
+    s.has_skel = n >= 12 && f[11][0] && b64_dec(f[11], (uint8_t *)s.skel, sizeof s.skel) == sizeof s.skel;   // PROP-010
     if (n >= 14 && f[13][0]) horse_parse(f[13], &s);   // TASK-139
     if (n >= 15 && f[14][0]) glider_parse(f[14], &s);   // TASK-177
     plat_mutex_lock(&lock);
@@ -469,7 +656,10 @@ static void horse_parse(char *fld, Sample *s) {
     s->has_horse = h->name[0] != 0;
 }
 
-static void place_on(int k, int64_t t, float pos[3], int *held, const char **anim, float rot[4], float frames[3], const Sample **latest) {
+// Reconstruct world pose from interpolation buffer (Cubic Hermite + SLERP + decaying <80ms extrapolation + carrier-relative reconstruction).
+// Caller MUST NOT hold g_lock when calling coop_p2_pose_get (place_on returns carrier_key + local pose so caller resolves after releasing lock).
+static void place_on_raw(int k, int64_t t, float pos[3], int *held, const char **anim, float rot[4], float frames[3],
+                         const Sample **latest, uint64_t *carrier_out, float cpos_out[3], float cq_out[4]) {
     int n = g[k].n, head = g[k].head;
     const Sample *ring = g[k].ring;
 #define SAMPLE(i) (&ring[(head + RING - n + (i)) % RING])   // 0 the oldest kept, n - 1 the newest
@@ -481,32 +671,73 @@ static void place_on(int k, int64_t t, float pos[3], int *held, const char **ani
         }
 #undef SAMPLE
     float span = (float)(b->t - a->t), u = 0;
-    if (span > 0) {
-        u = (float)(t - a->t) / span;
-        if (u < 0) u = 0;
-        float most = 1.0f + AHEAD_MS / span;
-        if (u > most) u = most;
-    }
+    if (span > 0) u = (float)(t - a->t) / span;
+    float u_clamp = u < 0 ? 0 : u > 1 ? 1 : u;
     const Sample *at = u >= 1 ? b : a;
-    if (held) *held = t - b->t > AHEAD_MS;
+    if (held) *held = t - b->t > MAX_EXTRAP_MS;
     if (latest) *latest = at;
     if (anim) *anim = at->anim;
     if (frames) {
         frames[0] = at->frame, frames[1] = NAN, frames[2] = 0;
         if (span > 0 && !strcmp(a->anim, b->anim) && isfinite(a->frame) && isfinite(b->frame))
-            frames[0] = a->frame, frames[1] = b->frame, frames[2] = u;
+            frames[0] = a->frame, frames[1] = b->frame, frames[2] = u_clamp;
         else if (isfinite(at->frame))
-            frames[1] = at->frame + 30.0f, frames[2] = fminf((float)(t - at->t), AHEAD_MS) / 1000.0f;
+            frames[1] = at->frame + 30.0f, frames[2] = fminf((float)(t - at->t), (float)MAX_EXTRAP_MS) / 1000.0f;
     }
-    if (rot) {
-        float w = fminf(u, 1.0f), d = 0, l = 0;
-        for (int c = 0; c < 4; c++) d += a->q[c] * b->q[c];
-        float sb = d < 0 ? -1.0f : 1.0f;
-        for (int c = 0; c < 4; c++) rot[c] = a->q[c] + (sb * b->q[c] - a->q[c]) * w, l += rot[c] * rot[c];
-        l = sqrtf(l);
-        for (int c = 0; c < 4; c++) rot[c] = l > 1e-6f ? rot[c] / l : (c == 3);
+    if (rot) q_slerp(a->q, b->q, u_clamp, rot);
+    if (u <= 1.0f) {
+        // Cubic Hermite interpolation when velocities are present; fallback to linear if tangent would wildly overshoot
+        float dt_s = span / 1000.0f;
+        int use_hermite = a->has_vel && b->has_vel && dt_s > 0.002f && dt_s < 0.25f;
+        if (use_hermite) {
+            float u2 = u_clamp * u_clamp, u3 = u2 * u_clamp;
+            float h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u_clamp;
+            float h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+            for (int c = 0; c < 3; c++)
+                pos[c] = h00 * a->pos[c] + h10 * (dt_s * a->vel[c]) + h01 * b->pos[c] + h11 * (dt_s * b->vel[c]);
+        } else {
+            for (int c = 0; c < 3; c++) pos[c] = a->pos[c] + (b->pos[c] - a->pos[c]) * u_clamp;
+        }
+    } else {
+        // Bounded decaying extrapolation (< 80 ms) with soft convergence back to b->pos if stream stalls (zero 2.8 s overshoot)
+        float ex_ms = (float)(t - b->t);
+        float vel[3] = {0, 0, 0};
+        if (b->has_vel) memcpy(vel, b->vel, 12);
+        else if (span > 2.0f) {
+            float inv = 1000.0f / span;
+            for (int c = 0; c < 3; c++) vel[c] = (b->pos[c] - a->pos[c]) * inv;
+        }
+        float ex_s = 0;
+        if (ex_ms < (float)MAX_EXTRAP_MS) {
+            float r = ex_ms / (float)MAX_EXTRAP_MS;
+            ex_s = (ex_ms / 1000.0f) * (1.0f - 0.5f * r);   // smooth quadratic ease-out
+        } else if (ex_ms < 220.0f) {
+            // Softly pull back to b->pos over 140 ms when peer pauses/stops
+            float back = 1.0f - (ex_ms - (float)MAX_EXTRAP_MS) / 140.0f;
+            ex_s = ((float)MAX_EXTRAP_MS / 2000.0f) * back;
+        }
+        for (int c = 0; c < 3; c++) pos[c] = b->pos[c] + vel[c] * ex_s;
     }
-    for (int c = 0; c < 3; c++) pos[c] = a->pos[c] + (b->pos[c] - a->pos[c]) * u;
+    if (carrier_out) {
+        *carrier_out = 0;
+        if (a->carrier_key && a->carrier_key == b->carrier_key) {
+            *carrier_out = a->carrier_key;
+            for (int c = 0; c < 3; c++) cpos_out[c] = a->cpos[c] + (b->cpos[c] - a->cpos[c]) * u_clamp;
+            q_slerp(a->cq, b->cq, u_clamp, cq_out);
+        } else if (at->carrier_key) {
+            *carrier_out = at->carrier_key;
+            memcpy(cpos_out, at->cpos, 12), memcpy(cq_out, at->cq, 16);
+        }
+    }
+}
+static void apply_carrier_world(uint64_t carrier_key, const float cpos[3], const float cq[4], float pos[3], float rot[4]) {
+    if (!carrier_key) return;
+    float wp[3], wq[4];
+    if (!coop_p2_pose_get(carrier_key, wp, wq, NULL)) return;
+    float rpos[3];
+    q_rot_vec(wq, cpos, rpos);
+    pos[0] = wp[0] + rpos[0], pos[1] = wp[1] + rpos[1], pos[2] = wp[2] + rpos[2];
+    if (rot) q_mul(wq, cq, rot);
 }
 
 // Each present (the game's thread): the echo test feeds this game's own lines back as player COOP_PLAYERS-1; who is shown
@@ -516,13 +747,16 @@ void coop_player_present(void) {
     if (g_echo) {   // this game's own Link through the same path, 2 m to the side
         static uint64_t at;
         static char buf[8192];
-        if (now - at >= COOP_SEND_MS) {
+        if (now - at >= 16) {
             at = now;
             size_t k = coop_player_lines(buf, sizeof buf - 1, COOP_PLAYERS - 1);
             buf[k] = 0;
             for (char *s = buf, *nl; (nl = strchr(s, '\n')); s = nl + 1) *nl = 0, coop_player_line(s);
         }
     }
+    uint64_t ckeys[COOP_PLAYERS] = {0};
+    float cpos[COOP_PLAYERS][3], cq[COOP_PLAYERS][4], wpos[COOP_PLAYERS][3];
+    int active[COOP_PLAYERS] = {0};
     plat_mutex_lock(&lock);
     now = plat_now_ms();
     for (int k = 0; k < COOP_PLAYERS; k++) {
@@ -530,11 +764,18 @@ void coop_player_present(void) {
         g[k].shown = g[k].n > 0 && now - g[k].at_ms <= HIDE_MS;
         if (was && !g[k].shown) rt_log("coop: player %d (%s) hidden: nothing from them for %d s", k, g[k].name, HIDE_MS / 1000);
         if (!g[k].shown) { g[k].n = 0; continue; }
-        float pos[3];
-        place_on(k, (int64_t)now - g[k].offset - DELAY_MS, pos, NULL, NULL, NULL, NULL, NULL);
-        if (g_echo && k == COOP_PLAYERS - 1) pos[0] += g_echo_dx;
-        memcpy(g[k].feet, pos, sizeof pos);
+        int64_t t = (int64_t)now - (int64_t)llround(g[k].offset) - adaptive_delay_ms(k);
+        place_on_raw(k, t, wpos[k], NULL, NULL, NULL, NULL, NULL, &ckeys[k], cpos[k], cq[k]);
+        active[k] = 1;
     }
+    plat_mutex_unlock(&lock);
+    for (int k = 0; k < COOP_PLAYERS; k++) {
+        if (!active[k]) continue;
+        apply_carrier_world(ckeys[k], cpos[k], cq[k], wpos[k], NULL);
+        if (g_echo && k == COOP_PLAYERS - 1) wpos[k][0] += g_echo_dx;
+    }
+    plat_mutex_lock(&lock);
+    for (int k = 0; k < COOP_PLAYERS; k++) if (active[k]) memcpy(g[k].feet, wpos[k], 12);
     plat_mutex_unlock(&lock);
 }
 
@@ -547,20 +788,23 @@ void coop_player_start(void) {
 
 int coop_player_peer(int k, char name[COOP_NAME], float pos[3], float rot[4], char anim[64], float *frame) {
     if (k < 0 || k >= COOP_PLAYERS) return 0;
+    uint64_t ckey = 0;
+    float cpos[3] = {0, 0, 0}, cq[4] = {0, 0, 0, 1};
     plat_mutex_lock(&lock);
     uint64_t now = plat_now_ms();
     int ok = g[k].n > 0 && now - g[k].at_ms <= 300;
     if (ok) {
-        int64_t t = (int64_t)now - g[k].offset - DELAY_MS;
+        int64_t t = (int64_t)now - (int64_t)llround(g[k].offset) - adaptive_delay_ms(k);
         float frames[3] = {NAN, NAN, NAN};
         int held = 0;
         const char *named = "";
-        place_on(k, t, pos, &held, &named, rot, frames, NULL);
+        place_on_raw(k, t, pos, &held, &named, rot, frames, NULL, &ckey, cpos, cq);
         snprintf(anim, 64, "%s", named ? named : "");
         *frame = frames[0];
         snprintf(name, COOP_NAME, "%s", g[k].name);
     }
     plat_mutex_unlock(&lock);
+    if (ok && ckey) apply_carrier_world(ckey, cpos, cq, pos, rot);
     return ok;
 }
 
@@ -590,20 +834,38 @@ int coop_player_seen(int id) {
     return ok;
 }
 
+int coop_player_ext(int k, CoopPeerExt *out) {
+    if (k < 0 || k >= COOP_PLAYERS || !out) return 0;
+    memset(out, 0, sizeof *out);
+    plat_mutex_lock(&lock);
+    int ok = g[k].n > 0 && plat_now_ms() - g[k].at_ms <= HIDE_MS;
+    if (ok) {
+        memcpy(out->dye, g[k].dye, sizeof out->dye);
+        out->parasail_pattern = g[k].parasail_pat;
+        out->uh_key = g[k].last_uh_key;
+        out->carrier_key = g[k].last_carrier_key;
+        out->batt = g[k].last_batt;
+        memcpy(out->feet, g[k].feet, sizeof out->feet);
+    }
+    plat_mutex_unlock(&lock);
+    return ok;
+}
+
 int coop_player_actor(int k, float pos[3], float rot[4], float skel[127][7], char look[3][48], char equip[200],
                       int gst[6], float *charge, char chr[32], float batt[2]) {
     if (k < 0 || k >= COOP_PLAYERS) return 0;
+    uint64_t ckey = 0;
+    float cpos[3] = {0, 0, 0}, cq[4] = {0, 0, 0, 1};
     plat_mutex_lock(&lock);
     uint64_t now = plat_now_ms();
     int ok = g[k].n > 0 && now - g[k].at_ms <= HIDE_MS;
     if (ok) {
-        int64_t t = (int64_t)now - g[k].offset - DELAY_MS;
+        int64_t t = (int64_t)now - (int64_t)llround(g[k].offset) - adaptive_delay_ms(k);
         const Sample *latest = NULL;
-        place_on(k, t, pos, NULL, NULL, rot, NULL, &latest);
-        if (g_echo && k == COOP_PLAYERS - 1) pos[0] += g_echo_dx;
+        place_on_raw(k, t, pos, NULL, NULL, rot, NULL, &latest, &ckey, cpos, cq);
         int n = g[k].n, head = g[k].head;
         const Sample *ring = g[k].ring, *a = NULL, *b = NULL;
-        for (int i = 0; i < n; i++) {   // oldest to newest: a = the newest with a skeleton at or before t, b = the next one after it
+        for (int i = 0; i < n; i++) {   // oldest to newest: a = newest with skeleton <= t, b = next after
             const Sample *s = &ring[(head + RING - n + i) % RING];
             if (!s->has_skel) continue;
             if (s->t <= t) a = s, b = NULL;
@@ -616,39 +878,37 @@ int coop_player_actor(int k, float pos[3], float rot[4], float skel[127][7], cha
             float u = b->t > a->t ? (float)(t - a->t) / (float)(b->t - a->t) : 0;
             u = u < 0 ? 0 : u > 1 ? 1 : u;
             for (int i = 0; i < 127; i++) {
-                float d = 0, l = 0, qa[4], qb[4];
-                for (int c = 0; c < 4; c++) qa[c] = a->skel[i][c] / 32767.0f, qb[c] = b->skel[i][c] / 32767.0f, d += qa[c] * qb[c];
-                float sb = d < 0 ? -1.0f : 1.0f;
-                for (int c = 0; c < 4; c++) skel[i][c] = qa[c] + (sb * qb[c] - qa[c]) * u, l += skel[i][c] * skel[i][c];
-                l = sqrtf(l);
-                for (int c = 0; c < 4; c++) skel[i][c] = l > 1e-6f ? skel[i][c] / l : (c == 3);
+                float qa[4], qb[4];
+                for (int c = 0; c < 4; c++) qa[c] = a->skel[i][c] / 32767.0f, qb[c] = b->skel[i][c] / 32767.0f;
+                q_slerp(qa, qb, u, skel[i]);
                 for (int c = 0; c < 3; c++) skel[i][4 + c] = (a->skel[i][4 + c] + (b->skel[i][4 + c] - a->skel[i][4 + c]) * u) / 1000.0f;
             }
             memcpy(look, g[k].look, sizeof g[k].look);
             memcpy(equip, g[k].equip, sizeof g[k].equip);
-            memcpy(chr, g[k].chr, sizeof g[k].chr);   // the character they are drawn as ("" Link)
-            const Sample *gsrc = latest && latest->has_gst ? latest : b->has_gst ? b : NULL;   // gear state: the sample shown now
+            memcpy(chr, g[k].chr, sizeof g[k].chr);
+            const Sample *gsrc = latest && latest->has_gst ? latest : b->has_gst ? b : NULL;
             gst[3] = gsrc != NULL;
             for (int i = 0; i < 3; i++) gst[i] = gsrc ? gsrc->gst[i] : 0;
             *charge = gsrc ? gsrc->charge : 0;
-            if (gsrc) gst[3] = 1 + gsrc->nocked;   // 0 unknown, 1 known no arrow, 2 arrow on the string
+            if (gsrc) gst[3] = 1 + gsrc->nocked;
             gst[4] = gsrc ? gsrc->zon[0] : 0, gst[5] = gsrc ? gsrc->zon[1] : 0;
             batt[0] = gsrc ? gsrc->batt[0] : 0, batt[1] = gsrc ? gsrc->batt[1] : 0;
         }
     }
     plat_mutex_unlock(&lock);
+    if (ok) {
+        if (ckey) apply_carrier_world(ckey, cpos, cq, pos, rot);
+        if (g_echo && k == COOP_PLAYERS - 1) pos[0] += g_echo_dx;
+    }
     return ok;
 }
 
-// TASK-139: packed bones (q x32767, mm) of two samples, blended at u into floats (q x, y, z, w; metres), as the skeleton above.
+// TASK-139: packed bones (q x32767, mm) of two samples, blended with true SLERP into floats (q x, y, z, w; metres).
 static void bones_blend(const int16_t (*a)[7], const int16_t (*b)[7], int nb, float u, float (*out)[7]) {
     for (int i = 0; i < nb; i++) {
-        float d = 0, l = 0, qa[4], qb[4];
-        for (int c = 0; c < 4; c++) qa[c] = a[i][c] / 32767.0f, qb[c] = b[i][c] / 32767.0f, d += qa[c] * qb[c];
-        float sb = d < 0 ? -1.0f : 1.0f;
-        for (int c = 0; c < 4; c++) out[i][c] = qa[c] + (sb * qb[c] - qa[c]) * u, l += out[i][c] * out[i][c];
-        l = sqrtf(l);
-        for (int c = 0; c < 4; c++) out[i][c] = l > 1e-6f ? out[i][c] / l : (c == 3);
+        float qa[4], qb[4];
+        for (int c = 0; c < 4; c++) qa[c] = a[i][c] / 32767.0f, qb[c] = b[i][c] / 32767.0f;
+        q_slerp(qa, qb, u, out[i]);
         for (int c = 0; c < 3; c++) out[i][4 + c] = (a[i][4 + c] + (b[i][4 + c] - a[i][4 + c]) * u) / 1000.0f;
     }
 }
@@ -661,10 +921,10 @@ int coop_player_horse(int k, CoopHorseLook *look, float pos[3], float rot[4], fl
     uint64_t now = plat_now_ms();
     int ok = g[k].n > 0 && now - g[k].at_ms <= HIDE_MS;
     if (ok) {
-        int64_t t = (int64_t)now - g[k].offset - DELAY_MS;
+        int64_t t = (int64_t)now - (int64_t)llround(g[k].offset) - adaptive_delay_ms(k);
         float fig[3];
         const Sample *latest = NULL;
-        place_on(k, t, fig, NULL, NULL, NULL, NULL, &latest);
+        place_on_raw(k, t, fig, NULL, NULL, NULL, NULL, &latest, NULL, NULL, NULL);
         int n = g[k].n, head = g[k].head;
         const Sample *ring = g[k].ring, *a = NULL, *b = NULL;
         for (int i = 0; i < n; i++) {   // a = the newest with a horse at or before t, b = the next one after it
@@ -675,7 +935,6 @@ int coop_player_horse(int k, CoopHorseLook *look, float pos[3], float rot[4], fl
         }
         if (!b) b = a;
         if (!a) a = b;
-        // no horse in the sample shown now (dismounted and gone, never one), or the two are different horses: none / the newer
         if (!latest || !latest->has_horse || !a) ok = 0;
         else {
             if (strcmp(a->hlook.name, b->hlook.name)) a = b;
@@ -684,12 +943,7 @@ int coop_player_horse(int k, CoopHorseLook *look, float pos[3], float rot[4], fl
             *look = b->hlook;
             for (int c = 0; c < 3; c++) pos[c] = a->hpos[c] + (b->hpos[c] - a->hpos[c]) * u;
             if (g_echo && k == COOP_PLAYERS - 1) pos[0] += g_echo_dx;
-            float d = 0, l = 0;
-            for (int c = 0; c < 4; c++) d += a->hq[c] * b->hq[c];
-            float sb = d < 0 ? -1.0f : 1.0f;
-            for (int c = 0; c < 4; c++) rot[c] = a->hq[c] + (sb * b->hq[c] - a->hq[c]) * u, l += rot[c] * rot[c];
-            l = sqrtf(l);
-            for (int c = 0; c < 4; c++) rot[c] = l > 1e-6f ? rot[c] / l : (c == 3);
+            q_slerp(a->hq, b->hq, u, rot);
             bones_blend(a->hskel, b->hskel, HORSE_BONES, u, skel);
         }
     }
@@ -705,10 +959,10 @@ int coop_player_glider(int k, float pos[3], float rot[4], float skel[GLIDER_BONE
     uint64_t now = plat_now_ms();
     int ok = g[k].n > 0 && now - g[k].at_ms <= HIDE_MS;
     if (ok) {
-        int64_t t = (int64_t)now - g[k].offset - DELAY_MS;
+        int64_t t = (int64_t)now - (int64_t)llround(g[k].offset) - adaptive_delay_ms(k);
         float fig[3];
         const Sample *latest = NULL;
-        place_on(k, t, fig, NULL, NULL, NULL, NULL, &latest);
+        place_on_raw(k, t, fig, NULL, NULL, NULL, NULL, &latest, NULL, NULL, NULL);
         int n = g[k].n, head = g[k].head;
         const Sample *ring = g[k].ring, *a = NULL, *b = NULL;
         for (int i = 0; i < n; i++) {
@@ -726,12 +980,7 @@ int coop_player_glider(int k, float pos[3], float rot[4], float skel[GLIDER_BONE
             u = u < 0 ? 0 : u > 1 ? 1 : u;
             for (int c = 0; c < 3; c++) pos[c] = a->gpos[c] + (b->gpos[c] - a->gpos[c]) * u;
             if (g_echo && k == COOP_PLAYERS - 1) pos[0] += g_echo_dx;
-            float d = 0, l = 0;
-            for (int c = 0; c < 4; c++) d += a->gq[c] * b->gq[c];
-            float sb = d < 0 ? -1.0f : 1.0f;
-            for (int c = 0; c < 4; c++) rot[c] = a->gq[c] + (sb * b->gq[c] - a->gq[c]) * u, l += rot[c] * rot[c];
-            l = sqrtf(l);
-            for (int c = 0; c < 4; c++) rot[c] = l > 1e-6f ? rot[c] / l : (c == 3);
+            q_slerp(a->gq, b->gq, u, rot);
             *nb = b->gnb;
             snprintf(bone, 32, "%s", b->gbone), memcpy(bind, b->gbind, sizeof b->gbind);
             bones_blend(a->gskel, b->gskel, b->gnb, u, skel);

@@ -4848,6 +4848,7 @@ static void death_hold_tick(void) {
 // word is Link's own life and the hit would leave 0 or less, one quarter: his death is decided the moment the life
 // reaches 0 (coop-tests 62), so it must never get there; respawn_tick does the rest.
 int32_t coop_life_step(uint64_t word, int32_t old, int32_t damage) {
+    if (damage > 0 && g_role && word == game_player_life_addr() && coop_cutscene_protected()) return old;   // invulnerable during cutscenes
     int32_t v = old - damage;
     if (v <= 0 && old > 0 && g_role && word == game_player_life_addr()) {   // research (drowning): the reason at a lethal hit
         static int logged;
@@ -5834,6 +5835,9 @@ static int death_is_break(int reason) {
 static uint64_t p2_key(uint64_t a);   // coop_phys2.inc: the placement hash, or the spawn registry's key of a thing made during play
 static int sp_known(uint64_t key);
 static uint64_t sp_actor(uint64_t key);
+static int p2_enabled(void);
+static int p2_following(uint64_t ph);
+static int p2_is_mine_locked(uint64_t ph);
 static void break_noted(uint64_t actor, uint64_t life, int reason) {
     (void)life;
     if (!g_role || !breaks_on() || !death_is_break(reason)) return;   // TASK-102: only a break is sent (PickedUp: TASK-057's items)
@@ -5849,9 +5853,15 @@ static void break_noted(uint64_t actor, uint64_t life, int reason) {
     if (mirror_of(actor) || is_copy(actor)) return;
     if (solo_actor_why(actor, "(break)")) return;   // TASK-169: broken in an active single-player area: this game's own
     plat_mutex_lock(&g_lock);
-    {   // TASK-174: a thing another game owns now (moving under its physics: Recalled, carried, pushed there) breaks only by that game's
-        // word: its copy here broke on what it hit in this game (a Recalled copy driven into terrain), and the break sent back shattered
-        // the real one mid-Recall. Not sent; the owner's break comes as usual.
+    {   // TASK-174: a thing another game owns now (Physics v2 follower or v1 g_own) breaks only by its owner's word
+        if (p2_enabled() && p2_following(ph) && !p2_is_mine_locked(ph)) {
+            char nm[48] = "";
+            actor_name(actor, nm);
+            rt_log("coop: breaks: %s (%016llx) broke here while followed under p2 (reason %d): not sent, owner decides", nm,
+                   (unsigned long long)ph, reason);
+            plat_mutex_unlock(&g_lock);
+            return;
+        }
         uint64_t uk = runtime ? ph : unit_key_ph(ph);
         double t = now_s();
         for (int k = 0; k < OWN_MAX; k++)
@@ -7542,6 +7552,8 @@ static void coop_tick_body(Cpu *c) {
         if (t - first >= (at && *at ? atof(at) : 20.0)) sets_done = 1, game_flags_test_sets();
     }
     ST_PART(STP_PROGRESS, coop_progress_tick(c));
+    coop_cutscene_tick(c, my_id(), world_ref(), g_role == 1 ? 1 + relay_count() : g_net_players);
+    map_tick();   // always send our map name (B lines), including under Physics v2
     test_event_tick(c, t);
     enemy_test_tick(t);   // TASK-022 switches
     kill_self_tick(t);   // TASK-034 switch
@@ -8667,6 +8679,8 @@ static void host_joined(int id) {   // the relay's threads
 
 static void host_left(int id, int alive) {
     map_forget(id);
+    coop_trg_player_left(id);
+    coop_cutscene_player_left(id);
     if (!alive) coop_target_off();
 }
 
@@ -8719,7 +8733,7 @@ static void ref_line(const char *line) {
     if (became) g_ref_bm_count = bm, g_ref_gen = gen, g_ref_bm_skip = pending, g_rest_req.on = 0;
     g_ref_id = ref;
     plat_mutex_unlock(&g_lock);
-    if (became || lost) coop_weather_role(became), coop_progress_ref(became);   // TASK-119: pins settled by the reference
+    if (became || lost) coop_weather_role(became), coop_progress_ref(became), coop_travelers_reset(), coop_battery_reset();   // TASK-119: pins settled by the reference
     if (ref == me) g_weather_all = 1;   // a join or a leave (or we just took over): our whole weather to everyone
     if (became)
         rt_log("coop: this game is the world reference now (player %d): the others follow its clock, weather and Blood Moons "
@@ -8755,6 +8769,8 @@ static void host_line(int id, char *line, size_t len) {
     else if (c == 'g') glue_line(line);   // PROP-011
     else if (c == 'v') dev2_line(line);   // devices on/off by key
     else if (c == 'T') trg_line(line);   // TASK-175: shared triggers (a hosting game: the relay hands them here)
+    else if (c == 'e') coop_cutscene_line(line);
+    else if (c == 'k') coop_battery_line(line, my_id(), world_ref());
     else if (c == 'V') devices_line(line);
     else if (c == 'B') map_line(line);   // only its own map (the relay drops the others)
     else if (c == 'f') field_line(line);   // only its own ground
@@ -8815,6 +8831,8 @@ static void host_send_thread(void *arg) {
         relay_broadcast(buf, flux_lines(buf, sizeof buf - 1, t), -1);   // TASK-045: enemies' things
         relay_broadcast(buf, coop_player_lines(buf, sizeof buf - 1, 0), -1);   // the host is player 0
         relay_broadcast(buf, coop_progress_lines(buf, sizeof buf - 1), -1);    // a snapshot after a join, then changes
+        relay_broadcast(buf, coop_cutscene_lines(buf, sizeof buf - 1), -1);
+        relay_broadcast(buf, coop_battery_lines(buf, sizeof buf - 1, 0, 1), -1);
         relay_broadcast_objects(buf, objects_take_lines(buf, sizeof buf - 1), -1);     // objects the host holds, and its map
         relay_broadcast(buf, p2_take_lines(buf, sizeof buf - 1), -1);   // PROP-008 S1
         double left = t + COOP_PHYS_MS / 1000.0 - now_s();   // PROP-005: every line ~60 a second (Saito: smoother, more traffic)
@@ -8839,6 +8857,8 @@ static void guest_line(char *line) {
     else if (line[0] == 'g') glue_line(line);   // PROP-011
     else if (line[0] == 'v') dev2_line(line);   // devices on/off by key
     else if (line[0] == 'T') trg_line(line);   // TASK-175: shared triggers
+    else if (line[0] == 'e') coop_cutscene_line(line);
+    else if (line[0] == 'k') coop_battery_line(line, my_id(), world_ref());
     else if (line[0] == 'V') devices_line(line);
     else if (line[0] == 'B') map_line(line);
     else if (line[0] == 'D') dead_line(line);
@@ -9043,8 +9063,10 @@ static void net_thread(void *arg) {
                     g_dead_replay = -1;
                 }
                 plat_mutex_unlock(&g_lock);
-                if (heard && g_breaks_replay) g_breaks_replay = 0, n += breaks_list_lines(out + n, sizeof out / 2 - n);   // TASK-058: once per join
+                if (heard && g_breaks_replay && n < sizeof out / 2) g_breaks_replay = 0, n += breaks_list_lines(out + n, sizeof out / 2 - n);   // TASK-058: once per join
                 n += coop_progress_lines(out + n, sizeof out - n - 1);
+                n += coop_cutscene_lines(out + n, sizeof out - n - 1);
+                n += coop_battery_lines(out + n, sizeof out - n - 1, my_id(), world_ref());
                 n += objects_take_lines(out + n, sizeof out - n - 1);
                 n += p2_take_lines(out + n, sizeof out - n - 1);   // PROP-008 S1
                 n += breaks_take_lines(out + n, sizeof out - n - 1);   // TASK-058

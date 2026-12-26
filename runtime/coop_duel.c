@@ -43,7 +43,7 @@ void coop_duel_tick(int my_id) {
         on = e && !strcmp(e, "1");
         if (on) rt_log("coop: duels on (TOTK_COOP_DUEL=1): other players' strikes hit this Link");
     }
-    if (!on) return;
+    if (!on || coop_cutscene_protected()) return;
     static struct { char name[COOP_NAME], anim[64]; float frame; uint64_t began; int hit, quarters; float reach; } sw[COOP_PLAYERS];
     static uint64_t refill_at, next;
     uint64_t now = plat_now_ms();

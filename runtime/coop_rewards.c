@@ -82,7 +82,7 @@ int coop_progress_quest_state(uint32_t quest);      // 1 its Step_ is Complete h
 typedef struct {
     uint32_t quest, rid;   // rid: the record (the finisher's id; 0 the static list or a line from before TASK-123)
     char src, kind;   // src e (recorded) / t (the static list); kind i / r / p / - (paid nothing)
-    char name[48];
+    char name[64];
     int n;
     uint8_t state;    // 0 to check, 1 paid, 2 skipped, 3 held (the pouch had no room)
     uint8_t waits;    // TASK-128: held because its quest is not Complete here yet (said once in the log)
@@ -105,7 +105,7 @@ static struct {
     uint64_t ev;      // the current event (0 none)
     int gen;          // events seen; a recorded add belongs to the event of its generation
     int32_t pts_at;   // HorseInnMemberPoint when the event began
-    struct { int gen; char kind; char name[48]; int n; int cat, own_only; } rec[REC_MAX];   // cat: pouch category (TASK-135)
+    struct { int gen; char kind; char name[64]; int n; int cat, own_only; } rec[REC_MAX];   // cat: pouch category (TASK-135)
     int nrec;
     struct { uint32_t quest; int gen, took; } comp[COMP_MAX];   // quests this event moved to Complete (took 1) or tried to (0)
     int ncomp;
@@ -180,17 +180,17 @@ static const char *not_sent(char kind, const char *name) {
 static void ledger_load(void) {
     FILE *f = fopen(R.path, "r");
     if (!f) return;
-    char l[256], src, kind, name[48];
+    char l[256], src, kind, name[64];
     unsigned q, rid, me;
     int n, recs = 0;
     while (fgets(l, sizeof l, f)) {
         int i;
         rid = 0;   // lines from before TASK-123 have none
-        if (sscanf(l, "rec %x %c %c %47s %d %x", &q, &src, &kind, name, &n, &rid) >= 5) {
+        if (sscanf(l, "rec %x %c %c %63s %d %x", &q, &src, &kind, name, &n, &rid) >= 5) {
             if (add_known(q, src, rid, kind, name, n) >= 0) recs++;
-        } else if (sscanf(l, "paid %x %c %c %47s %x", &q, &src, &kind, name, &rid) >= 4 && (i = find_known(q, src, rid, kind, name)) >= 0)
+        } else if (sscanf(l, "paid %x %c %c %63s %x", &q, &src, &kind, name, &rid) >= 4 && (i = find_known(q, src, rid, kind, name)) >= 0)
             R.known[i].state = 1;
-        else if (sscanf(l, "skip %x %c %c %47s %x", &q, &src, &kind, name, &rid) >= 4 && (i = find_known(q, src, rid, kind, name)) >= 0)
+        else if (sscanf(l, "skip %x %c %c %63s %x", &q, &src, &kind, name, &rid) >= 4 && (i = find_known(q, src, rid, kind, name)) >= 0)
             R.known[i].state = 2;
         else if (sscanf(l, "me %x", &me) == 1 && me) R.me = me;
         else if (sscanf(l, "world %x", &me) == 1) R.world = me;   // TASK-128 (the last one counts)
@@ -375,9 +375,9 @@ void coop_rewards_other(uint32_t quest) {
 // A "q" line from another player (kept before this game is synced too; paid once it is)
 void coop_rewards_line(const char *line) {
     unsigned q, rid = 0;   // a line from before TASK-123 has no record id
-    char src, kind, name[48];
+    char src, kind, name[64];
     int n;
-    if (!R.on || sscanf(line, "q %x %c %c %47s %d %x", &q, &src, &kind, name, &n, &rid) < 5 || (src != 'e' && src != 't' && src != 'a')) return;
+    if (!R.on || sscanf(line, "q %x %c %c %63s %d %x", &q, &src, &kind, name, &n, &rid) < 5 || (src != 'e' && src != 't' && src != 'a')) return;
     if (src == 't') rid = 0;   // the static list is one record, whoever sends it
     plat_mutex_lock(&rl);
     if (find_known(q, src, rid, kind, name) < 0 && add_known(q, src, rid, kind, name, n) >= 0)
@@ -427,19 +427,20 @@ size_t coop_rewards_lines(char *out, size_t cap, int ready, const uint32_t *done
     size_t n = 0;
     plat_mutex_lock(&rl);
     if (R.send_all && ready && !R.all) {
-        size_t c = (size_t)(R.nknown + ndone * 4 + 4) * 80;
+        size_t c = (size_t)(R.nknown + ndone * 4 + 4) * 112;
         R.all = malloc(c), R.nall = 0, R.sent_all = 0;
         int recs = 0, fall = 0;
         for (int i = 0; R.all && i < R.nknown; i++) {
             const Rew *r = &R.known[i];
             if (r->kind != '-' && not_sent(r->kind, r->name)) continue;   // TASK-123: another path's (a line from before it)
             if (R.server && (r->src == 't' || r->rid != R.me)) continue;   // TASK-128: the server has the others' lines
+            if (R.nall + 112 >= c) break;
             R.nall += (size_t)snprintf(R.all + R.nall, c - R.nall, "q %08x %c %c %s %d %08x\n", r->quest, r->src, r->kind, r->name, r->n,
                                        r->rid), recs++;
         }
         for (int d = 0; R.all && d < ndone; d++) {
             if (has_record(done[d])) continue;
-            for (size_t k = 0; k < sizeof kQuestRewards / sizeof kQuestRewards[0] && R.nall + 80 < c; k++)
+            for (size_t k = 0; k < sizeof kQuestRewards / sizeof kQuestRewards[0] && R.nall + 112 < c; k++)
                 if (kQuestRewards[k].quest == done[d] && !not_sent(kQuestRewards[k].kind, kQuestRewards[k].name))
                     R.nall += (size_t)snprintf(R.all + R.nall, c - R.nall, "q %08x t %c %s %d 00000000\n", done[d], kQuestRewards[k].kind,
                                                kQuestRewards[k].name, kQuestRewards[k].n), fall++;
@@ -652,7 +653,7 @@ static int minigame_prizes_tick(Cpu *c) {   // 1: something was given (the calle
 // as the player could not have picked it up either.
 #define ORE_Q 64
 #define ORE_GAP_MS 700
-static struct { char name[48]; int n; unsigned long long from; } g_ore[ORE_Q];
+static struct { char name[64]; int n; unsigned long long from; } g_ore[ORE_Q];
 static int g_nore;
 static uint64_t g_ore_next;
 void coop_rewards_ore(const char *item, int n, unsigned long long from) {   // network threads
@@ -667,7 +668,7 @@ static void ore_tick(Cpu *c) {
     if (now < g_ore_next) return;
     plat_mutex_lock(&rl);
     int have = g_nore > 0;
-    char name[48] = "";
+    char name[64] = "";
     int n = 0;
     unsigned long long from = 0;
     if (have) {
@@ -696,30 +697,39 @@ static void pend_poll(uint64_t now) {   // under rl
     for (int i = 0; i < R.nknown; i++) {
         Rew *k = &R.known[i];
         if (!k->pend) continue;
-        if (commits != k->commits) {
-            k->pend = 0;
-            note("paid %08x %c %c %s %08x", k->quest, k->src, k->kind, k->name, k->rid);
-        } else if (loads != k->loads) {
+        if (loads != k->loads) {
             k->pend = 0, k->state = 0, k->retry_at = now + RELOAD_PAY_MS;
             rt_log("coop: quest rewards: quest %08x %s x%d: a save loaded before the game saved it: paid again after the load (TASK-173)",
                    k->quest, k->name, k->n);
+        } else if (commits != k->commits) {
+            k->pend = 0;
+            note("paid %08x %c %c %s %08x", k->quest, k->src, k->kind, k->name, k->rid);
         }
     }
 }
-uint32_t coop_rewards_world_id(void) { return R.world; }   // TASK-173: coop_progress.c's counts are kept per world
+uint32_t coop_rewards_world_id(void) {
+    plat_mutex_lock(&rl);
+    uint32_t w = R.world;
+    plat_mutex_unlock(&rl);
+    return w;
+}   // TASK-173: coop_progress.c's counts are kept per world
 
 void coop_rewards_tick(Cpu *c, int synced) {
     if (!R.on) return;
+    uint64_t now0 = plat_now_ms();
     plat_mutex_lock(&rl);
-    pend_poll(plat_now_ms());
+    event_check();
+    pend_poll(now0);
+    int ev_active = R.ev != 0;
+    int can_pay = synced && !ev_active && now0 >= R.next_pay;
     plat_mutex_unlock(&rl);
-    if (synced && !R.ev && plat_now_ms() >= R.next_pay && minigame_prizes_tick(c)) {   // TASK-136
+    if (can_pay && minigame_prizes_tick(c)) {   // TASK-136
         plat_mutex_lock(&rl);
         R.next_pay = plat_now_ms() + PAY_GAP_MS;   // TASK-135: a give here and a "q" line's are spaced like two lines
         plat_mutex_unlock(&rl);
         return;
     }
-    if (synced && !R.ev) ore_tick(c);   // TASK-137 (its own ORE_GAP_MS spacing)
+    if (synced && !ev_active) ore_tick(c);   // TASK-137 (its own ORE_GAP_MS spacing)
     plat_mutex_lock(&rl);
     event_check();
     uint64_t now = plat_now_ms();

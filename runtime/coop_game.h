@@ -51,6 +51,7 @@ int game_flags_since(uint64_t *cursor, GameFlagChange *out, int max);
 const char *game_flag_item(uint32_t hash);
 uint32_t game_flag_hash(const char *name);                  // a flag's or an enum value's name hashed as the game does
 int game_enum_get(uint32_t hash, uint32_t *value);
+int game_enum_array_get(uint32_t hash, int i, uint32_t *value); // element i of an enum array flag (e.g. ColorVariation)
 int game_int_array_get(uint32_t hash, int i, int32_t *value);   // element i of an int array flag
 int game_str_array_get(uint32_t hash, int i, char out[64]);       // element i of a String64 array flag
 int game_flag_set(uint32_t hash, int value);
@@ -97,7 +98,61 @@ uint64_t game_player_life_addr(void);                     // where that life wor
 int game_resident_actors(char out[][48], int max);         // names of the resident actors (anim_probe.c)
 int game_player_equip(char out[5][64]);                    // game_gear.c (PROP-010): weapon, shield, bow, their fused objects, by actor name
 int game_player_armor(char out[3][48]);                   // what Link wears now: head, upper, lower (1.4.3)
+int game_player_armor_dye(uint32_t dye[3]);               // ColorVariation enum hash for head, upper, lower (0 = default)
+int game_player_parasail_pattern(uint32_t *pattern);      // PlayerStatus.ParasailPattern enum hash (1.4.3)
 int game_player_quat(float q[4]);                         // Link's whole rotation, a unit quaternion (x, y, z, w)
+
+// ---- Cutscene sync & skip vote (coop_cutscene.c)
+void coop_cutscene_init(int my_id);
+void coop_cutscene_reset(void);
+void coop_cutscene_player_left(int id);
+void coop_cutscene_tick(Cpu *c, int my_id, int is_ref, int player_count);
+size_t coop_cutscene_lines(char *out, size_t cap);
+void coop_cutscene_line(const char *line);
+int coop_cutscene_protected(void);          // 1 while local Link is in an active cutscene (invulnerable to enemies/duels)
+int coop_cutscene_peer_in_event(int id);    // 1 while remote peer id is in an active cutscene (enemies de-aggro)
+int coop_cutscene_pending_or_active(void);  // 1 while cutscene sync is active/pending (gates progress_busy)
+typedef struct {
+    int active;            // 1 local player is in a shared cutscene with >= 2 participants
+    int votes;             // number of skip votes cast for this cutscene
+    int participants;      // number of players in this cutscene
+    int local_voted;       // 1 if local player voted to skip
+    int skip_policy;       // 0 vote, 1 host, 2 anyone
+    int is_ref;            // 1 if local player is host/ref
+    int remote_active;     // 1 if a remote peer is in a shared cutscene while local is not
+    int remote_pid;        // peer id in that remote shared cutscene
+    char flow[64];         // active or remote shared cutscene flow name
+} CoopCutsceneHud;
+int coop_cutscene_hud_state(CoopCutsceneHud *out);
+
+// ---- Physics v2 pose/carrier/Ultrahand helpers (coop_phys2.inc, in coop.c)
+int coop_p2_pose_get(uint64_t key, float p[3], float q[4], float v[3]);
+uint64_t coop_p2_carrier_near(const float feet[3], float cp[3], float cq[4]);
+uint64_t coop_p2_local_uh_key(void);
+
+// ---- Extended battery & peer appearance state (coop_peer.inc, coop_player.c)
+typedef struct {
+    float amount;      // EnergyGaugeMgr +0x54 (current charge)
+    float capacity;    // resolved capacity (max cells)
+    float extra;       // EnergyGaugeMgr +0x58 (yellow Zonai Charge overcharge)
+    float inf_timer;   // EnergyGaugeMgr +0x70 (Large Zonai Charge buff seconds)
+    uint32_t flags;    // bit 0: lockout (+0x50 & 1), bit 1: infinite (+0xe8 & 8), bit 2: draining (+0xd4 > 0)
+} CoopBatteryState;
+int coop_battery_own_ext(CoopBatteryState *out);
+void coop_battery_set_remote_ext(int k, const CoopBatteryState *st);
+size_t coop_battery_lines(char *out, size_t cap, int my_id, int is_ref);
+void coop_battery_line(const char *line, int my_id, int is_ref);
+void coop_battery_reset(void);
+
+typedef struct {
+    uint32_t dye[3];          // ColorVariation enum hash for head, upper, lower
+    uint32_t parasail_pattern; // PlayerStatus.ParasailPattern enum hash
+    uint64_t uh_key;          // active Ultrahand grabbed physics key (0 none)
+    uint64_t carrier_key;     // active moving carrier physics key (0 none)
+    CoopBatteryState batt;    // full battery state
+    float feet[3];            // current interpolated world feet
+} CoopPeerExt;
+int coop_player_ext(int k, CoopPeerExt *out);
 int gfx_occlusion(const float (*pts)[3], int n, float *visible);   // the overlay's world points for the next depth
                                                            // test; visible gets the last results by index: 1 seen, 0
                                                            // behind the scene, -1 unknown (vk_occl.c)

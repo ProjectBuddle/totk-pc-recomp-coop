@@ -38,6 +38,59 @@ static inline int coop_poll1(coop_sock s, int timeout_ms) {   // > 0: readable (
 static inline coop_ssize coop_send(coop_sock s, const char *b, size_t n) { return send(s, b, n > 0x40000000 ? 0x40000000 : (int)n, 0); }
 static inline coop_ssize coop_recv(coop_sock s, char *b, size_t n) { return recv(s, b, n > 0x40000000 ? 0x40000000 : (int)n, 0); }
 static inline void coop_sockopt_int(coop_sock s, int level, int name, int v) { setsockopt(s, level, name, (const char *)&v, sizeof v); }
+static inline void coop_sock_tune(coop_sock s, int snd_timeout_ms) {
+    coop_sockopt_int(s, IPPROTO_TCP, TCP_NODELAY, 1);
+    coop_sockopt_int(s, SOL_SOCKET, SO_KEEPALIVE, 1);
+    if (snd_timeout_ms > 0) {
+        DWORD tv = (DWORD)snd_timeout_ms;
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof tv);
+    }
+}
+// Instant poll wakeup via loopback TCP socketpair (keeps main socket blocking, needs only ws2_32).
+typedef struct { coop_sock r, w; volatile LONG pending; } coop_wake_t;
+static inline void coop_wake_init(coop_wake_t *wk) {
+    wk->r = COOP_SOCK_BAD; wk->w = COOP_SOCK_BAD; wk->pending = 0;
+    coop_sock ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (!coop_sock_ok(ls)) return;
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = 0, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int alen = sizeof sa;
+    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 1) ||
+        getsockname(ls, (struct sockaddr *)&sa, &alen)) { closesocket(ls); return; }
+    coop_sock w = socket(AF_INET, SOCK_STREAM, 0);
+    if (!coop_sock_ok(w)) { closesocket(ls); return; }
+    if (connect(w, (struct sockaddr *)&sa, sizeof sa)) { closesocket(w); closesocket(ls); return; }
+    coop_sock r = accept(ls, NULL, NULL);
+    closesocket(ls);
+    if (!coop_sock_ok(r)) { closesocket(w); return; }
+    u_long nb = 1;
+    ioctlsocket(r, FIONBIO, &nb);
+    ioctlsocket(w, FIONBIO, &nb);
+    coop_sockopt_int(w, IPPROTO_TCP, TCP_NODELAY, 1);
+    wk->r = r; wk->w = w;
+}
+static inline void coop_wake_signal(coop_wake_t *wk) {
+    if (!coop_sock_ok(wk->w)) return;
+    if (InterlockedExchange(&wk->pending, 1) == 0) { char b = 1; (void)send(wk->w, &b, 1, 0); }
+}
+static inline void coop_wake_drain(coop_wake_t *wk) {
+    if (!coop_sock_ok(wk->r)) return;
+    char buf[64];
+    while (recv(wk->r, buf, sizeof buf, 0) > 0) {}
+    InterlockedExchange(&wk->pending, 0);
+}
+static inline void coop_wake_close(coop_wake_t *wk) {
+    if (coop_sock_ok(wk->r)) closesocket(wk->r);
+    if (coop_sock_ok(wk->w)) closesocket(wk->w);
+    wk->r = COOP_SOCK_BAD; wk->w = COOP_SOCK_BAD; wk->pending = 0;
+}
+// Returns: 1 if fd is readable/closed, 0 if woken by wake or timed out, <0 on error.
+static inline int coop_poll_wake(coop_sock s, coop_wake_t *wk, int timeout_ms) {
+    if (!wk || !coop_sock_ok(wk->r)) return coop_poll1(s, timeout_ms < 5 ? timeout_ms : 5);
+    WSAPOLLFD p[2] = {{.fd = s, .events = POLLRDNORM}, {.fd = wk->r, .events = POLLRDNORM}};
+    int r = WSAPoll(p, 2, timeout_ms);
+    if (r > 0 && (p[1].revents & (POLLRDNORM | POLLHUP | POLLERR))) coop_wake_drain(wk);
+    return (r > 0 && (p[0].revents & (POLLRDNORM | POLLHUP | POLLERR))) ? 1 : 0;
+}
 // Winsock needs WSAStartup once per process before the first socket; safe to call again (each call counts, never cleaned up:
 // the process ends with the sockets)
 static inline int coop_net_init(void) {
@@ -97,6 +150,7 @@ static inline int coop_random(void *out, size_t n) {   // 1 on success (bcrypt: 
 
 #else   // POSIX
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -105,6 +159,7 @@ static inline int coop_random(void *out, size_t n) {   // 1 on success (bcrypt: 
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 typedef int coop_sock;
@@ -121,6 +176,52 @@ static inline int coop_poll1(coop_sock s, int timeout_ms) {
 static inline coop_ssize coop_send(coop_sock s, const char *b, size_t n) { return send(s, b, n, MSG_NOSIGNAL); }
 static inline coop_ssize coop_recv(coop_sock s, char *b, size_t n) { return recv(s, b, n, 0); }
 static inline void coop_sockopt_int(coop_sock s, int level, int name, int v) { setsockopt(s, level, name, &v, sizeof v); }
+static inline void coop_sock_tune(coop_sock s, int snd_timeout_ms) {
+    coop_sockopt_int(s, IPPROTO_TCP, TCP_NODELAY, 1);
+    coop_sockopt_int(s, SOL_SOCKET, SO_KEEPALIVE, 1);
+    if (snd_timeout_ms > 0) {
+        struct timeval tv = {.tv_sec = snd_timeout_ms / 1000, .tv_usec = (snd_timeout_ms % 1000) * 1000};
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
+}
+typedef struct { int r, w; int pending; } coop_wake_t;
+static inline void coop_wake_init(coop_wake_t *wk) {
+    wk->r = -1; wk->w = -1; wk->pending = 0;
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(fds[i], F_GETFL, 0);
+        if (fl >= 0) fcntl(fds[i], F_SETFL, fl | O_NONBLOCK);
+        fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+    }
+    wk->r = fds[0]; wk->w = fds[1];
+}
+static inline void coop_wake_signal(coop_wake_t *wk) {
+    if (wk->w < 0) return;
+    if (__atomic_exchange_n(&wk->pending, 1, __ATOMIC_ACQ_REL) == 0) {
+        char b = 1;
+        ssize_t r = write(wk->w, &b, 1);
+        (void)r;
+    }
+}
+static inline void coop_wake_drain(coop_wake_t *wk) {
+    if (wk->r < 0) return;
+    char buf[64];
+    while (read(wk->r, buf, sizeof buf) > 0) {}
+    __atomic_store_n(&wk->pending, 0, __ATOMIC_RELEASE);
+}
+static inline void coop_wake_close(coop_wake_t *wk) {
+    if (wk->r >= 0) close(wk->r);
+    if (wk->w >= 0) close(wk->w);
+    wk->r = -1; wk->w = -1; wk->pending = 0;
+}
+static inline int coop_poll_wake(coop_sock s, coop_wake_t *wk, int timeout_ms) {
+    if (!wk || wk->r < 0) return coop_poll1(s, timeout_ms < 5 ? timeout_ms : 5);
+    struct pollfd p[2] = {{.fd = s, .events = POLLIN}, {.fd = wk->r, .events = POLLIN}};
+    int r = poll(p, 2, timeout_ms);
+    if (r > 0 && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) coop_wake_drain(wk);
+    return (r > 0 && (p[0].revents & (POLLIN | POLLHUP | POLLERR))) ? 1 : 0;
+}
 static inline int coop_net_init(void) { return 1; }
 
 typedef pthread_mutex_t coop_mutex;
@@ -184,7 +285,7 @@ static inline coop_sock coop_listen_tcp(int port, int loopback_only) {
 #endif
     struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
                              .sin_addr.s_addr = htonl(loopback_only ? INADDR_LOOPBACK : INADDR_ANY)};
-    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 4)) {
+    if (bind(ls, (struct sockaddr *)&sa, sizeof sa) || listen(ls, 16)) {
         coop_sock_close(ls);
         return COOP_SOCK_BAD;
     }
@@ -195,6 +296,7 @@ static inline coop_sock coop_listen_tcp(int port, int loopback_only) {
 // now (try again later). *bad = 1 when addr can never work (not an address and no such name), 0 otherwise.
 static inline coop_sock coop_connect_tcp(const char *addr, int port, int *bad) {
     *bad = 0;
+    if (!coop_net_init()) return COOP_SOCK_BAD;
     struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
     if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1) {   // a name (TASK-150: players may use a dynamic-DNS name)
         struct addrinfo hints = {.ai_family = AF_INET, .ai_socktype = SOCK_STREAM}, *res = NULL;
@@ -212,6 +314,7 @@ static inline coop_sock coop_connect_tcp(const char *addr, int port, int *bad) {
         coop_sock_close(fd);
         return COOP_SOCK_BAD;
     }
+    coop_sock_tune(fd, 5000);
     return fd;
 }
 

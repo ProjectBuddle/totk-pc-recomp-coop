@@ -157,6 +157,16 @@ static DrgVal g_drg_mine[DRG_MAX], g_drg_ref[DRG_MAX];
 static int g_drg_ref_new;
 static uint32_t g_trv_written, g_drg_written;   // counts for the log
 
+static void coop_travelers_reset(void) {
+    plat_mutex_lock(&g_trv_lock);
+    memset(g_trv_ref, 0, sizeof g_trv_ref);
+    memset(g_drg_ref, 0, sizeof g_drg_ref);
+    g_trv_ref_set = 0;
+    g_trv_ref_new = 0;
+    g_drg_ref_new = 0;
+    plat_mutex_unlock(&g_trv_lock);
+}
+
 static int trv_stepped_here(uint16_t f, uint64_t rec) {   // the game walks it itself (no actor, none being made, 0x893ff0's test)
     int32_t id = 0;
     return !(f & (1u | 8u | 0x10u | 0x200u | 0x400u)) && rd(rec + 0x10, &id, 4) && id == -1;
@@ -229,9 +239,9 @@ void coop_travelers_frame(Cpu *c, uint64_t m) {
         moved++;
     }
     c->v[0] = v0;
-    g_trv_written += (uint32_t)moved;
+    uint32_t tw = __atomic_add_fetch(&g_trv_written, (uint32_t)moved, __ATOMIC_RELAXED);
     static uint64_t said_at;
-    if (moved && now - said_at >= 60000) said_at = now, rt_log("coop: travelers: %d placed as the world reference has them (%u so far)", moved, g_trv_written);
+    if (moved && now - said_at >= 60000) said_at = now, rt_log("coop: travelers: %d placed as the world reference has them (%u so far)", moved, tw);
 }
 
 static void coop_dragons_pass(Cpu *c, uint64_t m);
@@ -297,7 +307,7 @@ static void coop_dragons_pass(Cpu *c, uint64_t m) {
                 float ex = on_pos[0] - ref[k].pose[3], ey = on_pos[1] - ref[k].pose[7], ez = on_pos[2] - ref[k].pose[11];
                 if (ex * ex + ey * ey + ez * ez < 1.0f) wr(S + 0x24, on_pos, 12), wr(S, on_rot, 36);
             }
-            g_drg_written++;
+            __atomic_add_fetch(&g_drg_written, 1, __ATOMIC_RELAXED);
             rt_log("coop: dragons: %08x moved %.0f m to where the world reference has it (%.0f %.0f %.0f)", mine[i].key, sqrtf(dx * dx + dy * dy + dz * dz),
                    ref[k].pose[3], ref[k].pose[7], ref[k].pose[11]);
             break;

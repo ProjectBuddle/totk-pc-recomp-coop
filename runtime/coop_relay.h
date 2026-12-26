@@ -21,7 +21,10 @@
 // handing an old world's rewards to a reset one. 9 (TASK-171): staying breaks carry their key's reset type ("b <ph> <r> p
 // <type>") and "b r <ph>" forgets one; at a Blood Moon every game and the server forget the ones the game brings back (ore
 // deposits). A version-8 game would keep breaking the respawned deposits again and send them back untyped.
-#define COOP_PROTO 9
+// 10: seamless co-op overhaul — cutscene sync/skip votes ("e"), shared battery pool & power authority ("k"),
+// relay-cached active triggers ("T"), carrier-relative & velocity-interpolated motion ("P"), velocity + grab tie-break
+// on physics v2 ("y"), armor dye + paraglider fabric on look ("W"), and host-mode world ID ("~world").
+#define COOP_PROTO 10
 #define COOP_PROTO_LINE "~proto "   // a joining game's first line: "~proto <COOP_PROTO>"
 #define COOP_SAVE_LINE "~save "     // an older guest's save-id line (TASK-086), skipped
 #define COOP_WORLD_LINE "~world "   // TASK-128: a server's world id (8 hex digits) to a joining game, before its catch-up

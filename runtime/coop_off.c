@@ -82,5 +82,6 @@ int coop_menu_overlay_begin(void) { return 0; }      // no name tags, no respawn
 void coop_menu_overlay_draw(uint32_t width, uint32_t height, float scale, const char **shot) {
     (void)width, (void)height, (void)scale, (void)shot;
 }
+void coop_cutscene_input_filter(uint64_t *buttons) { (void)buttons; }
 const char *coop_ui_text(const char *lang, UiTextId id) { (void)lang, (void)id; return NULL; }   // ui_text.c
 #endif

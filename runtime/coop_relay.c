@@ -17,6 +17,7 @@
 
 #include "coop_net.h"   // TASK-150: sockets, locks, threads on Linux and Windows
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,19 +38,21 @@
 
 enum {
     MAX_CONNS = 8,          // array size; relay_init's max_conns (3 or 4) is the limit
-    OUTBOX = 1 << 20,       // what may wait for one player (TASK-118: 1 MiB, a whole catch-up of ~300 KB in one go; was 256 KiB)
+    OUTBOX = 4 << 20,       // 4 MiB per player: holds full catch-up + live bursts without dropping G!
+    OUTBOX_VOLATILE = 2 << 20, // volatile P/y lines shed past 2 MiB so reliable lines never drop
     IN_BUF = 65536, LINE_MAX_ = 8192,
 };
 #define MAP_KNOWN_S 10.0    // a player's map is taken as known this long after its last B line (coop.c's MAP_KNOWN_S)
-#define ROUTED "PWGAMOSUQRVNBDJEFLTibyzwgvfq"   // the line types passed on (the host's list in rc1 317e977; q: TASK-121)
-#define OBJECT_LINES "OURBJi"                  // of those, the ones that go only to players in the line's map
+#define ROUTED "PWGAMOSUQRVNBDJEFLTibyzwgvfqek" // the line types passed on (e: cutscenes, k: battery pool)
+#define OBJECT_LINES "OURBJi"                   // of those, the ones that go only to players in the line's map
 
 typedef struct {
     coop_sock fd;
     int id;
-    volatile int live;
-    volatile int kick;      // TASK-150: kick_all; its thread ends at the next 10 ms poll (Winsock's shutdown need not wake a poll)
+    int live;               // atomic: 1 while slot is owned by a live connection
+    volatile int kick;      // kick_all; wakes immediately via wake
     coop_mutex lk;
+    coop_wake_t wake;       // instant poll wakeup when put() enqueues data or kick_all() fires
     char *out;
     size_t nout;
     unsigned dropped;
@@ -79,8 +82,11 @@ static long long g_started;
 // and rest number its C lines carried (what a new reference carries on from), and the join order counter
 static int g_ref = -1, g_ref_host;
 static int g_ref_bm, g_ref_gen;
+static int g_accept_pause;   // atomic: 1 during world_replace() reset/rollback so joiners wait cleanly
+static uint32_t g_host_world_id;   // host-mode session world ID so rewards/counts stay isolated
 static void cache_blood_moon(int count);   // TASK-118
 static int cache_init(int on);
+static uint32_t new_world_id(void);
 static unsigned long long g_seq;
 
 static void event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -100,8 +106,7 @@ static void event(const char *fmt, ...) {
 
 static double mono_s(void) { return coop_mono_s(); }
 
-static int send_text(coop_sock fd, const char *s) {
-    size_t n = strlen(s);
+static int send_bytes(coop_sock fd, const char *s, size_t n) {
     while (n) {
         coop_ssize k = coop_send(fd, s, n);
         if (k <= 0) return 0;
@@ -109,6 +114,8 @@ static int send_text(coop_sock fd, const char *s) {
     }
     return 1;
 }
+
+static int send_text(coop_sock fd, const char *s) { return send_bytes(fd, s, strlen(s)); }
 
 static int spawn(void (*fn)(void *), void *arg, const char *name) {
     if (g_h.spawn) return g_h.spawn(fn, arg, name);
@@ -118,6 +125,7 @@ static int spawn(void (*fn)(void *), void *arg, const char *name) {
 int relay_init(const RelayHooks *hooks, int first_id, int max_conns, int hit_max, int map_send_all, int ref) {
     g_h = *hooks;
     g_ref_host = ref == RELAY_HOST_REF, g_ref = g_ref_host ? 0 : -1, g_ref_bm = g_ref_gen = 0;
+    if (g_ref_host && !g_host_world_id) g_host_world_id = new_world_id();
     if (!cache_init(!g_ref_host)) return 0;   // TASK-118: a server keeps the catch-up
     g_first_id = first_id, g_max = max_conns < 1 ? 1 : max_conns > MAX_CONNS ? MAX_CONNS : max_conns;
     g_hit_max = hit_max, g_send_all = map_send_all;
@@ -125,6 +133,7 @@ int relay_init(const RelayHooks *hooks, int first_id, int max_conns, int hit_max
     for (int i = 0; i < g_max; i++)
         if (!g_conn[i].out) {
             coop_mutex_init(&g_conn[i].lk);
+            coop_wake_init(&g_conn[i].wake);
             if (!(g_conn[i].out = malloc(OUTBOX))) return 0;
         }
     return 1;
@@ -139,34 +148,54 @@ int relay_ref(void) {
     return r;
 }
 
+static inline int conn_live(const Conn *c) { return __atomic_load_n(&c->live, __ATOMIC_ACQUIRE) != 0; }
+
 int relay_live(int id) {
     for (int i = 0; i < g_max; i++)
-        if (g_conn[i].live && g_conn[i].id == id) return 1;
+        if (conn_live(&g_conn[i]) && g_conn[i].id == id) return 1;
     return 0;
 }
 
 int relay_count(void) {
     int n = 0;
-    for (int i = 0; i < g_max; i++) n += g_conn[i].live != 0;
+    for (int i = 0; i < g_max; i++) n += conn_live(&g_conn[i]);
     return n;
 }
 
-static void put(Conn *c, const char *s, size_t n) {
+static int is_volatile_buf(const char *s, size_t n) {
+    return n > 0 && (*s == 'P' || *s == 'y');
+}
+
+static int put_ex(Conn *c, const char *s, size_t n, int droppable) {
+    int ok = 0;
+    size_t limit = droppable ? OUTBOX_VOLATILE : OUTBOX;
     coop_mutex_lock(&c->lk);
-    if (c->live && c->out && c->nout + n <= OUTBOX) memcpy(c->out + c->nout, s, n), c->nout += n;
-    else if (c->live) c->dropped++;
+    if (conn_live(c) && c->out && c->nout + n <= limit) {
+        memcpy(c->out + c->nout, s, n);
+        c->nout += n;
+        ok = 1;
+    } else if (conn_live(c)) {
+        c->dropped++;
+    }
     coop_mutex_unlock(&c->lk);
+    if (ok) coop_wake_signal(&c->wake);
+    return ok;
+}
+
+static void put(Conn *c, const char *s, size_t n) {
+    (void)put_ex(c, s, n, is_volatile_buf(s, n));
 }
 
 void relay_to(int id, const char *s, size_t n) {
     for (int i = 0; i < g_max; i++)
-        if (g_conn[i].live && g_conn[i].id == id) { put(&g_conn[i], s, n); return; }
+        if (conn_live(&g_conn[i]) && g_conn[i].id == id) { put(&g_conn[i], s, n); return; }
 }
 
 void relay_broadcast(const char *s, size_t n, int except_id) {
     if (!n) return;
+    int vol = is_volatile_buf(s, n);
     for (int i = 0; i < g_max; i++)
-        if (g_conn[i].live && g_conn[i].id != except_id) put(&g_conn[i], s, n);
+        if (conn_live(&g_conn[i]) && g_conn[i].id != except_id) (void)put_ex(&g_conn[i], s, n, vol);
 }
 
 // The map a line is about: its "@<map>" field ("" none).
@@ -390,6 +419,7 @@ static uint32_t *g_gk, *g_gslot;                // the G values: hashes in the o
 static int32_t *g_gv;
 static int g_ng;
 static LineSet g_will, g_items, g_stamps, g_pins, g_dead, g_bstay, g_bkey, g_qrew;
+static LineSet g_trgs;   // active T trigger lines (memory-only session state, purged on '0' or sender leave)
 // Quest-reward gate (hotfix 2026-12-01, Saito: "2 sages" after every server reset). Each game keeps its reward lines in its
 // profile's ledger (coop_rewards.c) across sessions and worlds and sends them all at every join, so a reset world got the
 // old world's rewards back (the Zora and Rito sage items, for quests nobody had done in it). A "q" line of a quest with a
@@ -420,7 +450,7 @@ static int cache_init(int on) {   // relay_init: on = a server
     g_gk = calloc(G_MAX, sizeof *g_gk), g_gv = calloc(G_MAX, sizeof *g_gv), g_gslot = calloc(G_SLOTS, sizeof *g_gslot);
     return g_gk && g_gv && g_gslot && set_init(&g_will, 64) && set_init(&g_items, 512) && set_init(&g_stamps, 600) &&
            set_init(&g_pins, 16) && set_init(&g_dead, 4096) && set_init(&g_bstay, 1024) && set_init(&g_bkey, 256) &&
-           set_init(&g_qrew, 2048) && set_init(&g_qwait, 2048);
+           set_init(&g_qrew, 2048) && set_init(&g_qwait, 2048) && set_init(&g_trgs, 256);
 }
 
 static unsigned long long fnv(const char *s, size_t n) {
@@ -561,15 +591,42 @@ static int cache_take(const char *s, size_t len) {
         if (len < 3) return 0;
         set_put(&g_items, fnv(s + 2, len - 2), s, len);
         return 1;
-    case 'M':
-        if (sscanf(s, "M + %x %23s %23s %23s", &x, t[0], t[1], t[2]) == 4) {
+    case 'M': {
+        float sx = 0, sz = 0;
+        unsigned stype = 0;
+        if (sscanf(s, "M + %x %x %f %f", &x, &stype, &sx, &sz) == 4) {
+            // Remove any existing stamp at the same type & position within 1.0 m before inserting
+            for (int j = 0; j < g_stamps.n;) {
+                unsigned et = 0; float ex = 0, ez = 0;
+                if (sscanf(g_stamps.e[j].line, "M + %*x %x %f %f", &et, &ex, &ez) == 3 &&
+                    et == stype && fabsf(ex - sx) < 1.0f && fabsf(ez - sz) < 1.0f) {
+                    set_del(&g_stamps, g_stamps.e[j].key);
+                } else j++;
+            }
             char key[80];
-            set_put(&g_stamps, fnv(key, (size_t)snprintf(key, sizeof key, "%s %s %s", t[0], t[1], t[2])), s, len);
-        } else if (sscanf(s, "M - %23s %23s %23s", t[0], t[1], t[2]) == 3) {
-            char key[80];
-            set_del(&g_stamps, fnv(key, (size_t)snprintf(key, sizeof key, "%s %s %s", t[0], t[1], t[2])));
+            set_put(&g_stamps, fnv(key, (size_t)snprintf(key, sizeof key, "%x %.1f %.1f", stype, sx, sz)), s, len);
+        } else if (sscanf(s, "M - %x %f %f", &stype, &sx, &sz) == 3) {
+            for (int j = 0; j < g_stamps.n;) {
+                unsigned et = 0; float ex = 0, ez = 0;
+                if (sscanf(g_stamps.e[j].line, "M + %*x %x %f %f", &et, &ex, &ez) == 3 &&
+                    et == stype && fabsf(ex - sx) < 1.0f && fabsf(ez - sz) < 1.0f) {
+                    set_del(&g_stamps, g_stamps.e[j].key);
+                } else j++;
+            }
         } else return 0;
         return 1;
+    }
+    case 'T': {
+        unsigned long long grp = 0, pl = 0;
+        unsigned node = 0, pin = 0;
+        int on = 0, pid = 0;
+        if (sscanf(s, "T %llx %llx %u %x %d %d", &grp, &pl, &node, &pin, &on, &pid) != 6) return 0;
+        char key[96];
+        unsigned long long tk = fnv(key, (size_t)snprintf(key, sizeof key, "%llx:%llx:%u:%x:%d", grp, pl, node, pin, pid));
+        if (on) set_put(&g_trgs, tk, s, len);
+        else set_del(&g_trgs, tk);
+        return 0;   // still broadcast live to all connected peers via normal ROUTED path
+    }
     case 'Q':
         if (sscanf(s, "Q %d", &i) != 1) return 0;
         if (strstr(s, " -")) set_del(&g_pins, (unsigned long long)i);
@@ -684,7 +741,7 @@ int relay_world_file(const char *path) {
 // dropped by a game before its "G!", coop_progress.c). From now on c gets the cached line types live.
 static void cache_dump_locked(Conn *c) {
     size_t cap = (size_t)g_ng * 24 + 64, used = 0;
-    const LineSet *sets[] = {&g_items, &g_stamps, &g_pins, &g_dead, &g_bstay, &g_bkey, &g_qrew};
+    const LineSet *sets[] = {&g_items, &g_stamps, &g_pins, &g_dead, &g_bstay, &g_bkey, &g_qrew, &g_trgs};
     cap += (size_t)g_will.n * (SET_LINE + 1);
     for (size_t k = 0; k < sizeof sets / sizeof sets[0]; k++) cap += (size_t)sets[k]->n * (SET_LINE + 1);
     char *b = malloc(cap);
@@ -696,12 +753,17 @@ static void cache_dump_locked(Conn *c) {
     for (size_t k = 0; k < sizeof sets / sizeof sets[0]; k++)
         for (int i = 0; i < sets[k]->n; i++) PUT("%s\n", sets[k]->e[i].line);
 #undef PUT
-    put(c, b, used);
+    int enqueued = put_ex(c, b, used, 0);
     free(b);
+    if (!enqueued) {
+        g_h.log("coop: ERROR: player %d catch-up (%zu bytes) did not fit OUTBOX (%d bytes); not marking synced",
+                c->id, used, OUTBOX);
+        return;
+    }
     c->psync = 1;
     g_h.log("coop: player %d caught up from the server: %d progress values, %d Will chests, %d abilities/items, %d stamps, %d "
-            "pins, %d beaten enemies, %d staying + %d keyless breaks, %d quest rewards (%zu bytes)", c->id, g_ng, g_will.n, g_items.n,
-            g_stamps.n, g_pins.n, g_dead.n, g_bstay.n, g_bkey.n, g_qrew.n, used);
+            "pins, %d beaten enemies, %d staying + %d keyless breaks, %d quest rewards, %d active triggers (%zu bytes)",
+            c->id, g_ng, g_will.n, g_items.n, g_stamps.n, g_pins.n, g_dead.n, g_bstay.n, g_bkey.n, g_qrew.n, g_trgs.n, used);
 }
 
 // Ask player c for its snapshot (the caller holds g_cachelk): the beaten list first (a player's own list only has its own).
@@ -750,6 +812,18 @@ static void cache_left(Conn *c, int anyone) {
     if (!g_cache_on) return;
     coop_mutex_lock(&g_cachelk);
     c->psync = 0;
+    // Purge active triggers held by the departing player and broadcast release ('0') to peers
+    for (int i = 0; i < g_trgs.n;) {
+        unsigned long long grp = 0, pl = 0;
+        unsigned node = 0, pin = 0;
+        int on = 0, pid = 0;
+        if (sscanf(g_trgs.e[i].line, "T %llx %llx %u %x %d %d", &grp, &pl, &node, &pin, &on, &pid) == 6 && pid == c->id) {
+            char rel[128];
+            int rn = snprintf(rel, sizeof rel, "T %llx %llx %u %x 0 %d\n", grp, pl, node, pin, pid);
+            set_del(&g_trgs, g_trgs.e[i].key);
+            if (rn > 0) relay_broadcast(rel, (size_t)rn, c->id);
+        } else i++;
+    }
     if (g_seeder == c->id) {
         g_seeder = -1;
         Conn *next = NULL;
@@ -836,10 +910,9 @@ static void conn_main(void *arg) {
         if (n) memcpy(pend, c->out, n), c->nout = 0;
         coop_mutex_unlock(&c->lk);
         if (n) {
-            pend[n] = 0;
-            if (!send_text(fd, pend)) break;
+            if (!send_bytes(fd, pend, n)) break;
         }
-        if (coop_poll1(fd, 10) <= 0) continue;
+        if (coop_poll_wake(fd, &c->wake, 50) <= 0) continue;
         coop_ssize k = coop_recv(fd, in + have, IN_BUF - 1 - have);   // readable: does not block
         if (k <= 0) { gone = 1; break; }
         have += (size_t)k, in[have] = 0;
@@ -870,6 +943,10 @@ static void conn_main(void *arg) {
                 coop_mutex_unlock(&g_maplk);
                 if (now_ref != was) event("coop: player %d is the world reference (clock, weather, Blood Moon): the first to join", now_ref);
                 announce_ref(-1);   // everyone: who the reference is (the reference sends its whole weather on it)
+                if (g_ref_host && g_host_world_id) {
+                    char w[32];
+                    (void)put_ex(c, w, (size_t)snprintf(w, sizeof w, COOP_WORLD_LINE "%08x\n", g_host_world_id), 0);
+                }
                 cache_join(c);      // TASK-118: its catch-up (a server)
                 solo_join(c->id);   // TASK-169: the single-player areas
                 s = nl + 1;
@@ -901,7 +978,9 @@ static void conn_main(void *arg) {
                 if (own && g_cache_on) {   // TASK-118: into the catch-up; then live only to those that have theirs
                     coop_mutex_lock(&g_cachelk);
                     line[len] = 0;
-                    if ((cached = cache_take(line, len)) == 1) line[len] = '\n', broadcast_synced(line, len + 1, c->id), g_world_dirty = 1;   // 2: held or known (the quest-reward gate)
+                    // Reject stray G updates from joiners that have not yet received their catch-up snapshot
+                    if (*s == 'G' && g_seeded && !c->psync) cached = 2;
+                    else if ((cached = cache_take(line, len)) == 1) line[len] = '\n', broadcast_synced(line, len + 1, c->id), g_world_dirty = 1;
                     coop_mutex_unlock(&g_cachelk);
                     line[len] = '\n';
                 }
@@ -931,11 +1010,13 @@ static void conn_main(void *arg) {
         memmove(in, s, have);
         if (have == IN_BUF - 1) have = 0;
     }
-    coop_mutex_lock(&c->lk);
-    c->live = 0, c->nout = 0;
-    coop_mutex_unlock(&c->lk);
     coop_sock_close(fd);
     free(in), free(line), free(pend);
+    unsigned dropped_n = 0;
+    coop_mutex_lock(&c->lk);
+    c->nout = 0;
+    dropped_n = c->dropped;
+    coop_mutex_unlock(&c->lk);
     coop_mutex_lock(&g_maplk);
     c->map[0] = 0, c->map_at = 0, c->held[0] = 0, c->name[0] = 0, c->chr[0] = 0;
     int was_ref = c->ok && !g_ref_host && g_ref == c->id;
@@ -943,21 +1024,34 @@ static void conn_main(void *arg) {
     if (was_ref) g_ref = -1, elect_locked();   // TASK-117: handed on to the oldest player still here
     int now_ref = g_ref;
     coop_mutex_unlock(&g_maplk);
+    int cid = c->id;
+    cache_left(c, now_ref >= 0);      // clean up psync/seeder/triggers BEFORE releasing slot for reuse!
+    coop_mutex_lock(&c->lk);
+    __atomic_store_n(&c->live, 0, __ATOMIC_RELEASE);
+    coop_mutex_unlock(&c->lk);
     int alive = relay_count();
-    event("coop: player %d gone (%d left; %u sends dropped)", c->id, alive, c->dropped);
-    if (was_ref && now_ref >= 0) event("coop: player %d is the world reference now (player %d, the reference, left)", now_ref, c->id);
-    else if (was_ref) event("coop: no world reference (player %d, the reference, left; nobody else here)", c->id);
+    event("coop: player %d gone (%d left; %u sends dropped)", cid, alive, dropped_n);
+    if (was_ref && now_ref >= 0) event("coop: player %d is the world reference now (player %d, the reference, left)", now_ref, cid);
+    else if (was_ref) event("coop: no world reference (player %d, the reference, left; nobody else here)", cid);
     if (proto_ok) announce_ref(-1);   // everyone: the reference (perhaps a new one; the new one sends its whole weather on it)
-    cache_left(c, now_ref >= 0);      // TASK-118 (nobody version-checked left: no reference)
-    if (g_h.left) g_h.left(c->id, alive);
+    if (g_h.left) g_h.left(cid, alive);
 }
 
 // A new player's socket (TCP_NODELAY already set by relay_serve): a free id and a thread, or "X full" and closed.
 static void relay_accept(coop_sock fd) {
+    if (__atomic_load_n(&g_accept_pause, __ATOMIC_ACQUIRE)) {
+        send_text(fd, "X reset\n");
+        coop_sock_close(fd);
+        return;
+    }
     for (int i = 0; i < g_max; i++) {
         Conn *c = &g_conn[i];
-        if (c->live || !c->out) continue;
+        coop_mutex_lock(&c->lk);
+        if (conn_live(c) || !c->out) { coop_mutex_unlock(&c->lk); continue; }
         c->fd = fd, c->id = g_first_id + i, c->nout = 0, c->dropped = 0, c->kick = 0;
+        coop_wake_drain(&c->wake);
+        __atomic_store_n(&c->live, 1, __ATOMIC_RELEASE);
+        coop_mutex_unlock(&c->lk);
         struct sockaddr_storage sa;
         socklen_t sl = sizeof sa;
         char addr[48] = "?";
@@ -967,9 +1061,10 @@ static void relay_accept(coop_sock fd) {
         c->map[0] = 0, c->map_at = 0, c->held[0] = 0, c->name[0] = 0, c->chr[0] = 0, c->ok = 0;
         snprintf(c->addr, sizeof c->addr, "%s", addr), c->since = (long long)time(NULL);
         coop_mutex_unlock(&g_maplk);
-        c->live = 1;
         if (spawn(conn_main, c, "coop player")) return;
-        c->live = 0;
+        coop_mutex_lock(&c->lk);
+        __atomic_store_n(&c->live, 0, __ATOMIC_RELEASE);
+        coop_mutex_unlock(&c->lk);
         break;
     }
     send_text(fd, "X full\n");
@@ -983,7 +1078,7 @@ int relay_serve(int port) {
     for (;;) {
         coop_sock fd = accept(ls, NULL, NULL);
         if (!coop_sock_ok(fd)) continue;
-        coop_sockopt_int(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+        coop_sock_tune(fd, 5000);
         relay_accept(fd);
     }
 }
@@ -1139,7 +1234,7 @@ static void backup_take_locked(const char *why) {   // the caller holds g_cachel
 static void cache_clear_locked(void) {   // an empty world (the caller holds g_cachelk)
     g_ng = 0;
     memset(g_gslot, 0, G_SLOTS * sizeof *g_gslot);
-    LineSet *sets[] = {&g_will, &g_items, &g_stamps, &g_pins, &g_dead, &g_bstay, &g_bkey, &g_qrew, &g_qwait};
+    LineSet *sets[] = {&g_will, &g_items, &g_stamps, &g_pins, &g_dead, &g_bstay, &g_bkey, &g_qrew, &g_qwait, &g_trgs};
     for (size_t k = 0; k < sizeof sets / sizeof sets[0]; k++) sets[k]->n = 0;
     g_seeded = 0, g_seeder = -1, g_world_dirty = 1;
     g_world_id = new_world_id();   // TASK-128: a new world (a rollback's backup brings back its own id, cache_take)
@@ -1149,7 +1244,11 @@ static void cache_clear_locked(void) {   // an empty world (the caller holds g_c
 static void kick_all(void) {   // every player disconnected (their games try to rejoin as after any drop)
     coop_mutex_lock(&g_maplk);
     for (int i = 0; i < g_max; i++)
-        if (g_conn[i].live) g_conn[i].kick = 1, shutdown(g_conn[i].fd, COOP_SHUT_BOTH);
+        if (conn_live(&g_conn[i])) {
+            g_conn[i].kick = 1;
+            shutdown(g_conn[i].fd, COOP_SHUT_BOTH);
+            coop_wake_signal(&g_conn[i].wake);
+        }
     coop_mutex_unlock(&g_maplk);
     for (int k = 0; k < 100 && relay_count(); k++) coop_sleep_ms(50);   // their threads close (cache_left writes the old world)
 }
@@ -1167,6 +1266,7 @@ static void world_replace(const char *name, char *out, size_t cap) {
         if (access(path, R_OK)) { snprintf(out, cap, "error no such backup: %s\n", name); return; }
     }
     int players = relay_count();
+    __atomic_store_n(&g_accept_pause, 1, __ATOMIC_RELEASE);
     coop_mutex_lock(&g_cachelk);
     backup_take_locked(name ? "before-rollback" : "before-reset");
     coop_mutex_unlock(&g_cachelk);
@@ -1189,6 +1289,7 @@ static void world_replace(const char *name, char *out, size_t cap) {
     int ng = g_ng, nd = g_dead.n;
     uint32_t wid = g_world_id;
     coop_mutex_unlock(&g_cachelk);
+    __atomic_store_n(&g_accept_pause, 0, __ATOMIC_RELEASE);
     if (name) {
         event("coop: world rolled back to %s (%d progress values, %d beaten enemies; %d players disconnected; world id %08x)", name, ng, nd,
               players, wid);

@@ -1597,7 +1597,10 @@ void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
     const int32_t axes[4] = {*lx, *ly, *rx, *ry};
     int text = blocked(&g_block, &g_block_closed, "text entry", *buttons, axes),
         menu = blocked(&g_menu, &g_menu_closed, "menu", *buttons, axes);
-    if (!text && !menu) return;
+    if (!text && !menu) {
+        coop_cutscene_input_filter(buttons);
+        return;
+    }
     *buttons = 0; *lx = *ly = *rx = *ry = 0;
 }
 

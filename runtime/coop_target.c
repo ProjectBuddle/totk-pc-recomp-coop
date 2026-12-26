@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "coop_game.h"
 #include "coop_player.h"
 #include "coop_target.h"
 #include "host.h"
@@ -101,6 +102,7 @@ void coop_target_tick(uint64_t link, int me) {
     for (int i = 0; i < n; i++) {
         int k = player_slot(tags[i].id);
         if (k < 1 || k >= COOP_PLAYERS) continue;
+        if (coop_cutscene_peer_in_event(tags[i].id)) continue;   // de-aggro peers watching a cutscene
         memcpy(g_where[k].pos, tags[i].feet, 12);
         seen[k] = 1;
     }
@@ -165,10 +167,12 @@ void coop_target_enemy(uint64_t actor, const char *name, const float pos[3]) {
     s->seen = 1, s->rec = rec;
     int cur = s->player, best = cur;
     float dist[COOP_PLAYERS + 1];
+    int local_prot = coop_cutscene_protected();
     for (int k = 0; k <= COOP_PLAYERS; k++) {
         const float *q = k ? g_where[k].pos : g_pass_link;
         float dx = q[0] - pos[0], dy = q[1] - pos[1], dz = q[2] - pos[2];
         dist[k] = k && !g_where[k].on ? 1e9f : sqrtf(dx * dx + dy * dy + dz * dz);
+        if (k == 0 && local_prot) dist[0] += 500.0f;   // prefer active peers while local Link is in a cutscene
     }
     for (int k = 0; k <= COOP_PLAYERS; k++)
         if (dist[k] < dist[best]) best = k;

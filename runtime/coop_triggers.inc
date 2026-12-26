@@ -49,19 +49,37 @@ typedef struct {
 } TrgState;
 static TrgState g_trg[COOP_TRIGGER_COUNT ? COOP_TRIGGER_COUNT : 1];
 static uint32_t *g_trg_slots;   // guest-visible slots for held outputs (2 per trigger)
-static struct { int idx, from, on; } g_trg_in[64];   // T lines in (g_lock)
+static struct { int idx, from, on; } g_trg_in[256];   // T lines in (g_lock)
 static int g_ntrg_in;
+static int g_trg_unloaded[64], g_ntrg_unloaded;       // local active triggers whose group unloaded (g_trg_lock -> sent on game thread)
 static int g_trg_on = -1;
 
 static int trg_on(void) {
+    int v = __atomic_load_n(&g_trg_on, __ATOMIC_ACQUIRE);
+    if (v >= 0) return v;
+    plat_mutex_lock(&g_trg_lock);
     if (g_trg_on < 0) {
-        const char *e = getenv("TOTK_COOP_TRIGGERS");
-        g_trg_on = !(e && !strcmp(e, "0")) && COOP_TRIGGER_COUNT > 0;
-        if (g_trg_on && !g_trg_slots) g_trg_slots = mem_kernel_alloc(8ull * COOP_TRIGGER_COUNT, 16);
-        if (!g_trg_slots) g_trg_on = 0;
-        rt_log("coop: shared triggers %s (%d in the table)", g_trg_on ? "on" : "off (TOTK_COOP_TRIGGERS=0)", COOP_TRIGGER_COUNT);
+        const char *e = cfg_get("TOTK_COOP_TRIGGERS");
+        int on = !(e && !strcmp(e, "0")) && COOP_TRIGGER_COUNT > 0;
+        if (on && !g_trg_slots) g_trg_slots = mem_kernel_alloc(8ull * COOP_TRIGGER_COUNT, 16);
+        if (!g_trg_slots) on = 0;
+        __atomic_store_n(&g_trg_on, on, __ATOMIC_RELEASE);
+        rt_log("coop: shared triggers %s (%d in the table)", on ? "on" : "off (TOTK_COOP_TRIGGERS=0)", COOP_TRIGGER_COUNT);
     }
-    return g_trg_on;
+    v = g_trg_on;
+    plat_mutex_unlock(&g_trg_lock);
+    return v;
+}
+
+// Clear remote holds owned by a departing player (or all remote holds on disconnect when id < 0).
+static void coop_trg_player_left(int id) {
+    if (__atomic_load_n(&g_trg_on, __ATOMIC_ACQUIRE) <= 0) return;
+    plat_mutex_lock(&g_trg_lock);
+    for (int i = 0; i < COOP_TRIGGER_COUNT; i++) {
+        if (id < 0) g_trg[i].remote = 0;
+        else if (id >= 0 && id <= 7) g_trg[i].remote &= (uint8_t)~(1u << id);
+    }
+    plat_mutex_unlock(&g_trg_lock);
 }
 
 // coop_hooks.c: a group made (the loader's thread) / about to be destroyed (its sub is deleted right after). Any thread.
@@ -76,7 +94,11 @@ void coop_trg_group(uint64_t g, int alive) {
     } else if (!alive) {
         if (k < g_ntrg_groups) g_trg_groups[k] = g_trg_groups[--g_ntrg_groups];
         for (int i = 0; i < COOP_TRIGGER_COUNT; i++)   // its nodes go now: never touched again
-            if (g_trg[i].group == g) g_trg[i].group = g_trg[i].node = g_trg[i].field = g_trg[i].field2 = 0, g_trg[i].orig = g_trg[i].orig2 = 0;
+            if (g_trg[i].group == g) {
+                if (g_trg[i].local && g_ntrg_unloaded < 64) g_trg_unloaded[g_ntrg_unloaded++] = i;
+                g_trg[i].local = 0;
+                g_trg[i].group = g_trg[i].node = g_trg[i].field = g_trg[i].field2 = 0, g_trg[i].orig = g_trg[i].orig2 = 0;
+            }
     }
     plat_mutex_unlock(&g_trg_lock);
 }
@@ -151,42 +173,58 @@ static void trg_line(const char *line) {   // network threads
     int i = trg_index(g, p, (int)node, pin);
     if (i < 0) return;   // not in this build's table
     plat_mutex_lock(&g_lock);
-    if (g_ntrg_in < 64) g_trg_in[g_ntrg_in].idx = i, g_trg_in[g_ntrg_in].from = from, g_trg_in[g_ntrg_in++].on = on;
+    // Coalesce if same (idx, from) already pending so rapid toggles never overflow the ring
+    int merged = 0;
+    for (int k = 0; k < g_ntrg_in; k++)
+        if (g_trg_in[k].idx == i && g_trg_in[k].from == from) { g_trg_in[k].on = on; merged = 1; break; }
+    if (!merged && g_ntrg_in < 256) g_trg_in[g_ntrg_in].idx = i, g_trg_in[g_ntrg_in].from = from, g_trg_in[g_ntrg_in++].on = on;
     plat_mutex_unlock(&g_lock);
 }
 
 static void trg_hold(int i, TrgState *s) {   // another player's 1: our slots in, the real ones held (g_trg_lock)
-    if (s->orig || !s->field) return;
+    if (s->orig || !s->field || !plat_mem_readable(s->field, 8)) return;
     uint64_t f = trg_q(s->field);
-    if (!(f & ~3ull)) return;
+    if (!(f & ~3ull) || !plat_mem_readable(f & ~3ull, 4)) return;
     s->mine = &g_trg_slots[2 * i], s->mine2 = &g_trg_slots[2 * i + 1];
     *s->mine = *(volatile uint32_t *)(uintptr_t)(f & ~3ull);
     s->orig = f;
     *(volatile uint64_t *)(uintptr_t)s->field = (uint64_t)(uintptr_t)s->mine | (f & 3);
     rt_log("coop: triggers: %016llx/%016llx node %u: another player's on, applied here", (unsigned long long)kCoopTriggers[i].group,
            (unsigned long long)kCoopTriggers[i].placement, (unsigned)kCoopTriggers[i].node);
-    if (s->field2) {
+    if (s->field2 && plat_mem_readable(s->field2, 8)) {
         uint64_t f2 = trg_q(s->field2);
-        if (f2 & ~3ull) *s->mine2 = *(volatile uint32_t *)(uintptr_t)(f2 & ~3ull), s->orig2 = f2,
-                        *(volatile uint64_t *)(uintptr_t)s->field2 = (uint64_t)(uintptr_t)s->mine2 | (f2 & 3);
+        if ((f2 & ~3ull) && plat_mem_readable(f2 & ~3ull, 4))
+            *s->mine2 = *(volatile uint32_t *)(uintptr_t)(f2 & ~3ull), s->orig2 = f2,
+            *(volatile uint64_t *)(uintptr_t)s->field2 = (uint64_t)(uintptr_t)s->mine2 | (f2 & 3);
     }
 }
-static void trg_release(TrgState *s) {   // nobody else says 1: the node's own slots back (g_trg_lock)
-    if (s->orig && s->field && trg_q(s->field) == ((uint64_t)(uintptr_t)s->mine | (s->orig & 3)))
-        *(volatile uint64_t *)(uintptr_t)s->field = s->orig;
-    if (s->orig2 && s->field2 && trg_q(s->field2) == ((uint64_t)(uintptr_t)s->mine2 | (s->orig2 & 3)))
-        *(volatile uint64_t *)(uintptr_t)s->field2 = s->orig2;
+static void trg_release(TrgState *s) {   // nobody else says 1: the node's own slots back, preserving live tag bits (g_trg_lock)
+    if (s->orig && s->field && plat_mem_readable(s->field, 8)) {
+        uint64_t cur = trg_q(s->field);
+        if ((cur & ~3ull) == (uint64_t)(uintptr_t)s->mine)
+            *(volatile uint64_t *)(uintptr_t)s->field = (s->orig & ~3ull) | (cur & 3ull);
+    }
+    if (s->orig2 && s->field2 && plat_mem_readable(s->field2, 8)) {
+        uint64_t cur2 = trg_q(s->field2);
+        if ((cur2 & ~3ull) == (uint64_t)(uintptr_t)s->mine2)
+            *(volatile uint64_t *)(uintptr_t)s->field2 = (s->orig2 & ~3ull) | (cur2 & 3ull);
+    }
     s->orig = s->orig2 = 0;
 }
 
 static void triggers_tick(Cpu *c) {   // the game thread
     (void)c;
     if (!g_role || !trg_on()) return;
-    static struct { int idx, from, on; } in[64];
+    static struct { int idx, from, on; } in[256];
     int nin;
     plat_mutex_lock(&g_lock);
     nin = g_ntrg_in, memcpy(in, g_trg_in, sizeof in[0] * (size_t)nin), g_ntrg_in = 0;
     plat_mutex_unlock(&g_lock);
+    // Drain any local active triggers whose logic group just unloaded, outside g_trg_lock -> g_lock nesting
+    int unl[64], nunl = 0;
+    plat_mutex_lock(&g_trg_lock);
+    nunl = g_ntrg_unloaded;
+    if (nunl) memcpy(unl, g_trg_unloaded, sizeof unl[0] * (size_t)nunl), g_ntrg_unloaded = 0;
     for (int k = 0; k < nin; k++) {
         TrgState *s = &g_trg[in[k].idx];
         uint8_t was = s->remote;
@@ -195,16 +233,20 @@ static void triggers_tick(Cpu *c) {   // the game thread
             rt_log("coop: triggers: player %d's trigger %016llx/%016llx node %u %s", in[k].from, (unsigned long long)kCoopTriggers[in[k].idx].group,
                    (unsigned long long)kCoopTriggers[in[k].idx].placement, (unsigned)kCoopTriggers[in[k].idx].node, s->remote ? "on: held here" : "off");
     }
-    plat_mutex_lock(&g_trg_lock);
     for (int i = 0; i < COOP_TRIGGER_COUNT; i++)   // held: the readers see 1 (a sensor's IsNotHit 0), every frame
         if (g_trg[i].orig && g_trg[i].node) {
-            *(volatile uint32_t *)(uintptr_t)(g_trg[i].orig & ~3ull) = 1;
-            if (g_trg[i].orig2) *(volatile uint32_t *)(uintptr_t)(g_trg[i].orig2 & ~3ull) = 0;
+            if (!g_trg[i].remote) { trg_release(&g_trg[i]); continue; }
+            if (plat_mem_readable(g_trg[i].orig & ~3ull, 4)) *(volatile uint32_t *)(uintptr_t)(g_trg[i].orig & ~3ull) = 1;
+            if (g_trg[i].orig2 && plat_mem_readable(g_trg[i].orig2 & ~3ull, 4)) *(volatile uint32_t *)(uintptr_t)(g_trg[i].orig2 & ~3ull) = 0;
         }
+    plat_mutex_unlock(&g_trg_lock);
+    for (int k = 0; k < nunl; k++) trg_send(unl[k], 0);
     double wall = p2_wall();
     static double next;
-    if (wall < next) { plat_mutex_unlock(&g_trg_lock); return; }
+    if (wall < next) return;
     next = wall + TRG_TICK_S;
+    int sends[64], send_on[64], nsends = 0;
+    plat_mutex_lock(&g_trg_lock);
     for (int gi = 0; gi < g_ntrg_groups; gi++) {
         uint64_t g = g_trg_groups[gi];
         if (trg_q(g + 0x40) != TRG_VT_SUB) continue;
@@ -223,9 +265,9 @@ static void triggers_tick(Cpu *c) {   // the game thread
             if (!node) continue;
             if (s->remote) {
                 trg_hold(i, s);
-                if (s->orig) {
+                if (s->orig && plat_mem_readable(s->orig & ~3ull, 4)) {
                     *(volatile uint32_t *)(uintptr_t)(s->orig & ~3ull) = 1;
-                    if (s->orig2) *(volatile uint32_t *)(uintptr_t)(s->orig2 & ~3ull) = 0;
+                    if (s->orig2 && plat_mem_readable(s->orig2 & ~3ull, 4)) *(volatile uint32_t *)(uintptr_t)(s->orig2 & ~3ull) = 0;
                 }
             } else if (s->orig) trg_release(s);
             uint64_t f = trg_q(s->field);
@@ -236,9 +278,10 @@ static void triggers_tick(Cpu *c) {   // the game thread
                     rt_log("coop: triggers: trigger %016llx/%016llx node %u %s here", (unsigned long long)gh,
                            (unsigned long long)kCoopTriggers[i].placement, (unsigned)kCoopTriggers[i].node, on ? "on" : "off");
                 s->local = (uint8_t)on, s->sent = wall;
-                trg_send(i, on);
+                if (nsends < 64) sends[nsends] = i, send_on[nsends++] = on;
             }
         }
     }
     plat_mutex_unlock(&g_trg_lock);
+    for (int k = 0; k < nsends; k++) trg_send(sends[k], send_on[k]);
 }

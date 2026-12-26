@@ -542,7 +542,7 @@ static int event_flow_excluded(Cpu *c);
 int plat_mem_read(uint64_t addr, void *out, size_t n);   // platform/platform.h (the runtime lib; not on this file's include path)
 static void host_quest_pouch_add(Cpu *c) {
     uint64_t np = c->x[1] ? *(volatile uint64_t *)(uintptr_t)c->x[1] : 0;   // guest address = host address
-    char name[48] = "";
+    char name[64] = "";
     int n = (int)(int32_t)c->x[4], cat = (int)(int32_t)c->x[3];
     if (np) strncpy(name, (const char *)(uintptr_t)np, sizeof name - 1);
     uint64_t res = rt_call(c, GUEST_POUCH_ADD, 8, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5], c->x[6], c->x[7]);
@@ -848,16 +848,20 @@ void coop_travelers_frame(Cpu *c, uint64_t m);   // coop_travelers.inc
 void coop_dragons_frame(Cpu *c, uint64_t m);
 static void host_travelers(Cpu *c) {
     uint64_t keep[32], nzcv = c->nzcv, m = c->x[0];
+    __uint128_t vkeep[32];
     memcpy(keep, c->x, sizeof keep);
+    memcpy(vkeep, c->v, sizeof vkeep);
     coop_travelers_frame(c, m);
-    memcpy(c->x, keep, sizeof keep), c->nzcv = nzcv;
+    memcpy(c->x, keep, sizeof keep), memcpy(c->v, vkeep, sizeof vkeep), c->nzcv = nzcv;
     c->x[8] = *(volatile uint64_t *)(uintptr_t)(m + 0x78);
 }
 static void host_dragons(Cpu *c) {
     uint64_t keep[32], nzcv = c->nzcv, m = c->x[0];
+    __uint128_t vkeep[32];
     memcpy(keep, c->x, sizeof keep);
+    memcpy(vkeep, c->v, sizeof vkeep);
     coop_dragons_frame(c, m);
-    memcpy(c->x, keep, sizeof keep), c->nzcv = nzcv;
+    memcpy(c->x, keep, sizeof keep), memcpy(c->v, vkeep, sizeof vkeep), c->nzcv = nzcv;
     c->x[8] = *(volatile uint8_t *)(uintptr_t)(m + 0x41);
 }
 
