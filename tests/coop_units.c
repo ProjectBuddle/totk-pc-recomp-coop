@@ -10,6 +10,7 @@
 #include "coop_idle.h"
 #include "coop_math.h"
 #include "coop_rules.h"
+#include "coop_shots.h"
 #include "input_map.h"
 
 static int g_fails;
@@ -346,7 +347,88 @@ static void ai_asked_once(void) {
     CHECK(rule_ai_ask(0, 1, &off, 13.4));
 }
 
+// ---- enemies' shots (coop_shots.h)
+static ShotLine shot_of(int owner, uint32_t id, unsigned long long enemy, const char *name) {
+    ShotLine s = {.owner = owner, .id = id, .enemy = enemy, .flag = 1, .start = {1, 2, 3}, .aim = {0.5f, -0.25f, 9}};
+    snprintf(s.name, sizeof s.name, "%s", name), s.kind = shot_kind(name);
+    return s;
+}
+static void shots_lines(void) {
+    char l[320];
+    ShotLine s = shot_of(2, 0xabc, 0x5000001230ull, "NormalArrow"), r;
+    CHECK(shot_line_make(l, sizeof l, &s) > 0 && shot_line_read(l, 5, &r));
+    CHECK(r.owner == 2 && r.id == 0xabc && r.enemy == s.enemy && r.flag == 1 && r.kind == SHOT_ARROW && !strcmp(r.name, "NormalArrow"));
+    CHECK(fabsf(r.start[2] - 3) < 1e-4f && fabsf(r.aim[1] + 0.25f) < 1e-4f);
+    CHECK(!shot_line_make(l, 20, &s));
+    static const char *const bad[] = {"j s 9 1 10 0 1 2 3 4 5 6 NormalArrow", "j s -1 1 10 0 1 2 3 4 5 6 NormalArrow", "j s 1 1 10 2 1 2 3 4 5 6 NormalArrow",
+                                      "j s 1 1 0 0 1 2 3 4 5 6 NormalArrow", "j s 1 1 10 0 nan 2 3 4 5 6 NormalArrow", "j s 1 1 10 0 1 2 3 inf 5 6 NormalArrow",
+                                      "j s 1 1 10 0 1 1e9 3 4 5 6 NormalArrow", "j s 1 1 10 0 1 2 3 4 5 6 Enemy_Ganondorf", "j s 1 1 10 0 1 2 3 4 5 6", "j s"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(!shot_line_read(bad[i], 5, &r));
+    CHECK(shot_kind("Octarock_Bullet") == SHOT_BALL && shot_kind("LynelFlame") == SHOT_STREAM && shot_kind("EnemyShockWave") == SHOT_NONE);
+}
+static void shots_copy_after_owner(void) {
+    static ShotBook b;
+    memset(&b, 0, sizeof b);
+    ShotLine s = shot_of(1, 7, 0x10, "NormalArrow");
+    int k = shot_came(&b, &s, 5);
+    CHECK(k >= 0 && shot_came(&b, &s, 5) == -1);            // the same line twice: once
+    CHECK(!shot_due(&b.in[k], 5.2));                         // the copy gets its chance
+    CHECK(shot_fired(&b, 1, 0x20, "NormalArrow", 5.1) == -1 && shot_fired(&b, 2, 0x10, "NormalArrow", 5.1) == -1);   // another enemy, another owner's
+    CHECK(shot_fired(&b, 1, 0x10, "NormalArrow", 5.2) == k); // its own shot is the owner's
+    CHECK(!shot_due(&b.in[k], 6) && shot_find(&b, 1, 7) == k);
+    CHECK(shot_fired(&b, 1, 0x10, "NormalArrow", 5.3) == -1);   // a second one from the copy has no owner's: taken back
+}
+static void shots_copy_silent(void) {
+    static ShotBook b;
+    memset(&b, 0, sizeof b);
+    ShotLine s = shot_of(1, 8, 0x10, "Octarock_Bullet");
+    int k = shot_came(&b, &s, 5);
+    CHECK(k >= 0 && !shot_due(&b.in[k], 5.29) && shot_due(&b.in[k], 5.31));   // made after a moment
+    b.in[k].state = SHOT_SHOWN, b.in[k].at = 5.31;
+    CHECK(shot_fired(&b, 1, 0x10, "Octarock_Bullet", 5.4) == -1);   // the copy's comes late: not a second one
+    shots_age(&b, 10, 12);
+    CHECK(b.in[k].state == SHOT_SHOWN);
+    shots_age(&b, 18, 12);
+    CHECK(b.in[k].state == SHOT_FREE);
+    k = shot_came(&b, &s, 20);
+    shots_age(&b, 21.4, 12);
+    CHECK(b.in[k].state == SHOT_FREE);     // never could be made: given up
+}
+static void shots_copy_first(void) {
+    static ShotBook b;
+    memset(&b, 0, sizeof b);
+    CHECK(shot_fired(&b, 1, 0x10, "NormalArrow", 5) == -1);   // taken back, remembered
+    ShotLine s = shot_of(1, 9, 0x10, "NormalArrow"), s2 = shot_of(1, 10, 0x10, "NormalArrow");
+    int k = shot_came(&b, &s, 5.2), k2 = shot_came(&b, &s2, 5.25);
+    CHECK(k >= 0 && shot_due(&b.in[k], 5.2));                 // that attack is over here: made at once
+    CHECK(k2 >= 0 && !shot_due(&b.in[k2], 5.3));              // only for one of them
+    CHECK(shot_fired(&b, 1, 0x30, "NormalArrow", 5) == -1);
+    ShotLine s3 = shot_of(1, 11, 0x30, "NormalArrow");
+    int k3 = shot_came(&b, &s3, 6);
+    CHECK(k3 >= 0 && !shot_due(&b.in[k3], 6.1));              // too long ago: another attack
+}
+static void shots_streams_and_room(void) {
+    static ShotBook b;
+    memset(&b, 0, sizeof b);
+    ShotLine s = shot_of(1, 1, 0x10, "LynelFlame");
+    int k = shot_came(&b, &s, 5);
+    CHECK(k >= 0 && !shot_due(&b.in[k], 6));                  // never made, only paired
+    CHECK(shot_fired(&b, 1, 0x10, "LynelFlame", 5.1) == k && shot_fired(&b, 1, 0x10, "LynelFlame", 5.1) == -1);
+    int n = 0;
+    for (int i = 0; i < SHOTS_EARLY; i++) n += b.early[i].used;
+    CHECK(n == 0);                                            // the copy's own are not taken back
+    memset(&b, 0, sizeof b);
+    for (uint32_t i = 0; i < 100; i++) {
+        s = shot_of(1, i + 1, 0x10, "NormalArrow");
+        CHECK((shot_came(&b, &s, 5) >= 0) == (i < SHOTS_IN));
+        shot_fired(&b, 1, 0x40 + i, "NormalArrow", 5 + i * 0.001);
+    }
+    CHECK(shot_fired(&b, 1, 0x10, "NormalArrow", 5.1) == 0);  // the oldest first
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+    {"shots_lines", shots_lines}, {"shots_copy_after_owner", shots_copy_after_owner}, {"shots_copy_silent", shots_copy_silent},
+    {"shots_copy_first", shots_copy_first}, {"shots_streams_and_room", shots_streams_and_room},
     {"ai_keys", ai_keys}, {"ai_asked_once", ai_asked_once},
     {"math_quat_round_trip", math_quat_round_trip}, {"math_rot_between", math_rot_between},
     {"math_body_in_own_frame", math_body_in_own_frame}, {"math_body_follows", math_body_follows},

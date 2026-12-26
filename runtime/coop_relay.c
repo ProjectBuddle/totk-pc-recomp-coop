@@ -43,7 +43,7 @@ enum {
     IN_BUF = 65536, LINE_MAX_ = 8192,
 };
 #define MAP_KNOWN_S 10.0    // a player's map is taken as known this long after its last B line (coop.c's MAP_KNOWN_S)
-#define ROUTED "PWGAMOSUQRVNBDJEFLTibyzwgvfqek" // the line types passed on (e: cutscenes, k: battery pool)
+#define ROUTED "PWGAMOSUQRVNBDJEFLTZibyzwgvfqekj" // the line types passed on (e: cutscenes, k: battery pool, j: enemies' shots)
 #define OBJECT_LINES "OURBJi"                   // of those, the ones that go only to players in the line's map
 
 typedef struct {
@@ -161,7 +161,7 @@ int relay_count(void) {
 
 static int is_volatile_buf(const char *s, size_t n) {
     // poses, renewed many times a second; but not "y e", which ends a thing once
-    return n > 0 && (*s == 'P' || (*s == 'y' && !(n > 2 && s[2] == 'e')));
+    return n > 0 && (*s == 'P' || (*s == 'y' && !(n > 2 && s[2] == 'e')) || (n > 2 && *s == 'j' && s[2] == 'p'));
 }
 
 static int put_ex(Conn *c, const char *s, size_t n, int droppable) {

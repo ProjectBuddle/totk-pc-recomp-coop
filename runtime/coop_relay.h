@@ -25,7 +25,8 @@
 // relay-cached active triggers ("T"), carrier-relative & velocity-interpolated motion ("P"), velocity + grab tie-break
 // on physics v2 ("y"), armor dye + paraglider fabric on look ("W"), and "e t <id> 0" from the relay when a player leaves.
 // 11: skip votes name the pre-rendered video, not the event ("e m" says who watches which video and where it is); a
-// version-10 game would wait for votes an in-engine scene no longer gives.
+// version-10 game would wait for votes an in-engine scene no longer gives. "j s|p|e" (enemies' shots) and "Z" (an enemy's form, now
+// with its owner's id at the end) are passed on.
 #define COOP_PROTO 11
 #define COOP_PROTO_LINE "~proto "   // a joining game's first line: "~proto <COOP_PROTO>"
 #define COOP_SAVE_LINE "~save "     // an older guest's save-id line (TASK-086), skipped

@@ -50,6 +50,7 @@
 #include "coop_player.h"
 #include "coop_math.h"
 #include "coop_rules.h"
+#include "coop_shots.h"
 #include "coop_relay.h"
 #include "coop_break_reset.h"   // TASK-171: which staying breaks come back
 #include "coop_target.h"
@@ -5067,6 +5068,7 @@ static void kill_self_tick(double t) {
 }
 
 static void flux_follow_tick(double t);   // below (PROP-005)
+static void eshots_tick(Cpu *c, double t);
 // The other players' hits on enemies this game owns ("H", queued by the network threads in g_hits; TASK-047: on every game, a
 // guest too, for the enemies its player reached first).
 static void hits_apply(void) {
@@ -5354,8 +5356,14 @@ static uint64_t weapon_fused_part(uint64_t weapon) {
 // coop_hooks.c: the reason (the module's 4 end log calls) and the end (the sleep request's state change): our shared projectile's
 // end goes to the others ("i p <me> <id> x y z <why>"), whose copy plays its end effect there, its element erased, then removed.
 static void item_line(const char *fmt, ...);   // below (under g_lock)
+// Enemies' shots (coop_shots.inc, below)
+static void eshot_before(uint64_t shooter, uint64_t slot, uint64_t *start, uint64_t *aim, uint64_t *flag);
+static int eshot_after(uint64_t shooter, uint64_t slot, const float start[3], const float aim[3], int flag);
+static void eshot_why(uint64_t actor, int reason);
+static void eshot_end(uint64_t actor);
 void coop_shot_why(uint64_t actor, int reason) {
     plat_mutex_lock(&g_lock);
+    eshot_why(actor, reason);
     int k = items_on() ? own_item_slot(actor) : -1;
     if (k >= 0 && g_iown[k].projectile == 1) g_iown[k].why = reason;
     plat_mutex_unlock(&g_lock);
@@ -5363,6 +5371,7 @@ void coop_shot_why(uint64_t actor, int reason) {
 void coop_shot_end(uint64_t actor) {
     if (!g_role || !actor) return;
     plat_mutex_lock(&g_lock);
+    eshot_end(actor);
     int k = items_on() ? own_item_slot(actor) : -1;
     if (k >= 0 && g_iown[k].projectile == 2 && g_iown[k].gone_at <= 0) {   // TASK-134: our arrow back in the pool: its end ("i p", where
         float p[3];   // the others' arrows end too, if theirs still fly), then gone (their arrows go, "i x")
@@ -5485,17 +5494,20 @@ static void arrow_shot(uint64_t shot, const float pos[3], const float dir[3]) {
 }
 // A figure's shot in progress on the game thread (figure_shoot -> 0x1b76274 -> the launch hook): its aim, and what it made.
 static struct { uint64_t figure, arrow; float pos[3], dir[3]; } g_fshot_now;
-void coop_shot_before(uint64_t comp, uint64_t pos, uint64_t dir) {
+void coop_shot_before(uint64_t comp, uint64_t shot, uint64_t *pos, uint64_t *dir, uint64_t *flag) {
     uint64_t shooter = 0;
-    if (!g_fshot_now.figure || !comp || !rd64(comp + 0x18, &shooter) || shooter != g_fshot_now.figure) return;
-    if (pos) wr(pos, g_fshot_now.pos, 12);
-    if (dir) wr(dir, g_fshot_now.dir, 12);
+    if (!g_role || !comp || !rd64(comp + 0x18, &shooter) || !shooter) return;
+    if (shooter != g_fshot_now.figure) { eshot_before(shooter, shot, pos, dir, flag); return; }
+    if (*pos) wr(*pos, g_fshot_now.pos, 12);
+    if (*dir) wr(*dir, g_fshot_now.dir, 12);
 }
-void coop_shot(uint64_t comp, uint64_t shot, const float pos[3], const float dir[3]) {
-    if (!g_role || !items_on() || !comp || !shot) return;
+void coop_shot(uint64_t comp, uint64_t shot, const float pos[3], const float dir[3], int flag) {
+    if (!g_role || !comp || !shot) return;
     uint64_t shooter = 0, pl = player_actor(), comps = 0, eu = 0, held = 0, holder = 0;
     uint32_t id = 0, hid = 1;
     if (!rd64(comp + 0x18, &shooter) || !shooter || !pl) return;
+    if (shooter != pl && shooter != g_fshot_now.figure && eshot_after(shooter, shot, pos, dir, flag)) return;
+    if (!items_on()) return;
     if (shooter == pl) { arrow_shot(shot, pos, dir); return; }   // TASK-134: Link's bow (the shooter is Link himself, not the bow)
     if (g_fshot_now.figure && shooter == g_fshot_now.figure) {   // TASK-134: a figure's shot (figure_shoot): what it made
         if (!g_fshot_now.arrow) g_fshot_now.arrow = link_actor(shot + 0x20);
@@ -7200,6 +7212,7 @@ static void arrow_copy_end(Cpu *c, uint64_t a, const float p[3]) {
 // ---- TASK-134: shots' hits (Saito 2026-12-02: the shooter's world decides; a copy's burst never hits enemies twice). The hit
 // gate and record fill of the one Tg pass for non-player targets (coop_hooks.c host_hit_gate / host_hit_fill; Fable static read
 // coop/re/task134-hits/report.md). Job threads: no g_lock on the gate's path, only the snapshots items_tick writes.
+static uint64_t g_eshot_snap[SHOTS_IN];   // coop_shots.inc: a copy's shot standing for its owner's
 static int snap_has(const uint64_t *v, int n, uint64_t a) {
     for (int k = 0; a && k < n; k++)
         if (__atomic_load_n(&v[k], __ATOMIC_RELAXED) == a) return 1;
@@ -7211,8 +7224,8 @@ static int snap_has(const uint64_t *v, int n, uint64_t a) {
 // field/blast actors: g_copy_kids, from the create hook) count as the copy.
 int coop_hit_refused(uint64_t att, uint64_t tgt, uint64_t sensor) {
     (void)sensor;
-    if (!g_role || !att || !items_on()) return 0;
-    if (snap_has(g_copy_snap, ITEMS_MAX, att) || snap_has(g_copy_kids, COPY_KIDS, att)) {
+    if (!g_role || !att) return 0;
+    if (snap_has(g_eshot_snap, SHOTS_IN, att) || (items_on() && (snap_has(g_copy_snap, ITEMS_MAX, att) || snap_has(g_copy_kids, COPY_KIDS, att)))) {
         static int said;
         if (said < 40) {
             char an[48] = "", tn[48] = "";
@@ -7561,6 +7574,7 @@ static void coop_tick_body(Cpu *c) {
     if (objects_on) ST_PART(STP_BREAKS, breaks_tick(c, t));   // TASK-058: breakables shared   // TASK-043: the others' pushes on what this game owns; the kick test
     if (old_moves) objects_send_tick(t), objects_follow_tick(c, t);
     if (objects_on && !dev2_on()) devices_send_tick(t), devices_follow_tick(c);   // the old V lines (without v2 / TOTK_COOP_DEVICES2=0)
+    if (objects_on) eshots_tick(c, t);   // the others' enemies' shots
     if (objects_on) flux_follow_tick(t);   // TASK-045: ordinary enemies' things (Flux Constructs are bosses: fought locally, PROP-008)
     ST_PART(STP_P2, p2_tick(c));   // PROP-008 / TASK-076: physics sync v2, default on (TOTK_COOP_P2=0: the old movement sync)
     glue_tick(c);   // PROP-011: glue made by a player, the same bond in every game
@@ -8138,6 +8152,7 @@ static uint64_t ai_bb_int(uint64_t a, const char *name, int *v) {
 // Host: "Y <enemy> <slot> <0x60 bytes of the slot's last request as hex> <variation string or ->" for every slot whose verb
 // changed (or once a second): a bare verb isn't enough, a Flux Construct's commands carry a variation string and target
 // positions (ai46a: asking a Construct copy for verb 117 with default args crashed the guest in game code).
+static int slots_mode(void);   // below
 static size_t ai_request_lines(uint64_t a, char *out, size_t cap) {
     static struct { uint64_t a; int verb[5]; double at[5]; } seen[64];
     static int next;
@@ -8148,7 +8163,7 @@ static size_t ai_request_lines(uint64_t a, char *out, size_t cap) {
     if (k == 64) k = next, next = (next + 1) % 64, memset(&seen[k], 0, sizeof seen[k]), seen[k].a = a, seen[k].verb[0] = seen[k].verb[1] = seen[k].verb[2] = seen[k].verb[3] = seen[k].verb[4] = -2;
     double t = now_s();
     size_t len = 0;
-    for (int i = 0; i < 5 && len + 300 < cap; i++) {
+    for (int i = 0; i < 5 && len + 300 < cap && slots_mode(); i++) {   // of use to slots mode only, and not passed on by the relay
         uint64_t slot = 0;
         uint8_t req[0x60];
         uint32_t v;
@@ -8185,7 +8200,7 @@ static size_t ai_request_lines(uint64_t a, char *out, size_t cap) {
         if (memcmp(zs[z].tr, tr, sizeof tr) || strcmp(zs[z].key, key) || t - zs[z].at >= 1.0) {
             memcpy(zs[z].tr, tr, sizeof tr), snprintf(zs[z].key, sizeof zs[z].key, "%s", key), zs[z].at = t;
             if (len + 120 < cap)
-                len += (size_t)snprintf(out + len, cap - len, "Z %llx %s %d %d %d\n", (unsigned long long)a, key, tr[0], tr[1], tr[2]);
+                len += (size_t)snprintf(out + len, cap - len, "Z %llx %s %d %d %d %d\n", (unsigned long long)a, key, tr[0], tr[1], tr[2], my_id());
         }
     }
     return len;
@@ -8225,13 +8240,13 @@ static void ai_request_line(const char *line) {
 static void ai_form_line(const char *line) {
     unsigned long long id = 0;
     char key[48];
-    int tr[3];
-    if (sscanf(line, "Z %llx %47s %d %d %d", &id, key, &tr[0], &tr[1], &tr[2]) != 5) return;
+    int tr[3], from = -1;
+    if (sscanf(line, "Z %llx %47s %d %d %d %d", &id, key, &tr[0], &tr[1], &tr[2], &from) != 6) return;   // from: two games' addresses can be the same
     for (int q = 0; q < 3; q++) if (tr[q] < -9 || tr[q] > 63) return;   // no transform type
     const char *k = strcmp(key, "-") && rule_ai_key(key) ? ai_intern(key) : NULL;
     plat_mutex_lock(&g_lock);
     for (int i = 0; i < g_nmirror; i++)
-        if (g_mirror[i].host_id == id) {
+        if (g_mirror[i].host_id == id && g_mirror[i].from == from) {
             g_mirror[i].ai_form = k, memcpy(g_mirror[i].ai_tr, tr, sizeof tr), g_mirror[i].ai_tr_have = 1;
             break;
         }
@@ -8245,21 +8260,29 @@ static void ai_form_line(const char *line) {
 // requests raced its AI tick: the copy's Transform crashed the guest, ai46a/ai46b, a freed node).
 // A boss is fought locally in every game (boss_local), so its copy's AI is left alone: a Flux Construct's Transform is what crashed.
 
+static void eshot_ai_step(Cpu *c, uint64_t actor);   // coop_shots.inc
+static size_t eshot_lines(char *out, size_t cap);
+static int slots_mode(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("TOTK_COOP_AI_MODE");
+        on = e && !strcmp(e, "slots");
+        if (on) rt_log("coop: AI sync: slots mode (TOTK_COOP_AI_MODE): copies are asked for each of the owner's actions");
+    }
+    return on;
+}
 void coop_ai_step(Cpu *c, uint64_t bsa) {
-    if (!g_role || !ai_sync_on()) return;   // TASK-047: any game's copies (a mirror's local), not only a guest's
     uint64_t actor = 0;
-    if (!rd(bsa + 0x18, &actor, 8) || !actor) return;
+    if (!g_role || !rd(bsa + 0x18, &actor, 8) || !actor) return;
+    eshot_ai_step(c, actor);
+    if (!ai_sync_on()) return;   // TASK-047: any game's copies (a mirror's local), not only a guest's
     struct { int slot, verb; uint8_t raw[0x60]; const char *str; } todo[5];
     int ntodo = 0, have_tr = 0, tr[3], held_said = 0, host_brain = 0, transforming = 0, ask_form = 0, ask_brain = 0;
     const char *form = NULL;
     char name[48] = "", key[48];
     uint32_t brain = 0;
-    static int brain_mode = -1;   // brain mode: copies run their own brain on the owner's brain verb, no slot requests (the per-form
-    if (brain_mode < 0) {         // action sequences then ask for the actions themselves)
-        const char *e = getenv("TOTK_COOP_AI_MODE");
-        brain_mode = !(e && !strcmp(e, "slots"));
-        if (!brain_mode) rt_log("coop: AI sync: slots mode (TOTK_COOP_AI_MODE): copies are asked for each of the owner's actions");
-    }
+    int brain_mode = !slots_mode();   // copies run their own brain on the owner's brain verb, no slot requests (the per-form action
+                                      // sequences then ask for the actions themselves)
     ai_form_key(bsa, key);
     if (!rd(bsa + 0x58, &brain, 4)) return;
     double t = now_s();
@@ -8380,7 +8403,11 @@ static int flux_children(uint64_t core, uint64_t *out, int max) {
 static size_t part_lines(char *out, size_t cap);   // below (TASK-045)
 static size_t flux_lines(char *out, size_t cap, double t) {   // TASK-045: ordinary enemies' things only; a Flux Construct sends
     (void)t;                                                       // nothing (a boss, fought locally in each game, PROP-008)
-    return part_lines(out, cap);
+    size_t n = part_lines(out, cap);
+    plat_mutex_lock(&g_lock);
+    n += eshot_lines(out + n, cap - n);
+    plat_mutex_unlock(&g_lock);
+    return n;
 }
 // ---- TASK-045 (PROP-005 stage 3, rest): an ordinary enemy's own things, what it holds, throws or fires (a Bokoblin's rock,
 // a Construct's rocket), found by the game's own links: the enemy's {parent, child} entries in the link table
@@ -8458,6 +8485,7 @@ static size_t part_lines(char *out, size_t cap) {
         for (int j = 0; j < g_ekids[k].n && len + 240 < cap; j++) {
             uint64_t a = g_ekids[k].a[j];
             float p[3], r[9];
+            if (shot_kind(g_ekids[k].nm[j]) == SHOT_ARROW) continue;   // an arrow: coop_shots.inc
             if (!a || in_set(live, nl, a) || !rd(a + POS_AT, p, 12) || !rd(a + ROT_AT, r, 36)) continue;   // still held: follows the hand
             int num = 0;
             for (int q = 0; q < j; q++) num += !strcmp(g_ekids[k].nm[q], g_ekids[k].nm[j]);
@@ -8603,6 +8631,8 @@ static void flux_follow_tick(double t) {
     }
     plat_mutex_unlock(&g_lock);
 }
+
+#include "coop_shots.inc"   // enemies' shots
 
 // TASK-047: the owner of placed enemy `ph` at p (unheld_owner_at's rule, the same in every game). TASK-119 gave unplaced ones to
 // the world reference; TASK-164 to their maker (below).
@@ -8754,6 +8784,8 @@ static void host_line(int id, char *line, size_t len) {
     else if (c == 'O' || c == 'U' || c == 'R' || c == 'J') objects_line(line);
     else if (c == 'E') enemy_line(line);   // TASK-047: a guest's own enemies, mirrored here too
     else if (c == 'F') flux_line(line);   // TASK-047: a guest's Constructs
+    else if (c == 'j') eshot_line(line);
+    else if (c == 'Z') ai_form_line(line);
     else if (c == 'i') items_line(line);   // TASK-057
     else if (c == 'b') breaks_line(line);   // TASK-058
     else if (c == 'y') p2_line(line);   // PROP-008 S1
@@ -8909,6 +8941,8 @@ static void guest_line(char *line) {
         ai_request_line(line);   // TASK-046
     } else if (line[0] == 'Z') {
         ai_form_line(line);   // TASK-046
+    } else if (line[0] == 'j') {
+        eshot_line(line);   // enemies' shots
     } else if (line[0] == 'E') enemy_line(line);   // TASK-047: shared with the host (guests' enemies)
     else if (line[0] == 'H') {   // TASK-047: another player's hit on an enemy this game owns
         unsigned long long id = 0;

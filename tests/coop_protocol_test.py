@@ -296,6 +296,33 @@ class CoopProtocolTest(unittest.TestCase):
         c1.close()   # "e t <id> 0" ends its event and its video (coop_cutscene.c)
         c2.wait_for(lambda l: l == 'e t 1 0')
 
+    def test_07_enemy_ai_and_shots(self):
+        port, _ = self.start_server()
+        c1, c2, c3 = Client(port), Client(port), Client(port)
+        for c in (c1, c2, c3):
+            self.addCleanup(c.close)
+            c.handshake()
+        c1.send('G!')
+        for c in (c2, c3):
+            c.wait_for(lambda l: l == 'G!')
+        # any player's enemies: their form (hanging, crawling) and what they shoot, in order and to everyone else, whatever map
+        c1.send('B 1 MainField')
+        c2.send('B 2 MainField')
+        c3.send('B 3 MinusField')
+        pose = '1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0'
+        lines = ['Z 5000001230 HangingUpsideDown -9 -9 -9 2',
+                 'j s 2 a1 5000001230 1 10.0000 20.0000 30.0000 0.50000 -0.25000 9.00000 NormalArrow',
+                 'j s 2 a2 5000001230 1 10.0000 20.0000 30.0000 0.50000 -0.25000 9.00000 Octarock_Bullet',
+                 f'j p 2 a2 10.500 20.000 30.000 {pose}',
+                 'j e 2 a2 12.000 19.000 34.000 3']
+        for line in lines:
+            c2.send(line)
+        for c in (c1, c3):
+            c.wait_for(lambda l: l == lines[-1])
+            self.assertEqual([l for l in c.lines if l[0] in 'Zj'], lines)
+        c2.pump(0.1)
+        self.assertFalse([l for l in c2.lines if l[0] in 'Zj'])   # never back to its sender
+
 
 if __name__ == '__main__':
     unittest.main()

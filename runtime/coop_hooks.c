@@ -323,19 +323,20 @@ static void host_battery(Cpu *c) {
     coop_battery_values(c);
 }
 
-void coop_shot(uint64_t shooter_comp, uint64_t shot, const float pos[3], const float dir[3]);   // coop.c (PROP-010): after a launch
-void coop_shot_before(uint64_t shooter_comp, uint64_t pos, uint64_t dir);   // coop.c (TASK-134): a figure's shot takes its player's aim
+void coop_shot(uint64_t shooter_comp, uint64_t shot, const float pos[3], const float dir[3], int flag);   // coop.c (PROP-010): after a launch
+void coop_shot_before(uint64_t shooter_comp, uint64_t shot, uint64_t *pos, uint64_t *dir, uint64_t *flag);   // coop.c (TASK-134): a figure's shot takes its player's aim, an enemy copy's its owner's
 int coop_figure_eu(uint64_t eu);   // coop.c (TASK-134): this EquipmentUser is another player's figure's
 // The Shooter launch 0x1bfbc44(shooter comp, shot info, ShootArg*, vec3* pos, bool, vec3* dir) at its three call sites: done, then
 // coop_shot looks at what was shot (every shooter in the game passes here: bows, enemies, rods; it filters to Link's fused parts).
 static void host_shot(Cpu *c) {
     uint64_t comp = c->x[0], shot = c->x[1];
     float pos[3] = {0, 0, 0}, dir[3] = {0, 0, 0};
-    coop_shot_before(comp, c->x[3], c->x[5]);   // TASK-134: may write a figure's shot's start and direction (x3, x5: vec3*)
+    coop_shot_before(comp, shot, &c->x[3], &c->x[5], &c->x[4]);   // may set the start and the aim (x3, x5: vec3*) of a figure's or a copy's shot
     if (c->x[3]) memcpy(pos, (const void *)(uintptr_t)c->x[3], 12);
     if (c->x[5]) memcpy(dir, (const void *)(uintptr_t)c->x[5], 12);
+    int flag = (int)(c->x[4] & 1);
     uint64_t r = rt_call(c, GUEST_SHOOT_LAUNCH, 6, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5]);
-    coop_shot(comp, shot, pos, dir);
+    coop_shot(comp, shot, pos, dir, flag);
     c->x[0] = r;
 }
 
