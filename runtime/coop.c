@@ -48,6 +48,7 @@
 
 #include "cfg.h"
 #include "coop_player.h"
+#include "coop_math.h"
 #include "coop_rules.h"
 #include "coop_relay.h"
 #include "coop_break_reset.h"   // TASK-171: which staying breaks come back
@@ -182,7 +183,7 @@ typedef struct {
     uint64_t actor;           // what the slots were found for
     int n, slot[MAX_BODY];
     double off[MAX_BODY][3];  // slot position - actor position
-    int qmode;                // 0 don't write the quaternion; 1 from the matrix as stored; 2 from its transpose
+    BodyFit fit[MAX_BODY];    // enemies (body_find): each body's place and rotation on the actor (coop_math.h)
     // objects (body_find_near): the body turns with the actor around the actor's place (coop-tests 119)
     int near, t;              // t: the actor's matrix taken transposed (the convention whose quaternion fits the body's)
     double loc[3];            // the body's centre in the actor's own frame
@@ -198,50 +199,6 @@ static uint64_t body_array(void) {
         !rd64(b + BODY_P2, &arr) || !plausible(arr))
         return 0;
     return arr;
-}
-
-// quaternion (x, y, z, w) from a row-major 3x3 rotation; transposed if t
-static void mat_quat(const float r[9], int t, float q[4]) {
-    float m[9];
-    for (int i = 0; i < 9; i++) m[i] = t ? r[(i % 3) * 3 + i / 3] : r[i];
-    float tr = m[0] + m[4] + m[8];
-    if (tr > 0) {
-        float s = sqrtf(tr + 1) * 2;
-        q[3] = s / 4, q[0] = (m[7] - m[5]) / s, q[1] = (m[2] - m[6]) / s, q[2] = (m[3] - m[1]) / s;
-    } else if (m[0] > m[4] && m[0] > m[8]) {
-        float s = sqrtf(1 + m[0] - m[4] - m[8]) * 2;
-        q[3] = (m[7] - m[5]) / s, q[0] = s / 4, q[1] = (m[1] + m[3]) / s, q[2] = (m[2] + m[6]) / s;
-    } else if (m[4] > m[8]) {
-        float s = sqrtf(1 + m[4] - m[0] - m[8]) * 2;
-        q[3] = (m[2] - m[6]) / s, q[0] = (m[1] + m[3]) / s, q[1] = s / 4, q[2] = (m[5] + m[7]) / s;
-    } else {
-        float s = sqrtf(1 + m[8] - m[0] - m[4]) * 2;
-        q[3] = (m[3] - m[1]) / s, q[0] = (m[2] + m[6]) / s, q[1] = (m[5] + m[7]) / s, q[2] = s / 4;
-    }
-}
-static float quat_diff(const float a[4], const float b[4]) {   // 0 when the same rotation (q and -q are)
-    float d = 0, s = 0;
-    for (int i = 0; i < 4; i++) d += fabsf(a[i] - b[i]), s += fabsf(a[i] + b[i]);
-    return d < s ? d : s;
-}
-
-static void quat_mul(const float a[4], const float b[4], float o[4]) {   // a * b, (x, y, z, w)
-    float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
-    float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
-    float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
-    float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
-    o[0] = x, o[1] = y, o[2] = z, o[3] = w;
-}
-
-static void mat_apply(const float r[9], int t, const double v[3], double o[3], int inverse) {   // M v or M^T v
-    for (int i = 0; i < 3; i++) {
-        double acc = 0;
-        for (int j = 0; j < 3; j++) {
-            int row = inverse ? j : i, col = inverse ? i : j;
-            acc += (t ? r[col * 3 + row] : r[row * 3 + col]) * v[j];
-        }
-        o[i] = acc;
-    }
 }
 
 static uint8_t g_body_buf[BODY_SLOTS * BODY_SLOT];
@@ -278,6 +235,9 @@ static int multi_body(const char *name) {
     return 0;
 }
 #define CAPSULE_EXACT_M 0.05   // the capsule's centre is the actor's place (0.00 m in every coop-tests 163 body log)
+// A capsule search that found nothing falls back to the actor's main rigid body by the game's own ids (body_slot_of), but only one
+// that lies along the actor's axis: what the ids give for each kind of enemy has not been seen in play yet, so every find logs both.
+static int body_slot_of(uint64_t actor, uint64_t arr);
 // Finds the actor's body slots. Returns how many (0 = none; then nothing is written). `what` is the actor's name for an
 // enemy (a multi-body kind takes its capsule only), else a label for the log.
 static int body_find(uint64_t actor, Body *b, const char *what) {
@@ -293,27 +253,37 @@ static int body_find(uint64_t actor, Body *b, const char *what) {
         double s[3];
         memcpy(s, g_body_buf + (size_t)i * BODY_SLOT + BODY_POS, 24);
         double dx = s[0] - p[0], dy = s[1] - p[1], dz = s[2] - p[2];
-        if (!(fabs(dx) < 0.1 && fabs(dz) < 0.1 && dy > -0.1 && dy < 2.0)) continue;
+        if (!(dx * dx + dy * dy + dz * dz < (BODY_HIGH_M + 1) * (BODY_HIGH_M + 1))) continue;   // nearly every slot: elsewhere
+        double d[3] = {dx, dy, dz};
+        float q[4];
+        memcpy(q, g_body_buf + (size_t)i * BODY_SLOT, 16);
+        if (!body_fit(r, d, q, &b->fit[b->n])) continue;
         if (multi) {   // the capsule only: at the actor's place, turned as the actor
-            float q[4];
-            memcpy(q, g_body_buf + (size_t)i * BODY_SLOT, 16);
             if (!(fabs(dx) < CAPSULE_EXACT_M && fabs(dy) < CAPSULE_EXACT_M && fabs(dz) < CAPSULE_EXACT_M) ||
                 !(quat_diff(q, rq[0]) < 0.05f || quat_diff(q, rq[1]) < 0.05f))
                 continue;
         }
         b->slot[b->n] = i, b->off[b->n][0] = dx, b->off[b->n][1] = dy, b->off[b->n][2] = dz, b->n++;
     }
+    int main_slot = body_slot_of(actor, arr), by_ids = 0;
+    if (!b->n && !multi && main_slot >= 0) {   // hanging with an upright matrix: its body lies the other way along the axis
+        double c[3], d[3], loc[3];
+        float q[4];
+        memcpy(c, g_body_buf + (size_t)main_slot * BODY_SLOT + BODY_POS, 24), memcpy(q, g_body_buf + (size_t)main_slot * BODY_SLOT, 16);
+        for (int k = 0; k < 3; k++) d[k] = c[k] - p[k];
+        mat_apply(r, 0, d, loc, 1);
+        if (fabs(loc[0]) < BODY_SIDE_M && fabs(loc[2]) < BODY_SIDE_M && fabs(loc[1]) < BODY_HIGH_M) {
+            static const double none[3];
+            body_fit(r, none, q, &b->fit[0]);   // the rotation's part; the place is this one
+            memcpy(b->fit[0].loc, loc, sizeof loc), memcpy(b->off[0], d, sizeof d), b->slot[0] = main_slot, b->n = 1, by_ids = 1;
+        }
+    }
     if (b->n) {
         b->actor = actor;
-        // write the quaternion only if the slot's matches the actor's own rotation one way or the other
-        float have[4], q0[4], q1[4];
-        memcpy(have, g_body_buf + (size_t)b->slot[0] * BODY_SLOT, 16);
-        mat_quat(r, 0, q0), mat_quat(r, 1, q1);
-        float d0 = quat_diff(have, q0), d1 = quat_diff(have, q1);
-        b->qmode = d0 < 0.05f ? 1 : d1 < 0.05f ? 2 : 0;
-        rt_log("coop: body: %s %#llx: %d slot(s), first %d %.2f m up; quaternion %.3f %.3f %.3f %.3f (%s)%s", what,
-               (unsigned long long)actor, b->n, b->slot[0], b->off[0][1], have[0], have[1], have[2], have[3],
-               b->qmode == 1 ? "matches the rotation" : b->qmode == 2 ? "matches the rotation transposed" : "no match: not written",
+        const float *rel = b->fit[0].rel;
+        rt_log("coop: body: %s %#llx: %d slot(s), first %d %.2f m up its own axis, turned %.3f %.3f %.3f %.3f on it%s; its main rigid body is slot %d%s%s", what,
+               (unsigned long long)actor, b->n, b->slot[0], b->fit[0].loc[1], rel[0], rel[1], rel[2], rel[3], b->fit[0].t ? " (transposed)" : "",
+               main_slot, by_ids ? " (taken: the search found none)" : main_slot == b->slot[0] || (b->n > 1 && main_slot == b->slot[1]) ? " (the same)" : " (another)",
                multi ? " (the capsule: a multi-body kind)" : "");
     } else {
         unsigned n;
@@ -325,7 +295,7 @@ static int body_find(uint64_t actor, Body *b, const char *what) {
 }
 
 // An object's body (coop-tests 118): its centre need not sit over the actor's place as a capsule's does (a rocket's
-// didn't), so the nearest slot within `radius` metres either way; no quaternion written (qmode 0). `pre` (a copy we
+// didn't), so the nearest slot within `radius` metres either way; no quaternion written. `pre` (a copy we
 // spawned: the slots' centres just before the spawn) leaves out every slot that was already there, unmoved: the
 // nearest slot can be a neighbour's (Saito's J-031 pair run: a fan's copy took the cart board's body 0.9 m away).
 // The slot of an actor's main rigid body, by the game's own ids (TASK-044; Fable static read 2026-11-27, scratchpad fable-slot/):
@@ -435,8 +405,7 @@ static int body_place(Body *b, const float to[3], const float rot[9]) {
         if (b->turn) wr(s, q, 16);
         return 1;
     }
-    float q[4];
-    if (rot && b->qmode) mat_quat(rot, b->qmode == 2, q);
+    int still = rot && rot_tipped(rot);   // on a ceiling or a wall: its fall must not build up between the writes
     for (int k = 0; k < b->n; k++) {
         uint64_t s = arr + (uint64_t)b->slot[k] * BODY_SLOT;
         double cur[3];
@@ -452,9 +421,12 @@ static int body_place(Body *b, const float to[3], const float rot[9]) {
             return 0;
         }
         double v[3] = {to[0] + b->off[k][0], to[1] + b->off[k][1], to[2] + b->off[k][2]};
+        float q[4];
+        if (rot) body_pose(&b->fit[k], to, rot, v, q), wr(s, q, 16);
         wr(s + BODY_POS, v, 24);
         if (k == 0) memcpy(b->wrote, v, sizeof b->wrote), b->wrote_ok = 1;
-        if (rot && b->qmode) wr(s, q, 16);
+        static const uint8_t zero[0x18];   // the velocities (the fields: the object branch above)
+        if (still) wr(s + 0x28, zero, 0x18), wr(s + 0x60, zero, 0xc), wr(s + 0x70, zero, 0xc);
     }
     return 1;
 }
@@ -852,6 +824,9 @@ typedef struct {
     double near_since;    // when the guest's Link came within MIRROR_NEAR_M of it (0: not near)
     int far_said;         // "too far" logged for it
     double bound_at;      // when local was bound (an enemy walk older than this can't judge it gone)
+    double pin_at;        // clinging since (its pose pinned), 0 not; the hook's count for it then; logged
+    uint32_t pin_hits;
+    int pin_said;
     int ai_have;          // TASK-046: the host's AI state for it came (E line tail "a <brain> <5 slot verbs>")
     int ai_brain, ai_verb[5];   // the host's brain verb and slot verbs
     int ai_done[5];       // the slot verbs this copy was last asked for (-2: none yet)
@@ -3735,19 +3710,7 @@ static void mirror_at(const Mirror *m, double t, float pos[3], float rot[9]) {
         if (f < 0) f = 0;
         if (dx * dx + dy * dy + dz * dz > MIRROR_JUMP_M * MIRROR_JUMP_M) f = 1;
         for (int k = 0; k < 3; k++) pos[k] = a->pos[k] + f * (b->pos[k] - a->pos[k]);
-        // the rotation: blend, then make its rows square again (Gram-Schmidt); a half turn blends to nothing: take b
-        float r[9];
-        for (int k = 0; k < 9; k++) r[k] = a->rot[k] + f * (b->rot[k] - a->rot[k]);
-        float l0 = sqrtf(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
-        if (!(l0 > 0.1f)) { memcpy(rot, b->rot, 36); return; }
-        for (int k = 0; k < 3; k++) r[k] /= l0;
-        float d = r[0] * r[3] + r[1] * r[4] + r[2] * r[5];
-        for (int k = 0; k < 3; k++) r[3 + k] -= d * r[k];
-        float l1 = sqrtf(r[3] * r[3] + r[4] * r[4] + r[5] * r[5]);
-        if (!(l1 > 0.1f)) { memcpy(rot, b->rot, 36); return; }
-        for (int k = 0; k < 3; k++) r[3 + k] /= l1;
-        r[6] = r[1] * r[5] - r[2] * r[4], r[7] = r[2] * r[3] - r[0] * r[5], r[8] = r[0] * r[4] - r[1] * r[3];
-        memcpy(rot, r, 36);
+        rot_between(a->rot, b->rot, f, rot);
         return;
     }
 }
@@ -6794,6 +6757,7 @@ static int item_bind(uint64_t a, const char *name, void *ctx) {
 }
 // The game thread, every frame (game calls: spawn, delete, the pick-up, set-transform).
 static void pin_set(uint64_t actor, const float p[3], const float r[9]);   // below (TASK-046's pose pin)
+static uint32_t pin_hits(uint64_t actor);
 // PROP-010: a thrown weapon's display copy driven the way the game's own throw moves it (Fable 2026-11-29, 0x1b6a290 / drop
 // 0x1b67340): on its rigid body rb = [obj+0x150] directly, 0x25a450(rb, mtx34) set transform and 0x567750(rb, &vel, 0) linear
 // velocity (the owner's, from its last two poses), each frame; kActorSetTransform zeroes the velocity, and the copy sank (hp7).
@@ -7951,6 +7915,14 @@ static void mirrors_tick(Cpu *c, double t) {
             }
             place(m->local, at);
             wr(m->local + ROT_AT, turn, 36);
+            if (rot_tipped(turn)) {   // on a ceiling or a wall: drawn there after the physics step too, whatever its controller did
+                pin_set(m->local, at, turn);
+                if (!m->pin_at) m->pin_at = t, m->pin_hits = pin_hits(m->local);
+                else if (!m->pin_said && t - m->pin_at > 2)
+                    m->pin_said = 1, rt_log("coop: %s's copy %#llx clings: its pose held %u times in %.1f s by the pose hook%s", m->name,
+                                            (unsigned long long)m->local, pin_hits(m->local) - m->pin_hits, t - m->pin_at,
+                                            pin_hits(m->local) == m->pin_hits ? " (this kind does not pass it: only its body is held)" : "");
+            } else m->pin_at = 0;
             mirror_life(m, t);
             ai_follow(c, m);   // TASK-046 (TOTK_COOP_AI_SYNC=1)
             continue;
@@ -8526,6 +8498,12 @@ static void flux_line(const char *line) {
 enum { PIN_MAX = 128 };
 static struct { uint64_t actor; float m[12]; double at; } g_pin[PIN_MAX];
 static volatile uint64_t g_pin_actor[PIN_MAX];
+static volatile uint32_t g_pin_hits[PIN_MAX];   // how often the hook drew it at its pinned pose
+static uint32_t pin_hits(uint64_t actor) {
+    for (int i = 0; i < PIN_MAX; i++)
+        if (g_pin_actor[i] == actor) return __atomic_load_n(&g_pin_hits[i], __ATOMIC_RELAXED);
+    return 0;
+}
 static int g_npin;   // entries ever filled (atomic): 0 = nothing pinned in this game, the hook's whole cost is this load
 static PlatMutex g_pin_lock = PLAT_MUTEX_INIT;
 static void pin_set(uint64_t actor, const float p[3], const float r[9]) {   // under g_lock (game thread)
@@ -8564,7 +8542,7 @@ void coop_pose_override(uint64_t actor, uint64_t m34) {
     plat_mutex_lock(&g_pin_lock);
     if (g_pin[hit].actor == actor && now_s() - g_pin[hit].at < 0.25) memcpy(m, g_pin[hit].m, sizeof m), ok = 1;
     plat_mutex_unlock(&g_pin_lock);
-    if (ok) wr(m34, m, sizeof m);
+    if (ok) wr(m34, m, sizeof m), __atomic_add_fetch(&g_pin_hits[hit], 1, __ATOMIC_RELAXED);
 }
 
 // Guest (the game thread, every frame): each thing of another game's enemy seen lately (TASK-045 parts) is bound to the
@@ -8604,20 +8582,7 @@ static void flux_follow_tick(double t) {
             if (f < 1 && dx * dx + dy * dy + dz * dz < 25) {
                 if (f < 0) f = 0;
                 for (int i = 0; i < 3; i++) sp[i] = b->prev_pos[i] + (float)f * (b->pos[i] - b->prev_pos[i]);
-                float rr[9];
-                for (int i = 0; i < 9; i++) rr[i] = b->prev_rot[i] + (float)f * (b->rot[i] - b->prev_rot[i]);
-                float l0 = sqrtf(rr[0] * rr[0] + rr[1] * rr[1] + rr[2] * rr[2]);
-                if (l0 > 0.1f) {   // square the rows again (Gram-Schmidt), as mirror_at
-                    for (int i = 0; i < 3; i++) rr[i] /= l0;
-                    float d = rr[0] * rr[3] + rr[1] * rr[4] + rr[2] * rr[5];
-                    for (int i = 0; i < 3; i++) rr[3 + i] -= d * rr[i];
-                    float l1 = sqrtf(rr[3] * rr[3] + rr[4] * rr[4] + rr[5] * rr[5]);
-                    if (l1 > 0.1f) {
-                        for (int i = 0; i < 3; i++) rr[3 + i] /= l1;
-                        rr[6] = rr[1] * rr[5] - rr[2] * rr[4], rr[7] = rr[2] * rr[3] - rr[0] * rr[5], rr[8] = rr[0] * rr[4] - rr[1] * rr[3];
-                        memcpy(sr, rr, 36);
-                    }
-                }
+                rot_between(b->prev_rot, b->rot, (float)f, sr);
             }
         }
         pin_set(b->local, sp, sr);   // drawn at this pose after the physics step too (coop_pose_override)

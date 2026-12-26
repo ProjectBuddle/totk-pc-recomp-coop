@@ -507,7 +507,7 @@ static void sp_tick(Cpu *c, double wall) {
             continue;
         }
         float r[9];
-        p2_q2r(in[i].q, r);
+        quat_to_rot9(in[i].q, r);
         uint64_t rec = sp_create(c, in[i].name, in[i].p, r);
         if (!rec) continue;
         s = &g_sp[g_nsp++];
@@ -576,7 +576,7 @@ static void sp_fallback(Cpu *c, uint64_t key, const float p[3], const float q[4]
     float dx = p[0] - me[0], dy = p[1] - me[1], dz = p[2] - me[2];
     if (!(dx * dx + dy * dy + dz * dz <= MOVE_NEAR_M * MOVE_NEAR_M)) return;
     float r[9];
-    p2_q2r(q, r);
+    quat_to_rot9(q, r);
     uint64_t rec = sp_create(c, name, p, r);
     if (!rec) return;
     SpThing *s = &g_sp[g_nsp++];

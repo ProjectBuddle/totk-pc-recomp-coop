@@ -8,6 +8,7 @@
 
 #include "coop_game.h"
 #include "coop_idle.h"
+#include "coop_math.h"
 #include "coop_rules.h"
 #include "input_map.h"
 
@@ -224,7 +225,111 @@ static void gear_swapped_pieces_go(void) {
     CHECK(spilled == 13 && w.n == PIECE_OLD_MAX && sp.actor == 112);   // never more than it holds, none lost
 }
 
+// ---- rotations and where a body sits (coop_math.h)
+static void turn(float ax, float ay, float az, float deg, float r[9]) {
+    float n = sqrtf(ax * ax + ay * ay + az * az), a = deg * (float)M_PI / 360, s = sinf(a) / n;
+    float q[4] = {ax * s, ay * s, az * s, cosf(a)};
+    quat_to_rot9(q, r);
+}
+static float rot_off(const float a[9], const float b[9]) {
+    float m = 0;
+    for (int i = 0; i < 9; i++) m = fmaxf(m, fabsf(a[i] - b[i]));
+    return m;
+}
+static int is_rotation(const float r[9]) {
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            float d = r[3 * i] * r[3 * j] + r[3 * i + 1] * r[3 * j + 1] + r[3 * i + 2] * r[3 * j + 2];
+            if (!(fabsf(d - (i == j)) < 1e-4f)) return 0;
+        }
+    return r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6]) > 0;
+}
+static const float kAxes[][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}, {-1, 2, 3}, {3, -1, -2}};
+static void math_quat_round_trip(void) {   // mat_quat and quat_to_rot9 are of one convention, at every turn
+    for (size_t a = 0; a < sizeof kAxes / sizeof *kAxes; a++)
+        for (int deg = -180; deg <= 180; deg += 15) {
+            float r[9], q[4], b[9], tr[9], qt[4];
+            turn(kAxes[a][0], kAxes[a][1], kAxes[a][2], (float)deg, r);
+            mat_quat(r, 0, q), quat_to_rot9(q, b);
+            CHECK(is_rotation(r) && rot_off(r, b) < 1e-4f);
+            mat_quat(r, 1, qt), quat_to_rot9(qt, b);   // transposed: the turn back
+            for (int i = 0; i < 9; i++) tr[i] = r[(i % 3) * 3 + i / 3];
+            CHECK(rot_off(tr, b) < 1e-4f);
+        }
+    float r[9];
+    turn(0, 1, 0, 90, r);
+    CHECK(fabsf(r[2] - 1) < 1e-5f && fabsf(r[8]) < 1e-5f);   // a quarter turn left: it faces +x (the third column)
+}
+static void math_rot_between(void) {
+    for (size_t a = 0; a < sizeof kAxes / sizeof *kAxes; a++) {
+        float from[9], to[9], mid[9], want[9];
+        turn(kAxes[a][0], kAxes[a][1], kAxes[a][2], 20, from), turn(kAxes[a][0], kAxes[a][1], kAxes[a][2], 140, to);
+        for (int i = 0; i <= 10; i++) {   // at a steady rate
+            rot_between(from, to, (float)i / 10, mid);
+            turn(kAxes[a][0], kAxes[a][1], kAxes[a][2], 20 + 12.0f * (float)i, want);
+            CHECK(rot_off(mid, want) < 1e-3f);
+        }
+        float up[9], down[9];   // dropping off a ceiling: a half turn, always a rotation, never nothing
+        turn(0, 1, 0, 0, up), turn(kAxes[a][0], kAxes[a][1], kAxes[a][2], 180, down);
+        for (int i = 0; i <= 20; i++) {
+            rot_between(down, up, (float)i / 20, mid);
+            CHECK(is_rotation(mid));
+        }
+        rot_between(down, up, 0, mid);
+        CHECK(rot_off(mid, down) < 1e-3f);
+        rot_between(down, up, 1, mid);
+        CHECK(rot_off(mid, up) < 1e-3f);
+    }
+    const float zero[9] = {0};
+    float up[9], out[9];
+    turn(0, 1, 0, 0, up);
+    rot_between(zero, up, 0.5f, out);
+    for (int i = 0; i < 9; i++) CHECK(isfinite(out[i]));
+}
+static void math_body_in_own_frame(void) {
+    const float id[4] = {0, 0, 0, 1};
+    BodyFit f;
+    float up[9], hang[9], wall[9];
+    turn(0, 1, 0, 70, up), turn(0, 0, 1, 180, hang), turn(1, 0, 0, 90, wall);
+    CHECK(body_fit(up, (double[3]){0, 0.9, 0}, id, &f) && !body_fit(up, (double[3]){0, -0.9, 0}, id, &f));
+    CHECK(body_fit(hang, (double[3]){0, -0.9, 0}, id, &f) && fabs(f.loc[1] - 0.9) < 1e-5);   // a Horriblin on the ceiling
+    CHECK(!body_fit(hang, (double[3]){0, 0.9, 0}, id, &f));
+    CHECK(body_fit(wall, (double[3]){0, 0, 0.9}, id, &f) && !body_fit(wall, (double[3]){0, 0.9, 0}, id, &f));
+    CHECK(!body_fit(up, (double[3]){0.2, 0.9, 0}, id, &f) && !body_fit(up, (double[3]){0, 2.1, 0}, id, &f));   // the limits stay
+    CHECK(rot_tipped(hang) && rot_tipped(wall) && !rot_tipped(up));
+}
+static void math_body_follows(void) {   // found hanging, put standing elsewhere: each body keeps its own place and turn on the actor
+    float hang[9], stand[9], q[2][4], rel[2][9], b[9], want[9];
+    turn(0, 0, 1, 180, hang), turn(0, 1, 0, 35, stand);
+    turn(0, 1, 0, 90, rel[0]), turn(1, 0, 0, 50, rel[1]);   // neither is turned as the actor
+    const double up[2] = {0.5, 1.4};
+    for (int t = 0; t < 2; t++)
+        for (int k = 0; k < 2; k++) {
+            float qa[4], qr[4];
+            mat_quat(hang, t, qa), mat_quat(rel[k], 0, qr), quat_mul(qa, qr, q[k]);   // the body's quaternion in either convention
+            BodyFit f;
+            CHECK(body_fit(hang, (double[3]){0, -up[k], 0}, q[k], &f));
+            double pos[3];
+            float got[4], to[3] = {10, 20, 30};
+            body_pose(&f, to, hang, pos, got);
+            CHECK(quat_diff(got, q[k]) < 1e-3f && fabs(pos[1] - (20 - up[k])) < 1e-5);
+            body_pose(&f, to, stand, pos, got);
+            CHECK(fabs(pos[0] - 10) < 1e-5 && fabs(pos[1] - (20 + up[k])) < 1e-5 && fabs(pos[2] - 30) < 1e-5);
+            if (f.t) continue;
+            quat_to_rot9(got, b), quat_to_rot9(q[k], want);
+            float d[2][3];   // the same direction on the actor before and after
+            for (int i = 0; i < 3; i++) {
+                double v0[3] = {want[1], want[4], want[7]}, v1[3] = {b[1], b[4], b[7]}, o0[3], o1[3];
+                mat_apply(hang, 0, v0, o0, 1), mat_apply(stand, 0, v1, o1, 1);
+                d[0][i] = (float)o0[i], d[1][i] = (float)o1[i];
+                CHECK(fabsf(d[0][i] - d[1][i]) < 1e-3f);
+            }
+        }
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+    {"math_quat_round_trip", math_quat_round_trip}, {"math_rot_between", math_rot_between},
+    {"math_body_in_own_frame", math_body_in_own_frame}, {"math_body_follows", math_body_follows},
     {"gear_placed_is_everyones", gear_placed_is_everyones}, {"gear_not_a_world_thing", gear_not_a_world_thing},
     {"gear_swapped_pieces_go", gear_swapped_pieces_go},
     {"idle_full_menu", idle_full_menu}, {"idle_input_restarts", idle_input_restarts}, {"idle_menu_button", idle_menu_button},

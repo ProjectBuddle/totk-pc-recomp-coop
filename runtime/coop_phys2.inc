@@ -207,12 +207,6 @@ static void p2_m2q(const float m[12], float q[4]) {   // row-major 3x4 -> quater
     else if (r11 > r22) { float s = sqrtf(1 + r11 - r00 - r22) * 2; q[3] = (r02 - r20) / s, q[0] = (r01 + r10) / s, q[1] = s / 4, q[2] = (r12 + r21) / s; }
     else { float s = sqrtf(1 + r22 - r00 - r11) * 2; q[3] = (r10 - r01) / s, q[0] = (r02 + r20) / s, q[1] = (r12 + r21) / s, q[2] = s / 4; }
 }
-static void p2_q2r(const float q[4], float r[9]) {   // quaternion -> row-major 3x3
-    float x = q[0], y = q[1], z = q[2], w = q[3];
-    r[0] = 1 - 2 * (y * y + z * z), r[1] = 2 * (x * y - z * w), r[2] = 2 * (x * z + y * w);
-    r[3] = 2 * (x * y + z * w), r[4] = 1 - 2 * (x * x + z * z), r[5] = 2 * (y * z - x * w);
-    r[6] = 2 * (x * z - y * w), r[7] = 2 * (y * z + x * w), r[8] = 1 - 2 * (x * x + y * y);
-}
 static int p2_pose(uint64_t rb, float p[3], float q[4]) {
     float m[12];
     if (!rb || !rd(rb + 0x98, m, 48)) return 0;
@@ -220,18 +214,6 @@ static int p2_pose(uint64_t rb, float p[3], float q[4]) {
     p[0] = m[3], p[1] = m[7], p[2] = m[11];
     p2_m2q(m, q);
     return 1;
-}
-static void p2_qnorm(float q[4]) {
-    float n = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
-    if (n > 1e-6f) for (int i = 0; i < 4; i++) q[i] /= n;
-}
-static void p2_slerp(const float a[4], const float b0[4], float u, float out[4]) {
-    float b[4] = {b0[0], b0[1], b0[2], b0[3]};
-    float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-    if (d < 0) d = -d, b[0] = -b[0], b[1] = -b[1], b[2] = -b[2], b[3] = -b[3];
-    if (d > 0.9995f) { for (int i = 0; i < 4; i++) out[i] = a[i] + (b[i] - a[i]) * u; p2_qnorm(out); return; }
-    float th = acosf(d), s = sinf(th), wa = sinf((1 - u) * th) / s, wb = sinf(u * th) / s;
-    for (int i = 0; i < 4; i++) out[i] = a[i] * wa + b[i] * wb;
 }
 // The rotation that takes a to b as a rotation vector (axis * angle, rad).
 static void p2_qdiff(const float a[4], const float b[4], float w[3]) {
@@ -816,7 +798,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
                 int in_flight = rec && rd(rec + 0x98, &rf, 4) && (rf & 0xc0000);   // the game's own in-flight bits (0x5993d0)
                 if (rec && have_target && !in_flight && !leaving && (at_rest_now || (!rest && wall >= f->turn_at))) {
                     float r[9];
-                    p2_q2r(tq, r);
+                    quat_to_rot9(tq, r);
                     if (!f->orig_saved || f->orig_rec != rec)   // TASK-164: its own pose, put back if the follow ends by a death
                         f->orig_saved = rd(rec + 0x40, f->orig_p, 12) && rd(rec + 0x4c, f->orig_r, 36), f->orig_rec = rec;
                     wr(rec + 0x40, tp, 12), wr(rec + 0x4c, r, 36);
@@ -911,7 +893,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
         f->frames++;
         if (err > P2_SNAP_M) {
             float r[9], sv[3] = {0, 0, 0}, sw[3] = {0, 0, 0};
-            p2_q2r(tq, r);
+            quat_to_rot9(tq, r);
             actor_set_transform(c, f->a, tp, r);
             const P2Sample *nw = &f->ring[(f->head + P2_RING - 1) % P2_RING];
             if (nw->have_vel) memcpy(sv, nw->v, 12), memcpy(sw, nw->w, 12);

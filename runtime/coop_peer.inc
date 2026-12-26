@@ -85,13 +85,6 @@ static int peer_equip_one(Cpu *c, uint64_t eu, int slot, const char *name, uint3
     return (int)(rt_call(c, kEquipWrap, 6, eu, (uint64_t)slot, (uint64_t)(uintptr_t)&ref, (uint64_t)variant, (uint64_t)0, (uint64_t)1) & 1);
 }
 
-static void quat_to_rot9(const float q[4], float r[9]) {   // x, y, z, w -> row-major 3x3 (columns: the turned axes, as ROT_AT)
-    float x = q[0], y = q[1], z = q[2], w = q[3];
-    r[0] = 1 - 2 * (y * y + z * z), r[1] = 2 * (x * y - z * w), r[2] = 2 * (x * z + y * w);
-    r[3] = 2 * (x * y + z * w), r[4] = 1 - 2 * (x * x + z * z), r[5] = 2 * (y * z - x * w);
-    r[6] = 2 * (x * z - y * w), r[7] = 2 * (y * z + x * w), r[8] = 1 - 2 * (x * x + y * y);
-}
-
 // The copy's body model: the only object with the vtable of Link's body model reachable from it (not through +8: other
 // actors), checked to sit where the copy is (pose_model_of_copy's search, per actor).
 // An actor's body model, deterministically (Saito 2026-11-29: no memory searches): its model component [[actor+0x228]+8] and the
