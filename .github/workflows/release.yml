@@ -7,21 +7,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.5.3-coop.1.1.5)'
+        description: 'Release tag (e.g. v0.5.4-coop.1.1.5)'
         required: true
-        default: 'v0.5.3-coop.1.1.5'
+        default: 'v0.5.4-coop.1.1.5'
       addon_version:
-        description: 'Add-on version string (e.g. 1.1.5-v0.5.3)'
+        description: 'Add-on version string (e.g. 1.1.5-v0.5.4)'
         required: true
-        default: '1.1.5-v0.5.3'
+        default: '1.1.5-v0.5.4'
 
 permissions:
   contents: write
 
 env:
   UPSTREAM_REPO: valentderah/totk-pc-recomp
-  UPSTREAM_TAG: v0.5.3
-  DEFAULT_ADDON_VERSION: 1.1.5-v0.5.3
+  UPSTREAM_TAG: v0.5.4
+  DEFAULT_ADDON_VERSION: 1.1.5-v0.5.4
   SNIPER_URL: https://repo.steampowered.com/steamrt-images-sniper/snapshots/3.0.20261021.266025/com.valvesoftware.SteamRuntime.Sdk-amd64%2Ci386-sniper-sysroot.tar.gz
   SNIPER_SHA256: 8f71947035f97925a311b2ed753f22efcf2f13d6f1631945b8e537f8903ce2cf
   ASTCENC_TAG: 5.3.0
@@ -44,10 +44,10 @@ jobs:
           python3 -m pip install -q -r tools/requirements-installer.txt
           python3 tests/installer_test.py -q
 
-      - name: Download official upstream v0.5.3 Linux AppImage
+      - name: Download official upstream v0.5.4 Linux AppImage
         run: |
           mkdir -p /tmp/upstream-linux
-          curl -fSL "https://github.com/${UPSTREAM_REPO}/releases/download/${UPSTREAM_TAG}/TotK-Setup-0.5.3-x86_64-pgo.AppImage" \
+          curl -fSL "https://github.com/${UPSTREAM_REPO}/releases/download/${UPSTREAM_TAG}/TotK-Setup-0.5.4-x86_64-pgo.AppImage" \
             -o /tmp/upstream-linux/TotK-Setup.AppImage
           chmod +x /tmp/upstream-linux/TotK-Setup.AppImage
           (cd /tmp/upstream-linux && ./TotK-Setup.AppImage --appimage-extract >/dev/null)
@@ -130,11 +130,11 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Download official upstream v0.5.3 Windows setup
+      - name: Download official upstream v0.5.4 Windows setup
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path C:\upstream-win | Out-Null
-          curl.exe -fSL "https://github.com/${env:UPSTREAM_REPO}/releases/download/${env:UPSTREAM_TAG}/TotK-Setup-0.5.3-windows.zip" `
+          curl.exe -fSL "https://github.com/${env:UPSTREAM_REPO}/releases/download/${env:UPSTREAM_TAG}/TotK-Setup-0.5.4-windows.zip" `
             -o C:\upstream-win\TotK-Setup.zip
           Expand-Archive -Path C:\upstream-win\TotK-Setup.zip -DestinationPath C:\upstream-win\setup -Force
           $setup = (Get-ChildItem C:\upstream-win\setup -Recurse -Filter VERSION | Select-Object -First 1).DirectoryName
@@ -208,21 +208,16 @@ jobs:
           TAG="${{ inputs.tag || github.ref_name }}"
           ADDON_VER="${{ inputs.addon_version || env.DEFAULT_ADDON_VERSION }}"
           cat > /tmp/release-notes.md <<EOF
-          # TotK Recomp Multiplayer ${ADDON_VER} (on TotK Recomp v0.5.3)
+          # TotK Recomp Multiplayer ${ADDON_VER} (on TotK Recomp v0.5.4)
 
-          Windows & Linux x86-64 add-on and standalone dedicated server releases of Josh & Saito's MIT-licensed **TotK Recomp Multiplayer v1.1.5** (protocol v9), forward-ported onto **\`valentderah/totk-pc-recomp\` \`v0.5.3\`** (\`0.5.3+63570a36\`).
+          Windows & Linux x86-64 add-on and standalone dedicated server releases of **TotK Recomp Multiplayer**, forward-ported onto **\`valentderah/totk-pc-recomp\` \`v0.5.4\`**.
 
-          > **No Nintendo game files, keys, or saves are included.** You must first install official [TotK Recomp v0.5.3](https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.5.3) with your own legally dumped **1.4.3** game files (co-op requires game version **1.4.3**).
+          > **No Nintendo game files, keys, or saves are included.** You must first install official [TotK Recomp v0.5.4](https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.5.4) with your own legally dumped **1.4.3** game files (co-op requires game version **1.4.3**).
 
           ## What's Included
           - **\`TotK-Recomp-Multiplayer-${ADDON_VER}-windows.zip\`** — Windows add-on installer, co-op launcher, server app, \`totk-coop-server.exe\`, and \`astcenc.exe\`.
           - **\`TotK-Recomp-Multiplayer-${ADDON_VER}-linux.zip\`** — Linux x86-64 add-on installer (\`install.sh\`), launchers, glibc-portable \`totk-coop-server\`, \`astcenc\`, and bundled Linux sysroot headers needed to compile the co-op runtime from source.
           - **\`TotK-Recomp-Multiplayer-Server-${ADDON_VER}-windows.zip\`** / **\`-linux.tar.gz\`** — Standalone dedicated co-op server (no game files required).
-
-          ## Changes for \`v0.5.3\` Compatibility
-          - Merged all \`v0.5.2 -> v0.5.3\` upstream improvements (draw distance actor heap, 2-arg \`VK_MEM_USE\`/\`VK_MEM_PICK\`, thread-safe SDL gamepad polling, in-game updater UI).
-          - Relocated \`HOST_DROP_SPAWN\` from \`RT_PATCH_PAGE+0xe30\` to \`+0xe40\` in \`runtime/coop_drops.c\` and \`recomp/patches-v143.d/coop.txt\` to avoid colliding with \`v0.5.3\`'s \`runtime/exit_buttons.c\`.
-          - Verified end-to-end compilation of every runtime source against the official \`v0.5.3\` Windows and Linux setups in GitHub Actions.
           EOF
 
           REPO="${{ github.repository }}"
@@ -231,6 +226,6 @@ jobs:
             gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/release-notes.md
           else
             gh release create "$TAG" * --repo "$REPO" \
-              --title "TotK Recomp Multiplayer ${ADDON_VER} (TotK Recomp v0.5.3)" \
+              --title "TotK Recomp Multiplayer ${ADDON_VER} (TotK Recomp v0.5.4)" \
               --notes-file /tmp/release-notes.md
           fi
