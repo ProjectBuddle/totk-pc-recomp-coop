@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Windows and Linux add-on + standalone server releases for TotK Recomp Multiplayer (v2.0.0 on v0.5.4).
+"""Build Windows and Linux add-on + standalone server releases for TotK Recomp Multiplayer (v2.1.0-rc1 on v0.5.4).
 
 Usage:
     python3 tools/make_coop_addon.py --os linux --upstream-setup /path/to/unpacked-TotK-Setup-0.5.4 \
@@ -33,8 +33,8 @@ import modules  # noqa: E402
 UPSTREAM_TAG = 'v0.5.4'
 UPSTREAM_URL = 'https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.5.4'
 DEFAULT_UPSTREAM_VERSION = '0.5.4+b0bafd03'
-DEFAULT_VERSION = '2.0.0-v0.5.4'
-CORE_LEVEL = 7
+DEFAULT_VERSION = '2.1.0-rc1-v0.5.4'
+CORE_LEVEL = 8
 
 # Repo paths that belong to repo-only tooling/tests and do not go into the player add-on payload.
 SKIP_PREFIXES = (
