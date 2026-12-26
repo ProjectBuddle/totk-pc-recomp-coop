@@ -4848,7 +4848,8 @@ static void death_hold_tick(void) {
 // word is Link's own life and the hit would leave 0 or less, one quarter: his death is decided the moment the life
 // reaches 0 (coop-tests 62), so it must never get there; respawn_tick does the rest.
 int32_t coop_life_step(uint64_t word, int32_t old, int32_t damage) {
-    if (damage > 0 && g_role && word == game_player_life_addr() && coop_cutscene_protected()) return old;   // invulnerable during cutscenes
+    if (damage > 0 && g_role && word == game_player_life_addr() && (coop_cutscene_protected() || coop_popup_protected()))
+        return old;   // nothing hurts him in a cutscene or under a popup he didn't ask for
     int32_t v = old - damage;
     if (v <= 0 && old > 0 && g_role && word == game_player_life_addr()) {   // research (drowning): the reason at a lethal hit
         static int logged;
@@ -7489,6 +7490,7 @@ static void coop_tick_body(Cpu *c) {
     ST_PART(STP_PEERS, peer_actors_tick(c, t));   // PROP-010: remote players as actors (both roles)
     travelers_probe(c, t);   // TASK-180 probe (TOTK_COOP_PROBE_TRAVEL / TOTK_COOP_TRAVEL_TEST only)
     coop_strip_frame();   // coop_pause.c: an open strip's background follows the live picture (TASK-126)
+    coop_menus_tick();    // coop_menus.c: a menu left open closes by itself, a popup keeps Link safe
     if (t < 0) return;
     {   // TOTK_COOP_TP_LOG=1 (research, TASK-050): every 10 s, the slots over Link's place, each with its velocity word
         static double every;

@@ -35,6 +35,7 @@ typedef struct {
     char flow[64];
 } CoopCutsceneHudUi;
 int coop_cutscene_hud_state(CoopCutsceneHudUi *out);
+int coop_menu_countdown(int *total_ms);
 }
 
 // The Game modifications tab (ui/menu.cpp tab_gamemods)
@@ -52,6 +53,7 @@ extern "C" void coop_menu_rows(void) {
                                 menu_text(UI_MENU_COOP_CUTSCENE_SKIP_ANYONE)};
         opt_choice_list("TOTK_COOP_CUTSCENE_SKIP", UI_MENU_COOP_CUTSCENE_SKIP, svals, snames, 3, UI_MENU_COOP_CUTSCENE_SKIP_DESC);
     }
+    opt_slider("TOTK_COOP_MENU_TIMEOUT", UI_MENU_COOP_MENU_TIMEOUT, 0, 60, UI_MENU_COOP_MENU_TIMEOUT_DESC, 1, "%g");
     {
         static const char *const bvals[] = {"player", "shared"};
         const char *bnames[] = {menu_text(UI_MENU_COOP_BATTERY_PLAYER), menu_text(UI_MENU_COOP_BATTERY_SHARED)};
@@ -134,18 +136,53 @@ static void coop_cutscene_hud_draw(uint32_t width, uint32_t height, float scale,
     dl->AddText(font, fs, ImVec2(tl.x + pad_x, tl.y + pad_y), IM_COL32(235, 255, 245, 245), msg);
 }
 
+// The countdown to an idle menu closing by itself (coop_menus.c), bottom centre: a dark pill in the Purah Pad's colours,
+// a ring running out around the seconds left and a bar under them; amber, then warm red for the last second and a half.
+static void coop_countdown_draw(uint32_t width, uint32_t height, float scale, int left_ms, int total_ms) {
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    float part = total_ms > 0 ? (float)left_ms / (float)total_ms : 0, shown = (float)(total_ms - 1000 - left_ms) / 250.0f;
+    float a = shown < 0 ? 0 : shown > 1 ? 1 : shown;   // fades in over a quarter of a second
+    part = part < 0 ? 0 : part > 1 ? 1 : part;
+    bool last = left_ms <= 1500;
+    ImU32 tint = last ? IM_COL32(232, 98, 66, (int)(245 * a)) : IM_COL32(226, 178, 82, (int)(240 * a));
+    ImVec2 c((float)width * 0.5f, (float)height - 62 * scale);
+    float w = 58 * scale, h = 21 * scale, r = 11 * scale;
+    ImVec2 tl(c.x - w, c.y - h), br(c.x + w, c.y + h);
+    dl->AddRectFilled(ImVec2(tl.x - 2 * scale, tl.y), ImVec2(br.x + 2 * scale, br.y + 4 * scale), IM_COL32(0, 0, 0, (int)(60 * a)), h);
+    dl->AddRectFilled(tl, br, IM_COL32(13, 21, 18, (int)(225 * a)), h);
+    dl->AddRect(tl, br, IM_COL32(216, 184, 106, (int)(120 * a)), h, 0, 1.2f * scale);
+    ImVec2 rc(tl.x + 24 * scale, c.y);
+    dl->AddCircle(rc, r, IM_COL32(234, 217, 164, (int)(45 * a)), 32, 2.5f * scale);
+    if (part > 0.01f) {
+        const float top = -1.5707963f;
+        dl->PathArcTo(rc, r, top, top + 6.2831853f * part, 32);
+        dl->PathStroke(tint, 0, 2.5f * scale);
+    }
+    char s[16];
+    snprintf(s, sizeof s, "%d", (left_ms + 999) / 1000);
+    float fs = ImGui::GetFontSize() * 0.72f;
+    ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0, s);
+    dl->AddText(font, fs, ImVec2(rc.x - ts.x * 0.5f, rc.y - ts.y * 0.5f), IM_COL32(246, 242, 232, (int)(250 * a)), s);
+    float x0 = rc.x + r + 10 * scale, x1 = br.x - 16 * scale, y = c.y - 2 * scale;
+    dl->AddRectFilled(ImVec2(x0, y), ImVec2(x1, y + 4 * scale), IM_COL32(234, 217, 164, (int)(45 * a)), 2 * scale);
+    dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + (x1 - x0) * part, y + 4 * scale), tint, 2 * scale);
+}
+
 // The overlay's frame (ui/menu.cpp menu_overlay_frame, on the present path): the tags, cutscene HUD and respawn fade.
 static CoopTag tags[COOP_PLAYERS];
 static int ntags;
 static float fade;
 static CoopCutsceneHudUi cs_hud;
 static int has_cs_hud;
+static int close_left = -1, close_total;   // an idle menu's countdown (ms)
 
 extern "C" int coop_menu_overlay_begin(void) {
     ntags = coop_player_tags(tags, COOP_PLAYERS);
     fade = coop_fade();
     has_cs_hud = coop_cutscene_hud_state(&cs_hud);
-    return ntags || has_cs_hud || !(fade <= 0);
+    close_left = coop_menu_countdown(&close_total);
+    return ntags || has_cs_hud || close_left >= 0 || !(fade <= 0);
 }
 
 extern "C" void coop_menu_overlay_draw(uint32_t width, uint32_t height, float scale, const char **shot) {
@@ -162,6 +199,7 @@ extern "C" void coop_menu_overlay_draw(uint32_t width, uint32_t height, float sc
         }
     }
     if (has_cs_hud) coop_cutscene_hud_draw(width, height, scale, &cs_hud);
+    if (close_left >= 0) coop_countdown_draw(width, height, scale, close_left, close_total);
     if (fade > 0)   // a fallen Link being put back (coop.c respawn_tick): black over everything
         ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0, 0), ImVec2((float)width, (float)height),
                                                       IM_COL32(0, 0, 0, (int)(fade * 255 + 0.5f)));

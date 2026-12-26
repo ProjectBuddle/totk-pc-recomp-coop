@@ -109,7 +109,12 @@ void coop_cutscene_player_left(int id);
 void coop_cutscene_tick(Cpu *c, int my_id, int is_ref, int player_count);
 size_t coop_cutscene_lines(char *out, size_t cap);
 void coop_cutscene_line(const char *line);
+#define PROTECT_GRACE_MS 1500ull            // Link stays safe so long after a cutscene, or a popup (below)
 int coop_cutscene_protected(void);          // 1 while local Link is in an active cutscene (invulnerable to enemies/duels)
+// Menus (coop_menus.c)
+void coop_menus_tick(void);                 // each frame of a session (game thread): the open screens, the idle time
+int coop_popup_protected(void);             // 1 while an item or ability popup is up (no menu), and PROTECT_GRACE_MS on; any thread
+int coop_menu_countdown(int *total_ms);     // ms until the open menu closes by itself, -1 nothing to show; any thread
 int coop_cutscene_peer_in_event(int id);    // 1 while remote peer id is in an active cutscene (enemies de-aggro)
 int coop_cutscene_pending_or_active(void);  // 1 while cutscene sync is active/pending (gates progress_busy)
 typedef struct {

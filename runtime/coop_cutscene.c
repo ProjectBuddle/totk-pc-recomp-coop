@@ -37,7 +37,6 @@
 int movie_playing(void);   // ov_movie.c: a frame in the last half second, Blood Moon included (protection)
 
 #define G_EVENTMGR_PTR 0x7003ada558ull
-#define PROTECT_GRACE_MS 1500ull
 #define MOVIE_SEND_MS 500ull      // e m while a video plays
 #define MOVIE_SILENT_MS 4000ull   // no e m of a player for so long: it watches nothing
 #define MOVIE_PTS_MAX 7200000ll   // the longest position taken from another player (ms)

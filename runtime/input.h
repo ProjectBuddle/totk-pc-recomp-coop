@@ -9,6 +9,7 @@ void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
 // 1 when keyboard and mouse are the device the player used last, 0 when the gamepad is: what is shown for pointing
 // (menu_cursor.c shows the pointer in the game's menus only for the keyboard and mouse)
 int input_kbm_last(void);
+int input_blocked(void);   // the in-game menu or a text entry has the input, not the game
 // Finalize held recording segments and close the file before normal shutdown; safe to call more than once.
 void input_record_save(void);
 // Direct mouse input is consumed by the game's camera-input update, after its stick response. While that update
@@ -68,6 +69,9 @@ uint64_t menu_ui_screen(const char *layout, uint64_t *cache);
 // parts layout parts with root pane root (usable_out: it can be pressed), 0 none; the load list's first entry with a
 // save; the focus to node (1 once it is there)
 int menu_ui_open(const char *layout);
+// One pass over the open screens: out[i] the screen of layout names[i], 0 while it isn't open. 0 (out all 0) without the
+// screen manager. coop_menus.c asks for some twenty at once, each frame.
+int menu_ui_screens(const char *const *names, int n, uint64_t *out);
 int menu_ui_focus(char *screen, size_t n, uint64_t *node);
 uint64_t menu_ui_button(const char *parts, const char *root, int *usable_out);
 uint64_t menu_ui_first_save(void);

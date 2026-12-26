@@ -621,6 +621,25 @@ int menu_ui_open(const char *layout) {
     return 0;
 }
 
+int menu_ui_screens(const char *const *names, int n, uint64_t *out) {
+    memset(out, 0, sizeof *out * (size_t)n);
+    main_range();
+    uint64_t sm = screen_mgr();
+    if (!sm) return 0;
+    int32_t count = (int32_t)rd32(sm + SM_COUNT);
+    uint64_t arr = rd64(sm + SM_SCREENS);
+    if (count <= 0 || count > 1024 || !ok_at(arr, 8ull * (uint64_t)count)) return 0;
+    for (int32_t i = 0; i < count; i++) {
+        uint64_t scr = rd64(arr + 8ull * (uint64_t)i);
+        if (!game_object(scr, SCR_REQUEST + 1) || rd8(scr + SCR_STATE) != SCR_OPENED) continue;
+        char nm[48];
+        layout_name(scr, nm, sizeof nm);
+        for (int k = 0; k < n; k++)
+            if (!strcmp(nm, names[k])) out[k] = scr;
+    }
+    return 1;
+}
+
 // The screen of that layout while it is open, else 0 (game thread). The game keeps its screens, so the one found is
 // remembered in *cache and checked by its layout name at each call; a reload that built the screens again forgets it.
 // Until found, the screen list is read at most every 60 calls (a frame each: about a second).
