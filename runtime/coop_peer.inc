@@ -61,8 +61,6 @@ typedef struct {
     int gst[3];              // their state as last applied (weapon, shield, bow: 1 drawn, 2 sheathed)
     int nocked, shooter_said, zon[2];
     double gst_at[3];        // TASK-134: when a draw/sheath was last asked per piece (the figure's own state is compared)
-    ActorRef old_piece[3];   // TASK-174: the piece a swap replaced, deleted once the slot holds the new one
-    double old_at[3];
     int batt_on;             // the copy wears a battery (slot 18, Accessory_Battery)
     char chr[32];            // the character its actor is ("" Link): CoopPeer_<chr>, else CoopPeer_link
     int spawn_fails;         // consecutive spawn failures: falls back to CoopPeer_link if custom character pack missing
@@ -389,6 +387,35 @@ static int piece_known(uint64_t a) {
         if (g_pieces[i].actor == a && actor_ref_valid(&g_pieces[i])) return 1;
     return 0;
 }
+// A figure's weapon, shield and bow that left its slots: the game drops the link and leaves the actor standing. Read after every
+// change, for each figure slot, also with no figure (it took its pieces along, or left them). Game thread.
+static PieceWatch g_pieces_of[PEER_N];
+static void piece_delete(Cpu *c, int k, const ActorRef *r) {
+    if (!actor_ref_valid(r)) return;   // the game deleted it itself; the address may be somebody else's now
+    uint64_t part = weapon_fused_part(r->actor);
+    if (part) actor_delete(c, part);
+    if (actor_delete(c, r->actor)) rt_log("peer: player %d: a piece it no longer wears (0x%llx) removed", peer_id(k), (unsigned long long)r->actor);
+}
+static void peer_pieces_tick(Cpu *c, int k, double t) {
+    static const int dyn[3] = {0, 4, 3};
+    uint64_t eu = g_pa[k].actor && actor_ref_valid(&g_pa[k].ref) ? actor_eu(g_pa[k].actor) : 0;
+    ActorRef cur[3], old;
+    for (int s = 0; s < 3; s++) actor_ref_set(&cur[s], eu ? eu_dyn_piece(eu, dyn[s]) : 0);
+    if (rule_pieces_seen(&g_pieces_of[k], cur, t, &old)) piece_delete(c, k, &old);
+    while (rule_piece_due(&g_pieces_of[k], t, &old)) piece_delete(c, k, &old);
+}
+// a is somebody's or an item, not a loose thing of the world (coop_rules.h rule_not_loose). Equipment component [[a+0x228]+0x208],
+// its state u32 +0x3d4 (1 drawn, 2 sheathed: coop_gear_dropped), its owner's link +0x20 (piece_owner). Game thread.
+static int gear_not_loose(uint64_t a) {
+    uint64_t comps = 0, ec = 0;
+    uint32_t st = 0;
+    GearState g = {.equip = -1, .fused = fused_attached(a), .item = own_item_slot(a) >= 0 || display_copy_slot(a) >= 0};
+    if (rd64(a + 0x228, &comps) && plausible(comps) && rd64(comps + 0x208, &ec) && plausible(ec) && rd(ec + 0x3d4, &st, 4)) {
+        uint64_t owner = link_actor(ec + 0x20);
+        g.equip = (int)st, g.owned = (owner && owner == player_actor()) || peer_gear(a);
+    }
+    return rule_not_loose(&g);
+}
 static int peer_gear(uint64_t a) {
     if (!a) return 0;
     if (piece_known(a)) return 1;   // TASK-174
@@ -546,6 +573,7 @@ static void glider_world(uint64_t model);
 static int horse_carries(int k, uint64_t fig);
 static void peer_actors_tick(Cpu *c, double t) {
     peer_fused_bursts(c);
+    for (int k = 0; k < PEER_N; k++) peer_pieces_tick(c, k, t);
     horse_tick(c, t);   // TASK-139: this game's horse for the others, and theirs as display copies
     glider_tick(c, t);   // TASK-177: this game's open glider for the others, and theirs as copies
     static float skel[127][7];
@@ -652,32 +680,13 @@ static void peer_actors_tick(Cpu *c, double t) {
             }
             static const int dyn[3] = {0, 4, 3};
             int want_st[3] = {gst[0], gst[2], gst[1]};
-            for (int s = 0; s < 3; s++) {   // TASK-174: what the figure wears now is noted (piece_note) and a swap's old piece goes
+            for (int s = 0; s < 3; s++) {   // TASK-174: what the figure wears now is noted (what it no longer does goes: peer_pieces_tick)
                 uint64_t cur = eu_dyn_piece(eu, dyn[s]);
                 if (cur) piece_note(cur), piece_note(weapon_fused_part(cur));
-                if (p->old_piece[s].actor && (cur != p->old_piece[s].actor || now_s() - p->old_at[s] > 5.0)) {
-                    if (cur && cur != p->old_piece[s].actor && actor_ref_valid(&p->old_piece[s])) {
-                        uint64_t part = weapon_fused_part(p->old_piece[s].actor);
-                        if (part) actor_delete(c, part);
-                        actor_delete(c, p->old_piece[s].actor);
-                        rt_log("peer: player %d: the piece a swap replaced (0x%llx) removed", id, (unsigned long long)p->old_piece[s].actor);
-                    }
-                    memset(&p->old_piece[s], 0, sizeof p->old_piece[s]);
-                }
             }
             for (int s = 0; s < 3; s++) {
                 if (strcmp(spec[s], p->armed[s]) && spec[s][0]) {   // new or swapped (retry if equip returned 0!)
                     if (t < p->arm_retry_at[s]) continue;
-                    uint64_t old = eu_dyn_piece(eu, dyn[s]);
-                    if (old && p->armed[s][0]) {
-                        // Clean up any prior uncollected old_piece before overwriting on rapid swaps
-                        if (p->old_piece[s].actor && p->old_piece[s].actor != old && actor_ref_valid(&p->old_piece[s])) {
-                            uint64_t part = weapon_fused_part(p->old_piece[s].actor);
-                            if (part) actor_delete(c, part);
-                            actor_delete(c, p->old_piece[s].actor);
-                        }
-                        actor_ref_set(&p->old_piece[s], old), p->old_at[s] = now_s();
-                    }
                     int ok = peer_weapon_one(c, eu, wslot[s], spec[s], want_st[s]);
                     rt_log("peer: player %d armed with %s (slot %d, %s): %d", id, spec[s], wslot[s], want_st[s] == 1 ? "drawn" : "sheathed", ok);
                     if (ok) {

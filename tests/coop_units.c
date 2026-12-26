@@ -8,6 +8,7 @@
 
 #include "coop_game.h"
 #include "coop_idle.h"
+#include "coop_rules.h"
 #include "input_map.h"
 
 static int g_fails;
@@ -173,7 +174,59 @@ static void popup_protects(void) {
     }
 }
 
+// ---- gear (coop_rules.h)
+static void gear_placed_is_everyones(void) {
+    char line[64];
+    CHECK(!rule_fuse_line(line, sizeof line, "Weapon_Sword_001", 1, 0x1234));   // a placed weapon, shield or bow: nothing sent
+    CHECK(!rule_fuse_line(line, sizeof line, "Weapon_Shield_022", 1, 0x1234));
+    CHECK(!rule_fuse_line(line, sizeof line, "Weapon_Bow_001", 1, 0x1234));
+    CHECK(rule_fuse_line(line, sizeof line, "FldObj_PushRock_A_M_01", 1, 0x1234) && !strcmp(line, "b k 1234 0 3 0 0 1\n"));
+    CHECK(!rule_fuse_line(line, sizeof line, "FldObj_PushRock_A_M_01", 0, 0x1234));   // an enemy's fuse
+    CHECK(!rule_fuse_line(line, sizeof line, "FldObj_PushRock_A_M_01", 1, 0));        // not placed
+    CHECK(!rule_fuse_line(line, 8, "FldObj_PushRock_A_M_01", 1, 0x1234));             // no half line
+}
+static void gear_not_a_world_thing(void) {
+    GearState loose = {.equip = -1}, lying = {.equip = 0};
+    CHECK(!rule_not_loose(&loose) && !rule_not_loose(&lying));   // still sent: moved by Ultrahand, Recall, Autobuild, a hit
+    for (int i = 0; i < 5; i++) {
+        GearState g = {.fused = i == 0, .equip = i == 1 ? 1 : i == 2 ? 2 : 0, .owned = i == 3, .item = i == 4};
+        CHECK(rule_not_loose(&g));
+    }
+}
+static ActorRef piece(uint64_t a) { return (ActorRef){a, a + 1, (uint32_t)a}; }
+static int due(PieceWatch *w, double t, uint64_t *sum) {
+    ActorRef r;
+    int n = 0;
+    while (rule_piece_due(w, t, &r)) n++, *sum += r.actor;
+    return n;
+}
+static void gear_swapped_pieces_go(void) {
+    PieceWatch w = {0};
+    ActorRef cur[3] = {piece(10)}, sp;
+    uint64_t sum = 0;
+    double t = 0;
+    for (uint64_t a = 11; a <= 14; a++) {        // four swaps faster than one is finished with
+        rule_pieces_seen(&w, cur, t += 0.033, &sp);
+        cur[0] = piece(a);
+    }
+    rule_pieces_seen(&w, cur, t += 0.033, &sp);
+    CHECK(due(&w, t, &sum) == 0);
+    CHECK(due(&w, t + 1, &sum) == 4 && sum == 10 + 11 + 12 + 13);
+    cur[0] = (ActorRef){0};                       // put away: the last one goes too
+    rule_pieces_seen(&w, cur, t += 1, &sp), sum = 0;
+    CHECK(due(&w, t + 1, &sum) == 1 && sum == 14);
+    cur[0] = piece(20), rule_pieces_seen(&w, cur, t += 1, &sp);
+    cur[0] = (ActorRef){0}, rule_pieces_seen(&w, cur, t += 0.1, &sp);
+    cur[0] = piece(20), rule_pieces_seen(&w, cur, t += 0.1, &sp);   // back at once: worn, not left over
+    CHECK(due(&w, t + 9, &sum) == 0 && w.n == 0);
+    int spilled = 0;
+    for (uint64_t a = 100; a < 130; a++) cur[1] = piece(a), spilled += rule_pieces_seen(&w, cur, t, &sp);
+    CHECK(spilled == 13 && w.n == PIECE_OLD_MAX && sp.actor == 112);   // never more than it holds, none lost
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+    {"gear_placed_is_everyones", gear_placed_is_everyones}, {"gear_not_a_world_thing", gear_not_a_world_thing},
+    {"gear_swapped_pieces_go", gear_swapped_pieces_go},
     {"idle_full_menu", idle_full_menu}, {"idle_input_restarts", idle_input_restarts}, {"idle_menu_button", idle_menu_button},
     {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
 };

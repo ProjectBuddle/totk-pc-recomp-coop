@@ -310,20 +310,39 @@ static int p2_moving_here(uint64_t a, const char *name) {
         }
     return 0;   // first look: seen again moving next time
 }
+// This game's own of a placed thing went into somebody's hands or became a fused part: the others' of it are theirs. The end line
+// ("y e", reason 7 picked up) lets their copies go where they are, and their lines for it move nothing here until the game makes
+// the thing again (the dead list's rule: a load, a Blood Moon). The game thread.
+static void p2_taken(uint64_t ph, const char *name) {
+    int news = 0;
+    plat_mutex_lock(&g_lock);
+    if (p2_dead_find(ph) < 0) {
+        news = 1;
+        if ((p2_following(ph) || p2_is_mine_locked(ph)) && g_np2_died < P2_DIED_Q)
+            g_p2_died[g_np2_died].ph = ph, g_p2_died[g_np2_died].reason = DR_PICKED_UP, g_p2_died[g_np2_died++].id = my_id();
+        p2_dead_add(ph, 1, p2_wall());
+    }
+    plat_mutex_unlock(&g_lock);
+    if (news) rt_log("coop: p2: placed %s %016llx is taken here: the others keep theirs", name, (unsigned long long)ph);
+}
 static int dev2_driven_here(uint64_t build);   // coop_devices2.inc (fix/coop-build-owner): this game's player steers the build
 static int p2_held_cb(uint64_t a, const char *name, void *ctx) {
     P2Held *h = ctx;
     uint64_t ph = placement_hash(a);
     if (!ph) sp_seen(a, name), ph = sp_key_of(a);   // TASK-088: made during play (registered there when it is a shared kind)
     if (h->n >= P2_MAX || !ph) return 0;
-    if (fused_attached(a)) return 0;   // TASK-131: fused to a weapon/shield (the same actor): it moves with the hand, not a world thing
+    if (fused_attached(a) || (rule_own_placed(name) && gear_not_loose(a))) {   // moves with a hand, not a thing of the world (TASK-131)
+        if (rule_own_placed(name) && own_item_slot(a) < 0 && display_copy_slot(a) < 0) p2_taken(ph, name);
+        return 0;
+    }
     // PROP-011: a part of a build this game's player holds is held too (with the glue in every game the build moves as one; the whole
     // build is this game's, not only the grabbed part - the others' parts followed their old owner and tore the build)
     // fix/coop-build-owner: and a build this game's player steers (its steering stick switched it on here): the driver's game owns it
     if (held_by_ultrahand(a) || held_by_autobuild(a) || p2_recalled(a) || build_held(actor_build(a)) || dev2_driven_here(actor_build(a))) {
+        if (gear_not_loose(a)) return 0;   // a shared item: its own lines ("i") carry it, held or not
         if (solo_actor_why(a, "(physics, held)")) { solo_key_mark(ph); return 0; }   // TASK-169: local here: not this game's to send
         h->a[h->n++] = a, h->how[h->n - 1] = 1;
-    } else if (g_p2_claim_moving && h->nm < P2_MAX && p2_moving_here(a, name)) {   // off: Saito 12:05, the game's own movers stay vanilla
+    } else if (g_p2_claim_moving && h->nm < P2_MAX && p2_moving_here(a, name) && !gear_not_loose(a)) {   // off: Saito 12:05, the game's own movers stay vanilla
         if (solo_actor_why(a, "(physics, moving)")) { solo_key_mark(ph); return 0; }   // TASK-169
         plat_mutex_lock(&g_lock);
         int f = p2_following(ph) || (g_np2_dead && p2_dead_find(ph) >= 0);   // TASK-164: a dead one moving out (its death playing out) is not claimed
@@ -408,7 +427,7 @@ static void p2_own_tick(double wall) {
         P2Own *o = &g_p2o[i];
         float p[3], q[4], v[3] = {0, 0, 0}, w[3] = {0, 0, 0};
         uint64_t rb = p2_rb(o->a);
-        int gone = p2_key(o->a) != o->ph || !p2_pose(rb, p, q) || fused_attached(o->a);   // TASK-131: fused here: no longer a world thing
+        int gone = p2_key(o->a) != o->ph || !p2_pose(rb, p, q) || gear_not_loose(o->a);   // fused, worn or an item here: no longer a world thing
         int rest = 0;
         if (!gone) {
             if (!rd(rb + 0xf8, v, 12) || !isfinite(v[0] + v[1] + v[2])) v[0] = v[1] = v[2] = 0;
@@ -467,6 +486,8 @@ static void p2_own_tick(double wall) {
             }
         }
         if (gone || rest) {
+            char gn[48] = "";
+            if (gone && p2_key(o->a) == o->ph && placement_hash(o->a) && actor_name(o->a, gn) && rule_own_placed(gn)) p2_taken(o->ph, gn);
             rt_log("coop: p2: own placement %016llx %s after %d samples", (unsigned long long)o->ph, gone ? "gone" : "at rest", o->sent);
             g_p2o[i--] = g_p2o[--g_np2o];
         }
@@ -739,6 +760,16 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
             rt_log("coop: p2: placement %016llx: its actor here went away (was %#llx), looking again", (unsigned long long)f->ph,
                    (unsigned long long)f->a);
             f->a = f->rb = 0, f->mode_set = 0;
+        }
+        uint32_t ast = 0, areq = 0;   // on its way out (state 3 is one still being made: that one is waited for below)
+        if (f->a && rd(f->a + STATE_AT, &ast, 4) && rd(f->a + REQUEST_AT, &areq, 4) && (ast >= 5 || (areq & REQ_DELETE))) f->a = f->rb = 0, f->mode_set = 0;
+        if (f->a && gear_not_loose(f->a)) {   // taken here: not pulled out of the hand to where the owner's lies
+            rt_log("coop: p2: follow placement %016llx ends: it is worn, fused or an item here", (unsigned long long)f->ph);
+            plat_mutex_lock(&g_lock);
+            p2_dead_add(f->ph, 1, wall);
+            plat_mutex_unlock(&g_lock);
+            done[i] = 1;
+            continue;
         }
         if (f->a) {
             uint64_t rb = p2_rb(f->a);
@@ -1048,6 +1079,8 @@ static void p2_died(uint64_t actor, int reason) {
     plat_mutex_lock(&g_lock);
     if ((p2_following(ph) || p2_is_mine_locked(ph)) && g_np2_died < P2_DIED_Q)
         g_p2_died[g_np2_died].ph = ph, g_p2_died[g_np2_died].reason = reason, g_p2_died[g_np2_died++].id = my_id();
+    char nm[48] = "";   // a placed weapon into the pouch: nobody moved it before, but another player may yet move theirs (p2_taken)
+    if ((reason == DR_PICKED_UP || reason == DR_UNEQUIPED) && placement_hash(actor) && actor_name(actor, nm) && rule_own_placed(nm)) p2_dead_add(ph, 1, p2_wall());
     plat_mutex_unlock(&g_lock);
 }
 // The create hook (coop_actor_created; a worker thread): a placed thing made here. A dead followed thing made again is its next life.

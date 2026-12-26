@@ -48,6 +48,7 @@
 
 #include "cfg.h"
 #include "coop_player.h"
+#include "coop_rules.h"
 #include "coop_relay.h"
 #include "coop_break_reset.h"   // TASK-171: which staying breaks come back
 #include "coop_target.h"
@@ -809,7 +810,7 @@ static void watch_cancel(Cpu *c, uint64_t *slot) {
 }
 // The engine's own link check for an actor we bound (Fable: inlined at 0x660a00..): id [actor+0x10] and its link data
 // [actor+0x1a8] taken at bind time; still the same live actor while data+0x48 == id, data+0x40 == actor and its state is not 7..11.
-typedef struct { uint64_t actor, data; uint32_t id; } ActorRef;
+// (ActorRef: coop_rules.h)
 static void actor_ref_set(ActorRef *r, uint64_t a) {
     memset(r, 0, sizeof *r);
     if (a && rd(a + 0x10, &r->id, 4) && rd64(a + 0x1a8, &r->data)) r->actor = a;
@@ -5257,6 +5258,7 @@ static int fused_attached(uint64_t a) {
            rd(att + ATT_STATE_AT, &st, 4) && st == ATT_ATTACHED;
 }
 static int peer_gear(uint64_t a);   // coop_peer.inc: TASK-131, a piece the other player's figure wears
+static int gear_not_loose(uint64_t a);   // coop_peer.inc
 static int display_copy_slot(uint64_t a) {
     for (int k = 0; k < ITEMS_MAX; k++)
         if (a && g_icopy[k].local == a) return k;
@@ -6601,6 +6603,7 @@ int coop_fuse_request(uint64_t att, uint64_t link) {
 // part (the same actor). Our shared item: items_tick sees it fused (fused_attached) and sends "gone". A display copy still listed here
 // (Link's fuse of a copy is refused until granted, and the grant forgets it: so only an enemy here fusing it): no longer a copy,
 // forgotten (never deleted by its owner's "gone"); its owner keeps the original. A placed thing this game's Link fused:
+// (not a weapon, bow or shield: those are every player's own, coop_rules.h rule_own_placed)
 // removed in every other world the TASK-097 way (a keyless entry, kind 3 "fused": a loaded twin is deleted silently, one loaded later
 // is deleted when it is made, a Blood Moon clears the list; if this game makes it again, "b g" forgets it everywhere).
 void coop_fuse_commit(Cpu *c, uint64_t att, uint64_t weapon) {
@@ -6624,11 +6627,12 @@ void coop_fuse_commit(Cpu *c, uint64_t att, uint64_t weapon) {
         rt_log("coop: items: %s (player %d's display copy) is a fused part here now: forgotten as a copy", g_icopy[k].name, g_icopy[k].author);
         memset(&g_icopy[k], 0, sizeof g_icopy[k]);
     }
-    if (link_fused && ph && breaks_on() && kb_on()) {
+    char gone[64];
+    int ngone = rule_fuse_line(gone, sizeof gone, nm, link_fused, ph);   // 0 for a weapon: each player has their own of a placed one
+    if (ngone && breaks_on() && kb_on()) {
         float d[3] = {0, 0, 1};
         kb_put(ph, 0, 3, d, 1, 0);
-        if (g_nbout + 96 < sizeof g_bout)
-            g_nbout += (size_t)snprintf(g_bout + g_nbout, sizeof g_bout - g_nbout, "b k %llx 0 3 0 0 1\n", (unsigned long long)ph);
+        if (g_nbout + (size_t)ngone < sizeof g_bout) memcpy(g_bout + g_nbout, gone, (size_t)ngone), g_nbout += (size_t)ngone;
         rt_log("coop: items: placed %s %016llx fused by Link here: removed in the other worlds", nm[0] ? nm : "?", (unsigned long long)ph);
     }
     plat_mutex_unlock(&g_lock);
@@ -6873,7 +6877,7 @@ static void items_tick(Cpu *c, double t) {
         }
         if (!live && o->gone_at <= 0) o->gone_at = t;
         if (o->gone_at > 0) {   // gone here (picked up, burst, deleted) or taken by another player (-2): told a few times, then forgotten
-            if (o->gone_sent < 3 && t - o->offered > 0.2) {
+            if (o->gone_sent < 3 && (!o->gone_sent || t - o->offered > 0.2)) {   // the first at once: the others' copy would hang where it was
                 item_line("i x %d %llx\n", my_id(), (unsigned long long)o->a), o->gone_sent++, o->offered = t;
                 if (o->claimed_by == -2 && live && o->projectile == 2 && nasleep < ITEMS_MAX)   // TASK-134: a pooled arrow: back to sleep, as
                     asleep[nasleep++] = o->a, o->claimed_by = -3,                             // the game ends a picked-up one (0x1bf68b4)
@@ -6991,6 +6995,18 @@ static void items_tick(Cpu *c, double t) {
             rt_log("coop: items: %s (player %d's) shown here as %#llx (a display copy, bound by its create watcher: picking it up asks its owner)",
                    ci->name, ci->author, (unsigned long long)ci->local);
             if (ci->attach[0]) rt_log("coop: items: %s copy spawned fused with %s (the game's own attachment)", ci->name, ci->attach);
+        }
+        {   // in somebody's hands or fused here after all (an enemy took it, a pick-up the claim did not catch): deleted, not dragged
+            // out of the hand to the author's pose every frame; while the author's still lies there its lines make a new one
+            uint64_t cm = 0, ec = 0;
+            uint32_t est = 0;
+            if (fused_attached(ci->local) || (rd64(ci->local + 0x228, &cm) && plausible(cm) && rd64(cm + 0x208, &ec) && plausible(ec) &&
+                                              rd(ec + 0x3d4, &est, 4) && (est == 1 || est == 2))) {
+                rt_log("coop: items: our copy of player %d's %s is worn here: no longer moved", ci->author, ci->name);
+                if (ndel < ITEMS_MAX) del[ndel++] = ci->local;
+                memset(ci, 0, sizeof *ci);
+                continue;
+            }
         }
         float at[3];   // kept where the author's is (this world's physics or a push would move it)
         if (rd(ci->local + POS_AT, at, 12)) {

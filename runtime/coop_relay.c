@@ -160,7 +160,8 @@ int relay_count(void) {
 }
 
 static int is_volatile_buf(const char *s, size_t n) {
-    return n > 0 && (*s == 'P' || *s == 'y');
+    // poses, renewed many times a second; but not "y e", which ends a thing once
+    return n > 0 && (*s == 'P' || (*s == 'y' && !(n > 2 && s[2] == 'e')));
 }
 
 static int put_ex(Conn *c, const char *s, size_t n, int droppable) {

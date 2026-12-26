@@ -3,7 +3,8 @@
 
 Usage: python3 tests/coop_units_test.py [-v]        CC selects the compiler (default clang)
 
-They cover menus that close by themselves and what protects Link (runtime/coop_idle.c).
+They cover menus that close by themselves and what protects Link (runtime/coop_idle.c),
+and whose a piece of gear is (runtime/coop_rules.h).
 """
 import os
 import shutil

@@ -563,6 +563,7 @@ static void sp_fallback(Cpu *c, uint64_t key, const float p[3], const float q[4]
         if (g_sp_named[k].key == key && t - g_sp_named[k].at < 30) { snprintf(name, sizeof name, "%s", g_sp_named[k].name); break; }
     in_map = sp_author_in_map_locked(author, t);
     plat_mutex_unlock(&g_lock);
+    if (rule_own_placed(name)) return;   // every player's own: this one has taken theirs, a copy would only hang there for good
     if (!name[0] || !in_map) return;   // not named yet (it comes every 2 s while held), or another map
     for (int k = 0; k < 32; k++) if (g_sp_gone[k].key == key && wall - g_sp_gone[k].at < SP_REGONE_S) return;
     static struct { uint64_t key; double at; } tried[16];
