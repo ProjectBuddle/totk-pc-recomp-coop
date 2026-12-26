@@ -90,7 +90,7 @@ static void show(uint64_t pane, int on) {
     if (v != *f) *f = v;
 }
 // A pane by name under pane (itself included), depth first, as Pane::FindPaneByName.
-static uint64_t find(uint64_t pane, const char *name, int depth) {
+static uint64_t find(uint64_t pane, const char *name, int depth) {   // coop_pane_find from outside
     if (named(pane, name)) return pane;
     uint64_t anchor = pane + PANE_KIDS, link = rd64(anchor);
     for (int k = 0; depth < 8 && k < 64 && plausible(link) && link != anchor; k++, link = rd64(link)) {
@@ -99,6 +99,8 @@ static uint64_t find(uint64_t pane, const char *name, int depth) {
     }
     return 0;
 }
+
+uint64_t coop_pane_find(uint64_t root, const char *name) { return plausible(root) ? find(root, name, 0) : 0; }
 
 // The copy, made in the layout build like TASK-114's dots: the build's heap gives no memory later (a first version made it
 // on the first frame: "part 0", t142 a1).

@@ -11,6 +11,7 @@
 #include "coop_math.h"
 #include "coop_rules.h"
 #include "coop_shots.h"
+#include "coop_talk.h"
 #include "input_map.h"
 
 static int g_fails;
@@ -426,7 +427,105 @@ static void shots_streams_and_room(void) {
     CHECK(shot_fired(&b, 1, 0x10, "NormalArrow", 5.1) == 0);  // the oldest first
 }
 
+// ---- what characters say (coop_talk.h)
+#define U16(...) (const uint16_t[]){__VA_ARGS__}, sizeof((uint16_t[]){__VA_ARGS__}) / 2
+static int plain_is(const uint16_t *s, size_t n, size_t cap, const char *want) {
+    char out[64];
+    memset(out, 0x55, sizeof out);
+    // a copy of exactly n units, so that a read past them is caught
+    uint16_t *own = malloc(n * 2 + 1);
+    memcpy(own, s, n * 2);
+    size_t k = talk_plain(own, n, out, cap);
+    free(own);
+    int ok = k == strlen(want) && !strcmp(out, want) && (unsigned char)out[cap] == 0x55;
+    if (!ok) printf("got \"%s\" (%zu), wanted \"%s\"\n", out, k, want);
+    return ok;
+}
+static void talk_text(void) {
+    CHECK(plain_is(U16('H', 0xe9, '!', 0), 32, "H\xc3\xa9!"));
+    CHECK(plain_is(U16(0x3053, 0x3093, 0xd55c), 32, "\xe3\x81\x93\xe3\x82\x93\xed\x95\x9c"));
+    CHECK(plain_is(U16('a', 0xd83d, 0xde00, 'b'), 32, "a\xf0\x9f\x98\x80" "b"));
+    CHECK(plain_is(U16('a', 0xd83d, 'b', 0xde00, 'c'), 32, "abc"));      // halves of a pair
+    CHECK(plain_is(U16('a', 0xd83d), 32, "a"));
+    CHECK(plain_is(U16('a', 0xe000, 0x07, 0x85, 'b', '\r'), 32, "ab"));   // a button's picture, control codes
+    CHECK(plain_is(U16(' ', '\n', 'o', 'n', 'e', '\n', 't', 'w', 'o', ' ', '\n'), 32, "one\ntwo"));
+    CHECK(plain_is(U16(0xe9, 0xe9, 0xe9), 6, "\xc3\xa9\xc3\xa9"));        // no half of a character at the end
+    CHECK(plain_is(U16('a', 'b', 'c'), 3, "ab"));
+    CHECK(plain_is(U16('a'), 1, ""));
+}
+static void talk_tags(void) {
+    // colour (2 bytes), a tag with an odd number of bytes, a closing one; two units of a tag's data look like text
+    CHECK(plain_is(U16(0x0e, 0, 3, 2, 1, 'R', 'e', 'd', 0x0e, 0, 3, 2, 0xffff, '.'), 32, "Red."));
+    CHECK(plain_is(U16('a', 0x0e, 5, 1, 3, 'x', 'y', 'b'), 32, "ab"));
+    CHECK(plain_is(U16('a', 0x0e, 3, 0, 0, 'b', 0x0f, 3, 0, 'c'), 32, "abc"));
+    CHECK(plain_is(U16(0x0e, 0, 0x80, 2, 1, 'H', 0x0e, 0, 0x80, 2, 0x7f01, 'i'), 32, "Hi"));   // letters appearing (0x28f7ae8)
+    // cut off inside a tag: what came before it stays, nothing after it is read
+    CHECK(plain_is(U16('a', 'b', 0x0e), 32, "ab"));
+    CHECK(plain_is(U16('a', 'b', 0x0e, 0, 3), 32, "ab"));
+    CHECK(plain_is(U16('a', 'b', 0x0e, 0, 3, 2), 32, "ab"));
+    CHECK(plain_is(U16('a', 'b', 0x0e, 0, 3, 0xffff, 'c'), 32, "ab"));
+    CHECK(plain_is(U16('a', 'b', 0x0f, 1), 32, "ab"));
+    CHECK(plain_is(U16('a', 'b', 0, 'c'), 32, "ab"));
+}
+static void talk_lines(void) {
+    static Talk a, b;
+    static char line[TALK_LINE];
+    a = (Talk){.pid = 2, .seq = 7, .map = "MainField", .at = {10.5f, -3.25f, 4000}};
+    strcpy(a.who, "Lady @ Impa"), strcpy(a.text, "Mail me: x@MinusField y\n100% \xe3\x81\x82 -");
+    int n = talk_line(&a, line, sizeof line);
+    CHECK(n == (int)strlen(line) && line[n - 1] == '\n' && strchr(line, '\n') == line + n - 1);
+    CHECK(strchr(line, '@') == strrchr(line, '@') && !strncmp(strchr(line, '@'), "@MainField ", 11));   // the relay reads the map there
+    line[n - 1] = 0;
+    CHECK(talk_read(line, &b) && b.pid == 2 && b.seq == 7 && !strcmp(b.map, a.map) && !strcmp(b.who, a.who) && !strcmp(b.text, a.text));
+    CHECK(b.at[0] == 10.5f && b.at[1] == -3.25f && b.at[2] == 4000);
+    a.who[0] = 0, strcpy(a.text, "-");   // a sign: no name
+    CHECK(talk_line(&a, line, sizeof line) && strstr(line, " - %2D\n") && talk_read(line, &b) && !b.who[0] && !strcmp(b.text, "-"));
+    memset(a.text, '@', sizeof a.text - 1), memset(a.who, ' ', sizeof a.who - 1), a.who[0] = 'w', a.who[62] = 'w';   // the longest line there is
+    n = talk_line(&a, line, sizeof line);
+    CHECK(n > 2400 && n < 8192 - 2 && talk_read(line, &b) && !strcmp(a.text, b.text) && !strcmp(a.who, b.who));
+    CHECK(!talk_line(&a, line, 500));
+    strcpy(a.map, "Main@Field");
+    CHECK(!talk_line(&a, line, sizeof line));
+}
+static void talk_bad_lines(void) {   // another game's lines are not trusted
+    static Talk t;
+    static char big[8192];
+    static const char *const kBad[] = {"d s", "d s 1 2 @M 0 0 0", "d s 1 2 @M 0 0 0 name", "d s 1 2 @M nan 0 0 n t", "d s 1 2 @M 1e30 0 0 n t",
+                                       "d s 1 2 M 0 0 0 n t", "d s 1 2 @M 0 0 0 n ", "d s 1 2 @M 0 0 0 n -", "d s 1 2 @M 0 0 0 n %01%7f"};
+    for (size_t i = 0; i < sizeof kBad / sizeof *kBad; i++) CHECK(!talk_read(kBad[i], &t));
+    CHECK(talk_read("d s 1 2 @M 0 0 0 n%0Am %41%4%zz%\xff\xe3\x81.%", &t));
+    CHECK(!strcmp(t.text, "A4zz.") && !strcmp(t.who, "n m"));
+    int n = snprintf(big, sizeof big, "d s 1 2 @M 0 0 0 ");
+    memset(big + n, 'n', 3000), n += 3000, big[n++] = ' ';
+    while (n < (int)sizeof big - 4) memcpy(big + n, "\xe3\x81\x82", 3), n += 3;
+    big[n] = 0;
+    CHECK(talk_read(big, &t) && strlen(t.who) == TALK_WHO - 1);
+    CHECK(strlen(t.text) == (TALK_TEXT - 1) / 3 * 3);   // only whole characters
+}
+static void talk_when(void) {
+    static TalkSend s;
+    static Talk now;
+    now = (Talk){.map = "M", .text = "Hello"};
+    uint64_t t = 5000;
+    CHECK(talk_step(&s, NULL, t) == 0);
+    CHECK(talk_step(&s, &now, t) == 1 && now.seq == 1);
+    CHECK(talk_step(&s, &now, t + 33) == 0);
+    CHECK(talk_step(&s, &now, t += 1000) == 1 && now.seq == 1);          // still there
+    now.at[0] = 0.2f;
+    CHECK(talk_step(&s, &now, t += 33) == 0);
+    now.at[0] = 0.4f;
+    CHECK(talk_step(&s, &now, t += 33) == 1 && now.seq == 1);            // walked
+    CHECK(talk_step(&s, NULL, t += 200) == 0);                            // between two messages
+    strcpy(now.text, "And bye");
+    CHECK(talk_step(&s, &now, t += 33) == 1 && now.seq == 2);
+    CHECK(talk_step(&s, NULL, t += 399) == 0);
+    CHECK(talk_step(&s, NULL, t += 33) == 2);
+    CHECK(talk_step(&s, NULL, t += 33) == 0);
+    CHECK(talk_step(&s, &now, t += 33) == 1 && now.seq == 3);            // the same words again
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+    {"talk_text", talk_text}, {"talk_tags", talk_tags}, {"talk_lines", talk_lines}, {"talk_bad_lines", talk_bad_lines}, {"talk_when", talk_when},
     {"shots_lines", shots_lines}, {"shots_copy_after_owner", shots_copy_after_owner}, {"shots_copy_silent", shots_copy_silent},
     {"shots_copy_first", shots_copy_first}, {"shots_streams_and_room", shots_streams_and_room},
     {"ai_keys", ai_keys}, {"ai_asked_once", ai_asked_once},

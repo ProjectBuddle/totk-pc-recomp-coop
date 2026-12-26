@@ -51,6 +51,7 @@
 #include "coop_math.h"
 #include "coop_rules.h"
 #include "coop_shots.h"
+#include "coop_talk.h"
 #include "coop_relay.h"
 #include "coop_break_reset.h"   // TASK-171: which staying breaks come back
 #include "coop_target.h"
@@ -1113,6 +1114,18 @@ static int nearest_chest_cb(uint64_t a, const char *name, void *ctx) {
 }
 static uint64_t placement_hash(uint64_t a);
 static void kb_clear_locked(const char *why);   // TASK-097, the breaks section (the caller holds g_lock)
+// coop_dialogue.c: who an engine link leads to and where; the nearest character. The game's thread.
+static uint64_t link_actor(uint64_t link);   // below
+int coop_actor_spot(uint64_t link, char name[48], float at[3]) {
+    uint64_t a = link_actor(link);
+    return a && actor_name(a, name) && rd(a + POS_AT, at, 12);
+}
+int coop_npc_near(const float from[3], float max_m, float at[3]) {
+    ChestNear np = {.prefix = "Npc_", .n = 4, .best = max_m * max_m};
+    memcpy(np.from, from, 12);
+    each_actor(nearest_chest_cb, &np);
+    return np.a && rd(np.a + POS_AT, at, 12);
+}
 uint64_t coop_nearest_placement(const char *prefix, float max_m) {
     ChestNear np = {.prefix = prefix, .n = strlen(prefix), .best = max_m * max_m};
     uint64_t pl = player_actor();
@@ -2791,6 +2804,12 @@ static void field_line(const char *line) {   // the network threads
 // yet: yes. The host counts its connected guests; a guest counts the host and the other guests it has heard a map from
 // (another guest on an older build says none, so a guest alone in a shrine with one doesn't send it objects: the host
 // still passes on what others send).
+int coop_map_name(char out[64]) {   // coop_dialogue.c
+    plat_mutex_lock(&g_lock);
+    memcpy(out, g_map, 64);
+    plat_mutex_unlock(&g_lock);
+    return out[0] != 0;
+}
 static int map_send_all(void) {
     static int v = -1;
     if (v < 0) { const char *e = cfg_get("TOTK_COOP_MAP_SEND_ALL"); v = e && atoi(e) > 0; }
@@ -7552,6 +7571,15 @@ static void coop_tick_body(Cpu *c) {
     ST_PART(STP_PROGRESS, coop_progress_tick(c));
     coop_cutscene_tick(c, my_id(), world_ref(), g_role == 1 ? 1 + relay_count() : g_net_players);
     map_tick();   // always send our map name (B lines), including under Physics v2
+    {   // what a character says to this Link, for the players near (coop_dialogue.c)
+        static char talk[TALK_LINE];
+        int n = g_role == 1 || g_have_id ? coop_dialogue_tick(my_id(), talk, sizeof talk) : 0;
+        if (n > 0) {
+            plat_mutex_lock(&g_lock);
+            if (someone_in_my_map_locked(t)) obj_out_put(talk, n);
+            plat_mutex_unlock(&g_lock);
+        }
+    }
     test_event_tick(c, t);
     enemy_test_tick(t);   // TASK-022 switches
     kill_self_tick(t);   // TASK-034 switch
@@ -8704,6 +8732,7 @@ static void host_left(int id, int alive) {
     map_forget(id);
     coop_trg_player_left(id);
     coop_cutscene_player_left(id);
+    coop_dialogue_player_left(id);
     if (!alive) coop_target_off();
 }
 
@@ -8795,6 +8824,7 @@ static void host_line(int id, char *line, size_t len) {
     else if (c == 'v') dev2_line(line);   // devices on/off by key
     else if (c == 'T') trg_line(line);   // TASK-175: shared triggers (a hosting game: the relay hands them here)
     else if (c == 'e') coop_cutscene_line(line);
+    else if (c == 'd') coop_dialogue_line(line, my_id());
     else if (c == 'k') coop_battery_line(line, my_id(), world_ref());
     else if (c == 'V') devices_line(line);
     else if (c == 'B') map_line(line);   // only its own map (the relay drops the others)
@@ -8883,6 +8913,7 @@ static void guest_line(char *line) {
     else if (line[0] == 'v') dev2_line(line);   // devices on/off by key
     else if (line[0] == 'T') trg_line(line);   // TASK-175: shared triggers
     else if (line[0] == 'e') coop_cutscene_line(line);
+    else if (line[0] == 'd') coop_dialogue_line(line, my_id());
     else if (line[0] == 'k') coop_battery_line(line, my_id(), world_ref());
     else if (line[0] == 'V') devices_line(line);
     else if (line[0] == 'B') map_line(line);
@@ -8903,6 +8934,7 @@ static void guest_line(char *line) {
             rt_log("coop: this game is player %d", id);
             g_my_id = id, g_have_id = 1;
             coop_player_connected();   // name and armor again, under this id
+            coop_dialogue_reset();
             coop_cutscene_reset();     // and a cutscene running here, to this session's players
         }
     } else if (!strncmp(line, COOP_WORLD_LINE, sizeof COOP_WORLD_LINE - 1)) {   // TASK-128: a server's world id (before its catch-up)
@@ -9139,6 +9171,7 @@ static void net_thread(void *arg) {
         }
         g_joined = 0;
         g_net_players = 0;   // TASK-142
+        coop_dialogue_reset();
         coop_cutscene_reset();   // alone now: no votes to wait for
         coop_sock_close(fd);
         plat_mutex_lock(&g_lock);   // TASK-117: no reference until the next session's "c" line

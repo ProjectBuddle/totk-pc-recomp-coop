@@ -130,6 +130,15 @@ typedef struct {
 } CoopCutsceneHud;
 int coop_cutscene_hud_state(CoopCutsceneHud *out);
 int coop_movie_name_ok(const char *name);   // a movie's file name another player may name (letters, digits, _ -, ".webm")
+// Characters' dialogue for the players near (coop_dialogue.c)
+int coop_dialogue_tick(int my_id, char *out, size_t cap);   // each frame of a session (game thread): the "d" line to send, its length
+void coop_dialogue_line(const char *line, int my_id);       // a "d" line (network threads)
+void coop_dialogue_player_left(int id);
+void coop_dialogue_reset(void);
+uint64_t coop_pane_find(uint64_t root, const char *name);   // coop_hudlabel.c: a pane under a layout's root, 0 none (game thread)
+int coop_actor_spot(uint64_t link, char name[48], float at[3]);   // coop.c: the actor an engine link leads to; 0 none (game thread)
+int coop_npc_near(const float from[3], float max_m, float at[3]);   // coop.c: the nearest character there (game thread)
+int coop_map_name(char out[64]);                            // coop.c: this game's map; 0 not known
 int coop_cutscene_peer_video(int id, char name[64], int64_t *pts_ms, uint64_t *since_ms);
                                             // 1 while player id watches a pre-rendered video: its file name, where it is
                                             // now, and when (plat_now_ms) this game first heard of it

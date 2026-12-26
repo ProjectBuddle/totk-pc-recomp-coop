@@ -323,6 +323,41 @@ class CoopProtocolTest(unittest.TestCase):
         c2.pump(0.1)
         self.assertFalse([l for l in c2.lines if l[0] in 'Zj'])   # never back to its sender
 
+    def test_08_dialogue(self):
+        port, _ = self.start_server()
+        c1, c2, c3 = Client(port), Client(port), Client(port)
+        for c in (c1, c2, c3):
+            self.addCleanup(c.close)
+            c.handshake()
+        c1.send('G!')
+        for c in (c2, c3):
+            c.wait_for(lambda l: l == 'G!')
+        c1.send('B 1 MainField')
+        c2.send('B 2 MainField')
+        c3.send('B 3 MinusField')
+        c1.wait_for(lambda l: l == 'B 3 MinusField')   # the server knows every map now
+        c2.wait_for(lambda l: l == 'B 3 MinusField')
+        # only the players in the line's map hear it: the map is the first '@' field, also when the words hold more of them
+        words = ['d s 1 1 @MainField 10.00 20.00 30.00 Impa Mail%20x%40MinusField%0Anow',
+                 'd s 1 2 @MainField 10.00 20.00 30.00 - see @MinusField there',      # an unescaped one from a broken game
+                 'd s 1 3 @MainField 10.00 20.00 30.00 Impa ' + 'a' * (8192 - 60)]   # near the longest line (8191 with its end)
+        for w in words:
+            c1.send(w)
+        c1.send('d s 1 4 @MainField 10.00 20.00 30.00 Impa ' + 'b' * 9000)           # too long: dropped, and nothing after it
+        c1.send('d e 1')                                                              # the end reaches every map
+        for c in (c2, c3):
+            c.wait_for(lambda l: l == 'd e 1')
+        self.assertEqual([l for l in c2.lines if l[0] == 'd'], words + ['d e 1'])
+        self.assertEqual([l for l in c3.lines if l[0] == 'd'], ['d e 1'])
+        c1.pump(0.1)
+        self.assertFalse([l for l in c1.lines if l[0] == 'd'])
+        # a player that leaves in the middle of a talk
+        c2.lines.clear()
+        c1.send(words[0])
+        c2.wait_for(lambda l: l == words[0])
+        c1.close()
+        c2.wait_for(lambda l: l == 'd e 1')
+
 
 if __name__ == '__main__':
     unittest.main()

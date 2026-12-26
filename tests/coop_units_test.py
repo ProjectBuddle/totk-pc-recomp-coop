@@ -4,7 +4,8 @@
 Usage: python3 tests/coop_units_test.py [-v]        CC selects the compiler (default clang)
 
 They cover menus that close by themselves and what protects Link (runtime/coop_idle.c),
-and whose a piece of gear is (runtime/coop_rules.h), and the poses of other games' enemies (runtime/coop_math.h).
+and whose a piece of gear is (runtime/coop_rules.h), the poses of other games' enemies (runtime/coop_math.h),
+their shots (runtime/coop_shots.h) and what characters say (runtime/coop_talk.h).
 """
 import os
 import shutil

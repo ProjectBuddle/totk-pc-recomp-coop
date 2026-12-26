@@ -3,7 +3,7 @@
 // broadcast_objects, hit_to_guest, outbox_put of rc1 317e977) without changing what goes where:
 //   - one thread per player reads its lines and sends it what waits in its outbox (OUTBOX bytes; more is dropped and
 //     counted, as before);
-//   - the routed line types (ROUTED) go on to every other player as they came; object/map lines (O U R B J i) only to
+//   - the routed line types (ROUTED) go on to every other player as they came; object/map lines (O U R B J i d) only to
 //     players in the line's map or whose map isn't known (TASK-019); a B (map) or f (ground) line goes nowhere unless it
 //     is about the sender's own id;
 //   - an H line (a hit on an enemy, TASK-047) goes to the enemy's owner only; owner 0 is the hosting game's;
@@ -43,8 +43,8 @@ enum {
     IN_BUF = 65536, LINE_MAX_ = 8192,
 };
 #define MAP_KNOWN_S 10.0    // a player's map is taken as known this long after its last B line (coop.c's MAP_KNOWN_S)
-#define ROUTED "PWGAMOSUQRVNBDJEFLTZibyzwgvfqekj" // the line types passed on (e: cutscenes, k: battery pool, j: enemies' shots)
-#define OBJECT_LINES "OURBJi"                   // of those, the ones that go only to players in the line's map
+#define ROUTED "PWGAMOSUQRVNBDJEFLTZibyzwgvfqekjd" // the line types passed on (e: cutscenes, k: battery pool, j: enemies' shots, d: dialogue)
+#define OBJECT_LINES "OURBJid"                  // of those, the ones that go only to players in the line's map
 
 typedef struct {
     coop_sock fd;
@@ -1022,9 +1022,9 @@ static void conn_main(void *arg) {
     coop_mutex_unlock(&g_maplk);
     int cid = c->id;
     cache_left(c, now_ref >= 0);      // clean up psync/seeder/triggers BEFORE releasing slot for reuse!
-    if (proto_ok) {   // it is in no cutscene now: the others would wait for its skip vote. Before its id can be given to a new player
-        char e[32];
-        relay_broadcast(e, (size_t)snprintf(e, sizeof e, "e t %d 0\n", cid), cid);
+    if (proto_ok) {   // it is in no cutscene now: the others would wait for its skip vote. And nobody talks to it. Before its id can be given to a new player
+        char e[48];
+        relay_broadcast(e, (size_t)snprintf(e, sizeof e, "e t %d 0\nd e %d\n", cid, cid), cid);
     }
     coop_mutex_lock(&c->lk);
     __atomic_store_n(&c->live, 0, __ATOMIC_RELEASE);

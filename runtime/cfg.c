@@ -111,6 +111,7 @@ static const char *const known[] = {
     "COOP_CHARACTER",
     "COOP_CUTSCENE_SKIP",
     "COOP_CUTSCENE_SYNC",
+    "COOP_DIALOGUE_SYNC",
     "COOP_MENU_TIMEOUT",
     "COOP_ULTRAHAND_BEAM",
     "CORE_DIAG",
@@ -626,6 +627,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"COOP_AI_SYNC", "game modifications"},
     {"COOP_CUTSCENE_SKIP", "game modifications"},
     {"COOP_MENU_TIMEOUT", "game modifications"},
+    {"COOP_DIALOGUE_SYNC", "game modifications"},
     {"COOP_BATTERY_MODE", "game modifications"},
     {"COOP_ULTRAHAND_BEAM", "game modifications"},
     {"QOL_LOOT_ENEMIES", "game modifications"},
@@ -977,6 +979,7 @@ static const CfgMeta metas[] = {
     {"COOP_CUTSCENE_SKIP", "vote", "vote|host|anyone", LIVE},   // coop_cutscene.c: cutscene skip policy
     {"COOP_AI_SYNC", "1", "0|1", RESTART},         // coop.c: another player's enemies do what their owner's do
     {"COOP_MENU_TIMEOUT", "5.0", "0..600", LIVE},     // coop_menus.c: seconds without input until a menu closes, 0 never
+    {"COOP_DIALOGUE_SYNC", "1", "0|1", LIVE},         // coop_dialogue.c: characters' talk with a player shown to the others near
     {"COOP_BATTERY_MODE", "player", "player|shared", LIVE},     // coop_peer.inc: per-player vs shared party Zonai battery pool
     {"COOP_ULTRAHAND_BEAM", "1", "0|1", LIVE},        // ui/coop_menu.cpp: draw remote players' Ultrahand tether beam
     // Saito QoL drops (runtime/qol.c, local build): read at every drop

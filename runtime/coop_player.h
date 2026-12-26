@@ -39,6 +39,12 @@ void coop_player_set_horse(const CoopHorseLook *look, const float pos[3], const 
 // 0: no horse shown.
 int coop_player_horse(int k, CoopHorseLook *look, float pos[3], float rot[4], float skel[HORSE_BONES][7]);
 int coop_battery_own(float out[2]);   // coop_peer.inc (PROP-010): Link's battery as shown (amount, capacity); 0 none
+// What characters say to the other players near this Link (coop_dialogue.c): over whose head (the feet of whoever speaks),
+// the name ("" none), the words, how far, and how much of it shows (it fades in and out). Any thread.
+#define COOP_TALK_FAR_M 28.0f
+#define COOP_TALK_FADE_MS 250
+typedef struct { int id; unsigned seq; float at[3], dist, alpha; char who[64], text[768]; } CoopTalkBox;
+int coop_dialogue_boxes(CoopTalkBox *out, int max);
 float coop_fade(void);   // coop.c: the black over the picture while a fallen Link is put back, 0 none to 1
 // TASK-142 (coop.c): this game's connection to the session, for the HUD label (coop_hudlabel.c); *players = the players in
 // the session, this one included (0 when not known).

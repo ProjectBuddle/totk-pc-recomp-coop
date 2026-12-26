@@ -1,11 +1,13 @@
 // TASK-152: the co-op line's part of the in-game menu (moved out of ui/menu.cpp, which calls these at its hook points,
 // line_hooks.h; runtime/coop_off.c answers for them in a build without co-op): the character row of the Game
-// modifications tab, the name tags over the other players and the black of a respawn.
+// modifications tab, the name tags over the other players, what characters say to them and the black of a respawn.
 #include <float.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "ui/option_rows.h"
 
 extern "C" {
@@ -38,6 +40,18 @@ int coop_cutscene_hud_state(CoopCutsceneHudUi *out);
 int coop_menu_countdown(int *total_ms);
 }
 
+static ImU32 tone(ImU32 c, float a) {   // a colour, a times as opaque
+    float k = (float)(c >> IM_COL32_A_SHIFT & 255) * (a < 0 ? 0 : a > 1 ? 1 : a) + 0.5f;
+    return (c & ~IM_COL32_A_MASK) | (ImU32)k << IM_COL32_A_SHIFT;
+}
+// A soft shadow under a rounded card: a few larger and larger faint ones.
+static void soft_shadow(ImDrawList *dl, ImVec2 tl, ImVec2 br, float round, float size, float a) {
+    for (int i = 4; i >= 1; i--) {
+        float g = size * (float)i / 4;
+        dl->AddRectFilled(ImVec2(tl.x - g, tl.y - g * 0.5f), ImVec2(br.x + g, br.y + g * 1.3f), IM_COL32(0, 0, 0, (int)(26 * a)), round + g);
+    }
+}
+
 // The Game modifications tab (ui/menu.cpp tab_gamemods)
 extern "C" void coop_menu_rows(void) {
     {   // co-op: who the others see this player as (coop_player.c my_char, tools/char_model.py CHARS)
@@ -53,6 +67,7 @@ extern "C" void coop_menu_rows(void) {
                                 menu_text(UI_MENU_COOP_CUTSCENE_SKIP_ANYONE)};
         opt_choice_list("TOTK_COOP_CUTSCENE_SKIP", UI_MENU_COOP_CUTSCENE_SKIP, svals, snames, 3, UI_MENU_COOP_CUTSCENE_SKIP_DESC);
     }
+    opt_toggle("TOTK_COOP_DIALOGUE_SYNC", UI_MENU_COOP_DIALOGUE, UI_MENU_COOP_DIALOGUE_DESC);
     opt_slider("TOTK_COOP_MENU_TIMEOUT", UI_MENU_COOP_MENU_TIMEOUT, 0, 60, UI_MENU_COOP_MENU_TIMEOUT_DESC, 1, "%g");
     {
         static const char *const bvals[] = {"player", "shared"};
@@ -63,13 +78,11 @@ extern "C" void coop_menu_rows(void) {
 }
 
 // Name tags over the other co-op players (coop_player.c): the name and how far, over the head; faint behind the scene.
-static void coop_tags_draw(uint32_t width, uint32_t height, float scale, const CoopTag *tags, int n) {
+// vis: the depth test of each tag's point (gfx_occlusion: 0 hidden).
+static void coop_tags_draw(uint32_t width, uint32_t height, float scale, const CoopTag *tags, int n, const float *vis) {
     ImDrawList *dl = ImGui::GetBackgroundDrawList();   // under the menu's own windows
     ImFont *font = ImGui::GetFont();
     float W = (float)width, H = (float)height, fs = ImGui::GetFontSize() * 0.8f;
-    float pts[COOP_PLAYERS][3], vis[COOP_PLAYERS];
-    for (int i = 0; i < n; i++) pts[i][0] = tags[i].feet[0], pts[i][1] = tags[i].feet[1] + 1.6f, pts[i][2] = tags[i].feet[2];
-    gfx_occlusion(pts, n, vis);
     for (int i = 0; i < n; i++) {
         float head[3] = {tags[i].feet[0], tags[i].feet[1] + 2.05f, tags[i].feet[2]}, h[2];
         if (!gfx_world_to_screen(head, h, NULL)) continue;
@@ -84,6 +97,93 @@ static void coop_tags_draw(uint32_t width, uint32_t height, float scale, const C
         dl->AddRectFilled(ImVec2(lp.x - 6 * scale, lp.y - 2 * scale), ImVec2(lp.x + ls.x + 6 * scale, lp.y + ls.y + 2 * scale),
                           IM_COL32(0, 0, 0, (int)(150 * a)), 4 * scale);
         dl->AddText(font, fs, lp, IM_COL32(255, 255, 255, (int)(235 * a)), label);
+    }
+}
+
+// ---- what a character says to another player (coop_dialogue.c), over the character's head
+#define TALK_HEAD_M 2.25f
+#define TALK_FADE_FROM_M 22.0f
+static const ImU32 kCard = IM_COL32(15, 20, 18, 215), kEdge = IM_COL32(225, 210, 165, 190), kGold = IM_COL32(234, 217, 164, 255),
+                   kCream = IM_COL32(246, 242, 232, 255);
+
+// The text without the characters the overlay's font has no picture of (a game in another script, a music note); 0 when
+// they are more than a few, and what is left would not be what was said.
+static int drawable(ImFont *font, const char *in, char *out, size_t cap) {
+    size_t n = 0;
+    int kept = 0, lost = 0;
+    for (const char *p = in, *end = in + strlen(in); p < end;) {
+        unsigned int c = 0;
+        int k = ImTextCharFromUtf8(&c, p, end);
+        if (k <= 0) break;
+        if (c == '\n' || c == ' ' || (c <= IM_UNICODE_CODEPOINT_MAX && font->FindGlyphNoFallback((ImWchar)c))) {
+            if (n + (size_t)k >= cap) break;
+            memcpy(out + n, p, (size_t)k);
+            n += (size_t)k;
+            if (c > ' ') kept++;
+        } else lost++;
+        p += k;
+    }
+    out[n] = 0;
+    return kept && lost * 8 <= kept;
+}
+
+static void coop_talk_draw(uint32_t width, uint32_t height, float scale, const CoopTalkBox *b, float vis) {
+    static struct { int on; unsigned seq; float font, at[3], vis; char said[768], who[64], text[768]; } keep[COOP_PLAYERS];   // the words as they can be drawn
+    __typeof__(*keep) &k = keep[b->id];
+    ImDrawList *dl = ImGui::GetBackgroundDrawList();
+    ImFont *font = ImGui::GetFont();
+    float W = (float)width, H = (float)height, dt = ImGui::GetIO().DeltaTime;
+    if (!k.on || k.seq != b->seq || k.font != font->FontSize || strcmp(k.said, b->text)) {
+        if (!k.on || k.seq != b->seq) k.vis = 1;
+        if (!k.on) memcpy(k.at, b->at, sizeof k.at);
+        k.on = 1, k.seq = b->seq, k.font = font->FontSize;
+        memcpy(k.said, b->text, sizeof k.said);
+        if (!drawable(font, b->who, k.who, sizeof k.who)) k.who[0] = 0;
+        if (!drawable(font, b->text, k.text, sizeof k.text)) snprintf(k.text, sizeof k.text, "%s", menu_text(UI_COOP_TALKING));
+    }
+    float gap = 0, step = ImMin(1.0f, dt * 10);
+    for (int i = 0; i < 3; i++) gap += (b->at[i] - k.at[i]) * (b->at[i] - k.at[i]);
+    for (int i = 0; i < 3; i++) k.at[i] = gap > 9 ? b->at[i] : k.at[i] + (b->at[i] - k.at[i]) * step;   // the lines come every 0.3 m
+    k.vis += ((vis == 0 ? 0.55f : 1.0f) - k.vis) * step;
+    float head[3] = {k.at[0], k.at[1] + TALK_HEAD_M, k.at[2]}, h[2];
+    if (!gfx_world_to_screen(head, h, NULL) || h[0] < 0 || h[0] > 1 || h[1] < 0 || h[1] > 1) return;
+    float far = (COOP_TALK_FAR_M - b->dist) / (COOP_TALK_FAR_M - TALK_FADE_FROM_M), a = ImClamp(b->alpha, 0.0f, 1.0f) * ImClamp(far, 0.0f, 1.0f) * k.vis;
+    if (a <= 0.01f) return;
+    float near = ImClamp(1 - (b->dist - 4) / (COOP_TALK_FAR_M - 4), 0.0f, 1.0f), z = 0.75f + 0.30f * near;
+    float fs = ImGui::GetFontSize() * 0.74f * z, u = scale * z, pad_x = 16 * u, pad_y = 11 * u, tip = 13 * u, round = 9 * u;
+    float wrap = ImMin(470 * u, W * 0.44f);
+    ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, wrap, k.text), ns(0, 0);
+    if (ts.y > H * 0.4f) ts.y = H * 0.4f;
+    if (k.who[0]) ns = font->CalcTextSizeA(fs * 0.92f, FLT_MAX, 0, k.who);
+    ns.x = ImMin(ns.x, wrap);
+    ImVec2 size(ImMax(ImMax(ts.x, ns.x + 14 * u) + 2 * pad_x, 64 * u), ts.y + 2 * pad_y);
+    float plate = k.who[0] ? ns.y + 6 * u : 0, m = 12 * scale;
+    // over the head, and wholly on the screen: at an edge the box stays and only its pointer follows the character
+    ImVec2 at(h[0] * W, h[1] * H), tl(at.x - size.x * 0.5f, at.y - tip - size.y);
+    tl.x = ImClamp(tl.x, m, ImMax(m, W - m - size.x));
+    tl.y = ImClamp(tl.y, m + plate * 0.6f, ImMax(m + plate * 0.6f, H - m - size.y));
+    ImVec2 br(tl.x + size.x, tl.y + size.y);
+    a *= ImMin(1.0f, b->alpha + 0.2f);
+    tl.y += (1 - ImClamp(b->alpha, 0.0f, 1.0f)) * 6 * u, br.y += (1 - ImClamp(b->alpha, 0.0f, 1.0f)) * 6 * u;   // rises a little as it appears
+    soft_shadow(dl, tl, br, round, 12 * u, a);
+    dl->AddRectFilled(tl, br, tone(kCard, a), round);
+    dl->AddRect(tl, br, tone(kEdge, a), round, 0, ImMax(1.0f, 1.1f * scale));
+    if (at.y > br.y + 4 * u) {   // the pointer: its base covers the border, its two sides carry it on
+        float x = ImClamp(at.x, tl.x + round + 9 * u, br.x - round - 9 * u), y = ImMin(at.y, br.y + tip);
+        ImVec2 p0(x - 9 * u, br.y - 0.5f), p1(x + 9 * u, br.y - 0.5f), p2(ImClamp(at.x, x - 14 * u, x + 14 * u), y);
+        dl->AddLine(ImVec2(p0.x + 1, br.y - 0.5f), ImVec2(p1.x - 1, br.y - 0.5f), tone(IM_COL32(15, 20, 18, 255), a), 2 * scale);
+        dl->AddTriangleFilled(p0, p1, p2, tone(kCard, a));
+        dl->AddLine(p0, p2, tone(kEdge, a), ImMax(1.0f, 1.1f * scale));
+        dl->AddLine(p2, p1, tone(kEdge, a), ImMax(1.0f, 1.1f * scale));
+    }
+    ImVec4 clip(tl.x, tl.y, br.x, br.y);
+    dl->AddText(font, fs, ImVec2(tl.x + pad_x, tl.y + pad_y + (k.who[0] ? 3 * u : 0)), tone(kCream, a), k.text, NULL, wrap, &clip);
+    if (k.who[0]) {
+        ImVec2 nt(tl.x + 12 * u, tl.y - plate * 0.62f), nb(nt.x + ns.x + 18 * u, nt.y + plate);
+        dl->AddRectFilled(nt, nb, tone(IM_COL32(24, 33, 28, 245), a), 5 * u);
+        dl->AddRect(nt, nb, tone(kEdge, a * 0.8f), 5 * u, 0, ImMax(1.0f, scale));
+        ImVec4 nc(nt.x, nt.y, nb.x, nb.y);
+        dl->AddText(font, fs * 0.92f, ImVec2(nt.x + 9 * u, nt.y + 3 * u), tone(kGold, a), k.who, NULL, 0, &nc);
     }
 }
 
@@ -176,19 +276,36 @@ static float fade;
 static CoopCutsceneHudUi cs_hud;
 static int has_cs_hud;
 static int close_left = -1, close_total;   // an idle menu's countdown (ms)
+static CoopTalkBox talks[COOP_PLAYERS];
+static int ntalks;
 
 extern "C" int coop_menu_overlay_begin(void) {
     ntags = coop_player_tags(tags, COOP_PLAYERS);
     fade = coop_fade();
     has_cs_hud = coop_cutscene_hud_state(&cs_hud);
     close_left = coop_menu_countdown(&close_total);
-    return ntags || has_cs_hud || close_left >= 0 || !(fade <= 0);
+    ntalks = coop_dialogue_boxes(talks, COOP_PLAYERS);
+    return ntags || ntalks || has_cs_hud || close_left >= 0 || !(fade <= 0);
 }
 
 extern "C" void coop_menu_overlay_draw(uint32_t width, uint32_t height, float scale, const char **shot) {
+    float vis[2 * COOP_PLAYERS];
+    if (ntags || ntalks) {   // the depth test keeps one list of points a frame: the tags', then the talkers'
+        float pts[2 * COOP_PLAYERS][3];
+        for (int i = 0; i < ntags; i++) pts[i][0] = tags[i].feet[0], pts[i][1] = tags[i].feet[1] + 1.6f, pts[i][2] = tags[i].feet[2];
+        for (int i = 0; i < ntalks; i++) pts[ntags + i][0] = talks[i].at[0], pts[ntags + i][1] = talks[i].at[1] + 1.4f, pts[ntags + i][2] = talks[i].at[2];
+        gfx_occlusion(pts, ntags + ntalks, vis);
+    }
+    for (int near = 0, done = 0; near < ntalks; near++) {   // the farthest first
+        int best = -1;
+        for (int i = 0; i < ntalks; i++)
+            if (!(done >> i & 1) && (best < 0 || talks[i].dist > talks[best].dist)) best = i;
+        done |= 1 << best;
+        coop_talk_draw(width, height, scale, &talks[best], vis[ntags + best]);
+    }
     if (ntags) {
         coop_ultrahand_draw(width, height, scale, tags, ntags);
-        coop_tags_draw(width, height, scale, tags, ntags);
+        coop_tags_draw(width, height, scale, tags, ntags, vis);
         // test switch TOTK_COOP_SHOT=<dir>: the window's picture with the tags, every 600 frames they show
         static int shown;
         const char *dir = cfg_get("TOTK_COOP_SHOT");

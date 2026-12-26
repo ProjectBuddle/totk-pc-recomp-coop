@@ -22,6 +22,8 @@ static const char *const coop_en[UI_TEXT_COUNT] = {
     [UI_MENU_COOP_CUTSCENE_SKIP_ANYONE] = "Anyone",
     [UI_MENU_COOP_MENU_TIMEOUT] = "Close idle menus after (seconds)",
     [UI_MENU_COOP_MENU_TIMEOUT_DESC] = "The world goes on behind menus in co-op. A menu, map, quick menu or item popup you leave open closes by itself after this many seconds without input. 0 leaves menus open.",
+    [UI_MENU_COOP_DIALOGUE] = "Show nearby dialogue",
+    [UI_MENU_COOP_DIALOGUE_DESC] = "When a character talks to another player close to you, their words float over the character's head. They are in the language that player's game speaks. Off also keeps your own conversations to yourself.",
     [UI_MENU_COOP_BATTERY_MODE] = "Co-op Zonai battery mode",
     [UI_MENU_COOP_BATTERY_MODE_DESC] = "Per-player: each player's battery powers only the devices they activate. Shared pool: everyone shares one synchronized party Energy Gauge managed by the session host/reference.",
     [UI_MENU_COOP_BATTERY_PLAYER] = "Per-player",
@@ -35,6 +37,7 @@ static const char *const coop_en[UI_TEXT_COUNT] = {
     [UI_COOP_VIDEO_WAIT_HOST] = "the host decides, press + to ask",
     [UI_COOP_VIDEO_ANYONE] = "press + to skip it for everyone",
     [UI_COOP_SCENE_REMOTE] = "Player %d is in a story cutscene",
+    [UI_COOP_TALKING] = "talking...",
     [UI_CHAR_RESTART] = "Your character changes when you restart the game",
 };
 
@@ -50,6 +53,8 @@ static const char *const coop_ru[UI_TEXT_COUNT] = {
     [UI_MENU_COOP_CUTSCENE_SKIP_ANYONE] = "Любой игрок",
     [UI_MENU_COOP_MENU_TIMEOUT] = "Закрывать забытые меню через (секунд)",
     [UI_MENU_COOP_MENU_TIMEOUT_DESC] = "В совместной игре мир не останавливается, пока открыто меню. Меню, карта, быстрый выбор или окно предмета закрываются сами, если столько секунд ничего не нажимать. 0 — не закрывать.",
+    [UI_MENU_COOP_DIALOGUE] = "Показывать разговоры рядом",
+    [UI_MENU_COOP_DIALOGUE_DESC] = "Когда персонаж говорит с другим игроком недалеко от вас, его слова видны над его головой на языке игры того игрока. Если выключить, другие не увидят и ваши разговоры.",
     [UI_COOP_VIDEO_VOTES] = "Пропуск ролика: готовы %d/%d",
     [UI_COOP_VIDEO_VOTE] = "нажмите +, чтобы проголосовать",
     [UI_COOP_VIDEO_UNVOTE] = "вы за, нажмите +, чтобы отменить",
@@ -57,6 +62,7 @@ static const char *const coop_ru[UI_TEXT_COUNT] = {
     [UI_COOP_VIDEO_WAIT_HOST] = "решает хост, нажмите +, чтобы попросить",
     [UI_COOP_VIDEO_ANYONE] = "нажмите +, чтобы пропустить для всех",
     [UI_COOP_SCENE_REMOTE] = "Игрок %d смотрит сюжетную сцену",
+    [UI_COOP_TALKING] = "разговаривает...",
     [UI_CHAR_RESTART] = "Персонаж сменится после перезапуска игры",
 };
 
@@ -72,6 +78,8 @@ static const char *const coop_zh_hans[UI_TEXT_COUNT] = {
     [UI_MENU_COOP_CUTSCENE_SKIP_ANYONE] = "任何人",
     [UI_MENU_COOP_MENU_TIMEOUT] = "闲置菜单自动关闭（秒）",
     [UI_MENU_COOP_MENU_TIMEOUT_DESC] = "联机时打开菜单，世界不会暂停。菜单、地图、快捷栏或物品弹窗在这么多秒没有操作后会自动关闭。0 表示不关闭。",
+    [UI_MENU_COOP_DIALOGUE] = "显示附近的对话",
+    [UI_MENU_COOP_DIALOGUE_DESC] = "附近的角色与其他玩家交谈时，其话语会浮现在角色头顶，语言与该玩家的游戏相同。关闭后，你自己的对话也不会让他人看到。",
     [UI_COOP_VIDEO_VOTES] = "跳过视频：%d/%d 已同意",
     [UI_COOP_VIDEO_VOTE] = "按 + 投票",
     [UI_COOP_VIDEO_UNVOTE] = "已投票，按 + 取消",
@@ -79,6 +87,7 @@ static const char *const coop_zh_hans[UI_TEXT_COUNT] = {
     [UI_COOP_VIDEO_WAIT_HOST] = "由房主决定，按 + 请求跳过",
     [UI_COOP_VIDEO_ANYONE] = "按 + 为所有人跳过",
     [UI_COOP_SCENE_REMOTE] = "玩家 %d 正在观看剧情动画",
+    [UI_COOP_TALKING] = "正在交谈……",
     [UI_CHAR_RESTART] = "重新启动游戏后更换角色",
 };
 
@@ -94,6 +103,8 @@ static const char *const coop_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_COOP_CUTSCENE_SKIP_ANYONE] = "Qualquer um",
     [UI_MENU_COOP_MENU_TIMEOUT] = "Fechar menus parados após (segundos)",
     [UI_MENU_COOP_MENU_TIMEOUT_DESC] = "No modo cooperativo o mundo continua atrás dos menus. Um menu, mapa, menu rápido ou aviso de item fecha sozinho após esses segundos sem nenhum comando. 0 mantém os menus abertos.",
+    [UI_MENU_COOP_DIALOGUE] = "Mostrar conversas próximas",
+    [UI_MENU_COOP_DIALOGUE_DESC] = "Quando um personagem fala com outro jogador perto de você, as palavras aparecem sobre a cabeça dele, no idioma do jogo daquele jogador. Desligado, suas próprias conversas também não são mostradas.",
     [UI_COOP_VIDEO_VOTES] = "Pular vídeo: %d/%d prontos",
     [UI_COOP_VIDEO_VOTE] = "aperte + para votar",
     [UI_COOP_VIDEO_UNVOTE] = "você votou, aperte + para desfazer",
@@ -101,6 +112,7 @@ static const char *const coop_pt_br[UI_TEXT_COUNT] = {
     [UI_COOP_VIDEO_WAIT_HOST] = "o anfitrião decide, aperte + para pedir",
     [UI_COOP_VIDEO_ANYONE] = "aperte + para pular para todos",
     [UI_COOP_SCENE_REMOTE] = "O jogador %d está em uma cena da história",
+    [UI_COOP_TALKING] = "conversando...",
     [UI_CHAR_RESTART] = "Seu personagem muda quando você reiniciar o jogo",
 };
 
