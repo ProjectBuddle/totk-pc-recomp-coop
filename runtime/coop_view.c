@@ -136,6 +136,15 @@ int gfx_hud_to_screen(float from_right, float from_bottom, float out[2], float *
     return 1;
 }
 
+int gfx_shown_rect(float r[4]) {   // for the window with another player's video (ui/coop_menu.cpp)
+    plat_mutex_lock(&g_shown_lock);
+    ShownRect s = g_shown_rect;
+    plat_mutex_unlock(&g_shown_lock);
+    if (s.sw <= 0 || s.sh <= 0 || s.to[2] <= 0 || s.to[3] <= 0) return 0;
+    for (int i = 0; i < 4; i++) r[i] = (float)s.to[i] / (float)(i & 1 ? s.sh : s.sw);
+    return 1;
+}
+
 // gfx_present.c present_image (vk_line_hooks.h): the picture went to `to` of the sw x sh swapchain image
 void coop_view_shown(int w, int h, int cx, int cy, int cw, int ch, const int to[4], int sw, int sh) {
     plat_mutex_lock(&g_shown_lock);   // for gfx_world_to_screen

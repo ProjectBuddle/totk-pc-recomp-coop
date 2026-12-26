@@ -1833,6 +1833,19 @@ const char *romfs_entry(uint64_t i, uint64_t *offset, uint64_t *size) {
 
 const char *romfs_image_path(void) { return image_file; }
 
+// The index and the overlays do not change after fs_init, so this needs no lock.
+int romfs_find(const char *rel, char *path, size_t cap, uint64_t *offset, uint64_t *size) {
+    if (!index_bytes) return 0;
+    uint64_t i = file_index(rel);
+    if (i == UINT64_MAX) return 0;
+    uint32_t ov = overlay_slot(i);
+    if (!ov && i >= file_count) return 0;
+    Entry e = ov ? (Entry){0} : entry(i);
+    *offset = e.offset;
+    *size = ov ? overlays[ov - 1].size : e.size;
+    return snprintf(path, cap, "%s", ov ? overlays[ov - 1].path : image_file) < (int)cap;
+}
+
 size_t romfs_overlay_count(void) { return noverlay; }
 
 int romfs_patches_loaded(void) { return patches_loaded; }

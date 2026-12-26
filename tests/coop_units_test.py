@@ -5,7 +5,8 @@ Usage: python3 tests/coop_units_test.py [-v]        CC selects the compiler (def
 
 They cover menus that close by themselves and what protects Link (runtime/coop_idle.c),
 and whose a piece of gear is (runtime/coop_rules.h), the poses of other games' enemies (runtime/coop_math.h),
-their shots (runtime/coop_shots.h) and what characters say (runtime/coop_talk.h).
+their shots (runtime/coop_shots.h), what characters say (runtime/coop_talk.h), and the small window with another player's
+video: when it shows (runtime/coop_pip.h) and how its file is read (runtime/webm.c).
 """
 import os
 import shutil
@@ -15,7 +16,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCES = ('coop_idle',)
+SOURCES = ('coop_idle', 'webm')
 
 _td = tempfile.TemporaryDirectory()
 EXE = Path(_td.name) / 'coop_units'

@@ -56,6 +56,9 @@ uint32_t romfs_entry_type(int *out, const char *path);
 uint32_t romfs_list(const char *path, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx);
 uint64_t romfs_file_count(void);                           // files in the index (fs_init first)
 const char *romfs_entry(uint64_t i, uint64_t *offset, uint64_t *size);   // path, image offset and size of index row i
+int romfs_find(const char *rel, char *path, size_t cap, uint64_t *offset, uint64_t *size);   // where RomFS file rel's bytes
+                                                           // lie on the disk (an overlay's file, or a range of the image);
+                                                           // 0 when there is no such file. Opens nothing. Any thread.
 const char *romfs_image_path(void);                        // the romfs.bin path fs_init opened
 size_t romfs_overlay_count(void);
 int romfs_patches_loaded(void);                            // a romfs-patches manifest gave at least one file

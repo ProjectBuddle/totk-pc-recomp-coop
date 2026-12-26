@@ -4,15 +4,18 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "coop_game.h"
 #include "coop_idle.h"
 #include "coop_math.h"
+#include "coop_pip.h"
 #include "coop_rules.h"
 #include "coop_shots.h"
 #include "coop_talk.h"
 #include "input_map.h"
+#include "webm.h"
 
 static int g_fails;
 #define CHECK(x) do { if (!(x)) g_fails++, printf("%s:%d: %s\n", __FILE__, __LINE__, #x); } while (0)
@@ -524,7 +527,264 @@ static void talk_when(void) {
     CHECK(talk_step(&s, &now, t += 33) == 1 && now.seq == 3);            // the same words again
 }
 
+// ---- WebM files (webm.c): made here, 10 clusters of 1 s with 30 frames each, a frame's bytes naming it
+typedef struct { uint8_t d[65536]; uint32_t n, asked; } File;
+static void put(File *f, uint32_t id, const void *p, uint32_t n) {   // an element, its size in 4 bytes
+    for (int i = 3; i >= 0; i--) if (id >> 8 * i) f->d[f->n++] = (uint8_t)(id >> 8 * i);
+    f->d[f->n++] = (uint8_t)(0x10 | n >> 24);
+    for (int i = 2; i >= 0; i--) f->d[f->n++] = (uint8_t)(n >> 8 * i);
+    if (p) memcpy(f->d + f->n, p, n), f->n += n;
+}
+static void num(File *f, uint32_t id, uint64_t v) {
+    uint8_t b[8];
+    for (int i = 0; i < 8; i++) b[i] = (uint8_t)(v >> (56 - 8 * i));
+    put(f, id, b, 8);
+}
+static uint32_t begin(File *f, uint32_t id) { put(f, id, NULL, 0); return f->n; }
+static void end(File *f, uint32_t at) {   // the size of what was put since begin
+    uint32_t n = f->n - at;
+    f->d[at - 4] = (uint8_t)(0x10 | n >> 24), f->d[at - 3] = (uint8_t)(n >> 16), f->d[at - 2] = (uint8_t)(n >> 8), f->d[at - 1] = (uint8_t)n;
+}
+enum { NO_CUES = 1, UNKNOWN_SIZES = 2, GROUPS = 4, BAD_CUES = 8, LACED = 16 };
+static File webm_file(int how) {
+    static File f;
+    memset(&f, 0, sizeof f);
+    uint32_t e = begin(&f, 0x1A45DFA3), segment, a, b, c, seekpos = 0, clusters[10];
+    put(&f, 0x4282, "webm", 4);
+    end(&f, e);
+    segment = begin(&f, 0x18538067);
+    if (!(how & NO_CUES)) {
+        a = begin(&f, 0x114D9B74), b = begin(&f, 0x4DBB);
+        put(&f, 0x53AB, "\x1C\x53\xBB\x6B", 4);
+        num(&f, 0x53AC, 0);
+        seekpos = f.n - 8;
+        end(&f, b), end(&f, a);
+    }
+    put(&f, 0xEC, "\0\0\0\0", 4);
+    a = begin(&f, 0x1549A966);
+    num(&f, 0x2AD7B1, 1000000);
+    put(&f, 0x4489, "\x46\x1C\x40\x00", 4);   // 10000 ms as a float
+    end(&f, a);
+    a = begin(&f, 0x1654AE6B), b = begin(&f, 0xAE);
+    num(&f, 0xD7, 1), put(&f, 0x86, "A_OPUS", 6);
+    end(&f, b), b = begin(&f, 0xAE);
+    num(&f, 0xD7, 2), put(&f, 0x86, "V_VP9", 5);
+    c = begin(&f, 0xE0), num(&f, 0xB0, 1920), num(&f, 0xBA, 1080);
+    end(&f, c), end(&f, b), end(&f, a);
+    for (int k = 0; k < 10; k++) {
+        clusters[k] = f.n;
+        a = begin(&f, 0x1F43B675);
+        num(&f, 0xE7, (uint64_t)k * 1000);
+        for (int i = 0; i < 30; i++) {
+            int ms = i * 1000 / 30;
+            uint8_t s[24] = {0x82, (uint8_t)(ms >> 8), (uint8_t)ms, i ? 0 : 0x80, (uint8_t)k, (uint8_t)i}, sound[8] = {0x81, 0, 0, 0x80};
+            if (how & LACED && k == 3 && i == 5) s[3] |= 2;
+            if (how & GROUPS) b = begin(&f, 0xA0), put(&f, 0xA1, s, sizeof s), end(&f, b);
+            else put(&f, 0xA3, s, sizeof s);
+            put(&f, 0xA3, sound, sizeof sound);
+        }
+        end(&f, a);
+        if (how & UNKNOWN_SIZES) f.d[a - 4] = 0x1F, f.d[a - 3] = f.d[a - 2] = f.d[a - 1] = 0xFF;
+    }
+    if (!(how & NO_CUES)) {
+        uint32_t cues = f.n - segment;
+        for (int i = 0; i < 4; i++) f.d[seekpos + 4 + (uint32_t)i] = (uint8_t)(cues >> (24 - 8 * i));
+        a = begin(&f, 0x1C53BB6B);
+        for (int k = 0; k < 10; k++) {
+            b = begin(&f, 0xBB), num(&f, 0xB3, (uint64_t)k * 1000), c = begin(&f, 0xB7);
+            num(&f, 0xF7, 2), num(&f, 0xF1, how & BAD_CUES ? 77777777 + (uint64_t)k : clusters[k] - segment);
+            end(&f, c), end(&f, b);
+        }
+        end(&f, a);
+    }
+    end(&f, segment);
+    if (how & UNKNOWN_SIZES) f.d[segment - 4] = 0x1F, f.d[segment - 3] = f.d[segment - 2] = f.d[segment - 1] = 0xFF;
+    return f;
+}
+static int64_t file_read(void *ctx, void *buf, uint32_t n, uint64_t off) {
+    File *f = ctx;
+    if (off > f->n || n > f->n - off) return g_fails++, printf("read of %u at %llu of %u\n", n, (unsigned long long)off, f->n), -1;
+    memcpy(buf, f->d + off, n);
+    f->asked += n;
+    return n;
+}
+static int frame_no(const File *f, const WebmFrame *w) {   // counted from the start; -1 not the bytes of one
+    return w->size == 20 && w->off + 20 <= f->n ? f->d[w->off] * 30 + f->d[w->off + 1] : -1;
+}
+static void webm_frames(void) {
+    static Webm w;
+    WebmFrame v;
+    for (int how = 0; how < 8; how++) {
+        File f = webm_file(how);
+        CHECK(webm_open(&w, file_read, &f, f.n));
+        CHECK(!strcmp(w.codec, "V_VP9") && w.w == 1920 && w.h == 1080 && w.duration == 10000000 && w.ncue == (how & NO_CUES ? 0 : 10));
+        int n = 0;
+        while (webm_next(&w, &v) == 1) {
+            CHECK(frame_no(&f, &v) == n && v.pts == (n / 30 * 1000 + n % 30 * 1000 / 30) * 1000ll);
+            CHECK(v.key == (!(how & GROUPS) && n % 30 == 0));
+            n++;
+        }
+        CHECK(n == 300 && !w.err && webm_next(&w, &v) == 0);
+        webm_close(&w);
+    }
+}
+static void webm_seeks(void) {
+    static Webm w;
+    WebmFrame v;
+    for (int how = 0; how < 16; how++) {
+        if (how & BAD_CUES && how & NO_CUES) continue;
+        File f = webm_file(how);
+        CHECK(webm_open(&w, file_read, &f, f.n));
+        int cues = !(how & (NO_CUES | BAD_CUES));
+        CHECK(webm_seek_point(&w, 7999999) == (cues ? 7000000 : -1));
+        f.asked = 0;
+        CHECK(webm_seek(&w, 7600000) && webm_next(&w, &v) == 1);
+        // Without an index, clusters of unknown size cannot be passed over: from the start then
+        int want = cues || !(how & UNKNOWN_SIZES) ? 210 : 0;
+        CHECK(frame_no(&f, &v) == want);
+        if (cues) CHECK(f.asked <= 2 * 4096);
+        CHECK(webm_next(&w, &v) == 1 && frame_no(&f, &v) == want + 1);
+        CHECK(webm_seek(&w, 0) && webm_next(&w, &v) == 1 && frame_no(&f, &v) == 0);
+        CHECK(webm_seek(&w, 999999999999) && webm_next(&w, &v) == 1 && frame_no(&f, &v) == (want ? 270 : 0));
+        webm_close(&w);
+    }
+}
+static void webm_cut_short(void) {   // a file that ends anywhere: the frames before that place, nothing past the end
+    static Webm w;
+    static const int kHow[] = {0, NO_CUES, UNKNOWN_SIZES | GROUPS};
+    for (int h = 0; h < 3; h++) {
+        File whole = webm_file(kHow[h]);
+        for (uint32_t n = 0; n < whole.n; n += n < 700 ? 1 : 37) {
+            File f = whole;
+            f.n = n;
+            WebmFrame v;
+            if (webm_open(&w, file_read, &f, n)) {
+                int k = 0, got;
+                for (; (got = webm_next(&w, &v)) == 1; k++) CHECK(frame_no(&f, &v) == k);
+                CHECK(got == (w.err ? -1 : 0) && k < 301);
+                w.err = NULL;
+                webm_seek(&w, 5000000);
+                for (k = 0; k < 400 && webm_next(&w, &v) == 1; k++) CHECK(v.off + v.size <= n);
+            } else CHECK(w.err != NULL);
+            webm_close(&w);
+        }
+    }
+}
+static void webm_bad_sizes(void) {
+    static Webm w;
+    WebmFrame v;
+    File f = webm_file(LACED);
+    int n = 0;
+    CHECK(webm_open(&w, file_read, &f, f.n));
+    while (webm_next(&w, &v) == 1) n++;
+    CHECK(n == 95 && w.err && webm_next(&w, &v) == -1);
+    webm_close(&w);
+    unsigned r = 12345;
+    for (int round = 0; round < 4000; round++) {   // any bytes changed: no read past the end, no endless loop
+        f = webm_file(round % 8);
+        for (int i = 0; i < 1 + round % 5; i++) {
+            r = r * 1103515245 + 12345;
+            uint32_t at = r >> 8, near = round & 1 ? 400 : f.n;
+            r = r * 1103515245 + 12345;
+            f.d[at % near] = r >> 28 < 6 ? 0xFF : r >> 28 < 10 ? 0x01 : (uint8_t)(r >> 16);
+        }
+        if (webm_open(&w, file_read, &f, f.n)) {
+            for (n = 0; webm_next(&w, &v) == 1; n++) CHECK(v.off + v.size <= f.n && n < 70000);
+            w.err = NULL;
+            webm_seek(&w, (int64_t)(r >> 8) * 10);
+            for (n = 0; webm_next(&w, &v) == 1; n++) CHECK(v.off + v.size <= f.n && n < 70000);
+        }
+        webm_close(&w);
+    }
+}
+
+// ---- the small window with another player's video (coop_pip.h)
+static void pip_comes_and_goes(void) {
+    Pip p = {0};
+    PipWatch w[2] = {{.id = 2, .name = "A.webm", .pts_ms = 100, .since_ms = 10}, {.id = 3, .name = "B.webm", .since_ms = 20}};
+    uint64_t t = 1000;
+    pip_step(&p, w, 1, "", "", t);
+    CHECK(p.state == PIP_HIDDEN && !strcmp(p.name, "A.webm"));    // made ready first
+    pip_step(&p, w, 1, "", "B.webm", t += 16);
+    CHECK(p.state == PIP_HIDDEN && pip_look(&p, t).card == 0);
+    pip_step(&p, w, 1, "", "A.webm", t += 16);
+    CHECK(p.state == PIP_FADE_IN);
+    CHECK(fabsf(pip_look(&p, t + 125).card - 0.5f) < 0.01f);
+    pip_step(&p, w, 2, "", "A.webm", t += 250);
+    CHECK(p.state == PIP_SHOWN && p.id == 2 && p.pts_ms == 100);  // stays with the first
+    pip_step(&p, w + 1, 1, "", "A.webm", t += 1000);              // who stopped: the next one after a fade
+    CHECK(p.state == PIP_FADE_OUT && !strcmp(p.name, "A.webm"));
+    pip_step(&p, w + 1, 1, "", "A.webm", t += 250);
+    CHECK(p.state == PIP_HIDDEN);
+    pip_step(&p, w + 1, 1, "", "A.webm", t += 16);
+    CHECK(p.state == PIP_HIDDEN && !strcmp(p.name, "B.webm") && p.id == 3);
+    pip_step(&p, w + 1, 1, "", "B.webm", t += 16);
+    CHECK(p.state == PIP_FADE_IN);
+    pip_step(&p, w + 1, 1, "C.webm", "B.webm", t += 125);         // another video here: gone, from where it was
+    CHECK(p.state == PIP_FADE_OUT && fabsf(pip_look(&p, t).card - 0.5f) < 0.01f);
+    pip_step(&p, w + 1, 1, "C.webm", "B.webm", t += 250);
+    pip_step(&p, w + 1, 1, "C.webm", "B.webm", t += 16);
+    CHECK(p.state == PIP_HIDDEN && !*p.name);
+    PipWatch both[3] = {{.id = 1, .name = "A.webm", .since_ms = 5}, {.id = 2, .name = "B.webm", .since_ms = 50}, {.id = 3, .name = "B.webm", .since_ms = 9}};
+    pip_step(&p, both, 3, "", "", t += 16);
+    CHECK(p.id == 2 && !strcmp(p.name, "B.webm"));                // the one that began last
+    pip_step(&p, both, 3, "", "B.webm", t += 16);
+    PipWatch left[2] = {both[0], both[2]};
+    pip_step(&p, left, 2, "", "B.webm", t += 16);
+    CHECK(p.state == PIP_FADE_IN && p.id == 3);                   // the same video goes on with who still watches it
+}
+static void pip_grows(void) {
+    Pip p = {0};
+    PipWatch w = {.id = 2, .name = "A.webm", .since_ms = 10};
+    uint64_t t = 1000;
+    pip_step(&p, &w, 1, "", "A.webm", t);
+    pip_step(&p, &w, 1, "", "A.webm", t += 300);
+    CHECK(p.state == PIP_SHOWN);
+    pip_step(&p, &w, 1, "A.webm", "A.webm", t += 16);
+    CHECK(p.state == PIP_EXPANDING);
+    PipLook a = pip_look(&p, t), b = pip_look(&p, t + 141), c = pip_look(&p, t + 262), d = pip_look(&p, t + 350);
+    CHECK(a.card == 1 && a.picture == 1 && a.grow == 0);
+    CHECK(b.card == 0 && b.picture == 1 && b.grow > 0.7f);        // the frame went in the first two fifths
+    CHECK(c.picture > 0.95f && c.grow > b.grow);
+    CHECK(d.picture == 0 && d.grow == 1);
+    pip_step(&p, &w, 1, "A.webm", "A.webm", t += 350);
+    CHECK(p.state == PIP_HIDDEN);
+    pip_step(&p, &w, 1, "A.webm", "A.webm", t += 16);
+    CHECK(!*p.name);
+}
+static void pip_keeps_up(void) {
+    CHECK(pip_sync(-1, 5000000, 0) == PIP_SEEK);
+    CHECK(pip_sync(5000000, 5040000, 0) == PIP_PLAY && pip_sync(5040001, 5040000, 0) == PIP_WAIT);
+    CHECK(pip_sync(4300000, 5000000, 4900000) == PIP_PLAY);       // within three quarters of a second: plays on
+    CHECK(pip_sync(4200000, 5000000, 4900000) == PIP_SEEK);
+    CHECK(pip_sync(4200000, 5000000, 4000000) == PIP_PLAY);       // no nearer place to go to
+    CHECK(pip_sync(5700000, 5000000, 0) == PIP_WAIT && pip_sync(5800000, 5000000, 0) == PIP_SEEK);
+}
+static void pip_small_picture(void) {
+    static uint8_t out[PIP_W * PIP_H * 4];
+    static const struct { int w, h; } kSize[] = {{1920, 1080}, {1280, 720}, {641, 361}, {320, 180}, {1, 1}};
+    static const struct { uint8_t yuv[3], rgb[3]; } kColour[] = {
+        {{16, 128, 128}, {0, 0, 0}}, {{235, 128, 128}, {255, 255, 255}}, {{63, 102, 240}, {255, 0, 0}}, {{32, 240, 118}, {0, 0, 255}}, {{126, 128, 128}, {128, 128, 128}}};
+    for (size_t s = 0; s < 5; s++)
+        for (size_t c = 0; c < 5; c++) {
+            int w = kSize[s].w, h = kSize[s].h, cw = (w + 1) / 2, ch = (h + 1) / 2;
+            uint8_t *y = malloc((size_t)w * h), *u = malloc((size_t)cw * ch), *v = malloc((size_t)cw * ch);   // exact: no byte past them is read
+            memset(y, kColour[c].yuv[0], (size_t)w * h), memset(u, kColour[c].yuv[1], (size_t)cw * ch), memset(v, kColour[c].yuv[2], (size_t)cw * ch);
+            pip_shrink(out, (const uint8_t *const[3]){y, u, v}, (const int[3]){w, cw, cw}, w, h);
+            int worst = 0;
+            for (int i = 0; i < PIP_W * PIP_H; i++)
+                for (int k = 0; k < 4; k++) {
+                    int d = abs(out[4 * i + k] - (k < 3 ? kColour[c].rgb[k] : 255));
+                    if (d > worst) worst = d;
+                }
+            CHECK(worst <= 3);
+            free(y), free(u), free(v);
+        }
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+    {"webm_frames", webm_frames}, {"webm_seeks", webm_seeks}, {"webm_cut_short", webm_cut_short}, {"webm_bad_sizes", webm_bad_sizes},
+    {"pip_comes_and_goes", pip_comes_and_goes}, {"pip_grows", pip_grows}, {"pip_keeps_up", pip_keeps_up}, {"pip_small_picture", pip_small_picture},
     {"talk_text", talk_text}, {"talk_tags", talk_tags}, {"talk_lines", talk_lines}, {"talk_bad_lines", talk_bad_lines}, {"talk_when", talk_when},
     {"shots_lines", shots_lines}, {"shots_copy_after_owner", shots_copy_after_owner}, {"shots_copy_silent", shots_copy_silent},
     {"shots_copy_first", shots_copy_first}, {"shots_streams_and_room", shots_streams_and_room},

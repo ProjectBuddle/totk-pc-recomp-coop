@@ -71,6 +71,8 @@ int coop_menu_overlay_begin(void);           // ui/coop_menu.cpp, menu_overlay_f
 void coop_menu_overlay_draw(uint32_t width, uint32_t height, float scale, const char **shot);
                                              // ui/coop_menu.cpp, menu_overlay_frame (ImGui frame open): draws them; *shot
                                              // set by TOTK_COOP_SHOT. Off: nothing
+void coop_menu_overlay_down(void);           // ui/coop_menu.cpp, ui/menu.cpp vk_down (the queue is idle): the overlay's own
+                                             // textures go before its Vulkan back end does. Off: nothing
 void coop_cutscene_input_filter(uint64_t *buttons);   // coop_cutscene.c, input.c input_poll: vote-skip gate and
                                                       // synchronized X -> + skip pulse. Off: nothing
 void coop_menu_input_filter(uint64_t *buttons, const int32_t axes[4]);

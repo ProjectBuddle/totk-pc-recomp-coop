@@ -1,5 +1,5 @@
 // totk.exe --probe-movie: the host movie::Decoder (ov_movie.c) on one TotK movie from the RomFS.
-// A small Matroska/WebM demuxer reads the VP9 frames of Event/Movie/<name>.webm (the smallest one, or the first whose
+// The WebM reader (webm.c) finds the VP9 frames of Event/Movie/<name>.webm (the smallest one, or the first whose
 // path contains TOTK_PROBE_MOVIE). The probe then drives the decoder through the same HOST_OVERRIDE entries the game
 // calls, with a Cpu of its own; the guest functions the decoder calls (nn::os::SignalEvent, movie::Buffer,
 // movie::MediaData) are host stand-ins registered as host functions, so rt_call reaches them as it reaches the SDK's.
@@ -18,6 +18,7 @@
 #include "host.h"
 #include "movie.h"
 #include "platform/platform.h"
+#include "webm.h"
 
 #define CHECK(cond, ...)                                                                                                \
     do {                                                                                                               \
@@ -31,82 +32,38 @@
 #define U(x) ((uint64_t)(uintptr_t)(x))
 
 // ---- WebM: the VP9 track's frames
-typedef struct { uint32_t off, size; int64_t pts; } Frame;   // pts in microseconds
 typedef struct {
-    Frame *f;
+    WebmFrame *f;
     int n, cap, w, h;
     char codec[32];
 } Track;
 
-// EBML variable-length integer: an element ID keeps its length marker, a size drops it (all ones = unknown size).
-static int vint(const uint8_t *p, const uint8_t *end, int id, uint64_t *v, int *len, int *unknown) {
-    if (p >= end) return 0;
-    int n = 1;
-    uint8_t mask = 0x80;
-    while (n <= 8 && !(p[0] & mask)) { mask >>= 1; n++; }
-    if (n > 8 || p + n > end) return 0;
-    uint64_t x = id ? p[0] : (uint64_t)(p[0] & (mask - 1));
-    for (int i = 1; i < n; i++) x = x << 8 | p[i];
-    *v = x;
-    *len = n;
-    if (unknown) *unknown = !id && x == (1ull << (7 * n)) - 1;
-    return 1;
-}
-static uint64_t be_uint(const uint8_t *p, uint64_t n) {
-    uint64_t x = 0;
-    for (uint64_t i = 0; i < n && i < 8; i++) x = x << 8 | p[i];
-    return x;
+typedef struct { const uint8_t *data; uint64_t size; } Bytes;
+static int64_t read_bytes(void *ctx, void *buf, uint32_t n, uint64_t off) {
+    const Bytes *b = ctx;
+    if (off > b->size || n > b->size - off) return -1;
+    memcpy(buf, b->data + off, n);
+    return n;
 }
 
-// Walks the file linearly, entering the master elements on the way to the frames and skipping the rest.
 static const char *demux(const uint8_t *d, size_t size, Track *t) {
-    const uint8_t *end = d + size, *p = d;
-    uint64_t scale = 1000000, cluster = 0, cur_track = 0, vtrack = 0;
-    int have_cluster = 0;
-    while (p < end) {
-        uint64_t id, n;
-        int il, sl, unknown;
-        if (!vint(p, end, 1, &id, &il, NULL) || !vint(p + il, end, 0, &n, &sl, &unknown)) return "bad element header";
-        const uint8_t *body = p + il + sl;
-        switch (id) {
-        case 0x18538067: case 0x1549A966: case 0x1654AE6B: case 0xAE: case 0xE0: case 0xA0:   // Segment, Info, Tracks,
-            p = body;                                                                         // TrackEntry, Video,
-            continue;                                                                         // BlockGroup
-        case 0x1F43B675: p = body; have_cluster = 1; continue;                               // Cluster
-        }
-        if (unknown || n > (uint64_t)(end - body)) return "element past the end of the file";
-        switch (id) {
-        case 0x2AD7B1: scale = be_uint(body, n); break;                                      // TimecodeScale (ns)
-        case 0xD7: cur_track = be_uint(body, n); break;                                      // TrackNumber
-        case 0x86:                                                                           // CodecID
-            if (n < sizeof t->codec && !t->codec[0]) {
-                memcpy(t->codec, body, n);
-                t->codec[n] = 0;
-                vtrack = cur_track;
-            }
-            break;
-        case 0xB0: t->w = (int)be_uint(body, n); break;                                      // PixelWidth
-        case 0xBA: t->h = (int)be_uint(body, n); break;                                      // PixelHeight
-        case 0xE7: cluster = be_uint(body, n); break;                                        // Cluster Timecode
-        case 0xA3: case 0xA1: {                                                              // SimpleBlock, Block
-            uint64_t track;
-            int tl;
-            if (!have_cluster || !vint(body, body + n, 0, &track, &tl, NULL) || n < (uint64_t)tl + 3) return "bad block";
-            if (track != vtrack) break;
-            int16_t rel = (int16_t)(body[tl] << 8 | body[tl + 1]);
-            if (body[tl + 2] & 0x06) return "laced video block";
+    static Webm w;
+    Bytes b = {d, size};
+    if (webm_open(&w, read_bytes, &b, size)) {
+        WebmFrame f;
+        t->w = w.w;
+        t->h = w.h;
+        memcpy(t->codec, w.codec, sizeof t->codec);
+        while (webm_next(&w, &f) == 1) {
             if (t->n == t->cap) {
                 t->cap = t->cap ? 2 * t->cap : 1024;
                 if (!(t->f = realloc(t->f, (size_t)t->cap * sizeof *t->f))) return "frame list allocation";
             }
-            int64_t tc = (int64_t)cluster + rel;
-            t->f[t->n++] = (Frame){(uint32_t)(body + tl + 3 - d), (uint32_t)(n - tl - 3), tc * (int64_t)scale / 1000};
-            break;
+            t->f[t->n++] = f;
         }
-        }
-        p = body + n;
     }
-    return NULL;
+    webm_close(&w);
+    return w.err;
 }
 
 // ---- stand-ins for the guest functions
@@ -215,7 +172,7 @@ static int feed(uint64_t obj, const uint8_t *data, const Track *t, int *sent, in
         PBuf in = {0};
         CHECK((uint32_t)call(MOVIE_GET_INPUT, 3, obj, (uint64_t)idx, U(&in)) == 0 && in.base,
               "GetInputBuffer(%d)", idx);
-        const Frame *f = &t->f[*sent];
+        const WebmFrame *f = &t->f[*sent];
         CHECK(in.cap >= f->size, "input buffer of %llu bytes for a %u-byte frame", (unsigned long long)in.cap, f->size);
         memcpy((void *)(uintptr_t)in.base, data + f->off, f->size);
         CHECK((uint32_t)call(MOVIE_SEND_INPUT, 6, obj, (uint64_t)idx, (uint64_t)0, (uint64_t)f->size, (uint64_t)f->pts,

@@ -151,7 +151,10 @@ void vk_xr_bind_chmask(chmask_st *m);
 // vk_contact.c vk_contact_pass_begin: a pass about to begin (its targets resolved). Off: nothing.
 void vk_xr_contact_pass(VkExec *ex);
 
-// ---- co-op (vk_occl.c, coop_view.c)
+// ---- co-op (vk_occl.c, coop_view.c, coop_pip_vk.c)
+// gfx_present.c present_image, an overlay to draw and no pass begun: the copies its pictures need (another player's
+// video). Off: nothing.
+void coop_menu_overlay_record(VkCommandBuffer cb);
 // vk_occl.c: the G-buffer pass arms a depth test of the overlay's world points (coop_view.c cam_take); the next pass
 // on another depth target copies the sampled depths out first (vk_exec_pass_begin). Off: nothing.
 void vk_occl_arm(const VkExec *ex, const float cam[84]);

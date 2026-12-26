@@ -19,6 +19,7 @@ void coop_player_present(void);                       // each present: the echo 
 typedef struct { char name[COOP_NAME]; float feet[3], dist; int id; } CoopTag;
 int coop_player_tags(CoopTag *out, int max);
 int coop_player_peer(int k, char name[COOP_NAME], float pos[3], float rot[4], char anim[64], float *frame);   // coop_duel.c
+int coop_player_name(int id, char *name, size_t cap);   // the name player id goes by, also far away; 0 not known
 int coop_player_seen(int id);   // TASK-116: player id heard from lately
 int coop_player_actor(int k, float pos[3], float rot[4], float skel[127][7], char look[3][48], char equip[200],
                       int gst[6], float *charge, char chr[32], float batt[2]);

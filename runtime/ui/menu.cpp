@@ -248,6 +248,7 @@ static void make_context(void) {
 
 static void vk_down(void) {
     if (!g_vk_ok) return;
+    coop_menu_overlay_down();   // co-op line (ui/coop_menu.cpp)
     ImGui_ImplVulkan_Shutdown();
     g_vk_ok = 0;
     g_font_scale = 0;

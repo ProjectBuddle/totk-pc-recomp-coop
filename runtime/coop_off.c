@@ -51,6 +51,7 @@ int gfx_occlusion(const float (*pts)[3], int n, float *visible) {
 }
 void vk_occl_arm(const VkExec *ex, const float cam[84]) { (void)ex, (void)cam; }
 void vk_occl_before_pass(VkExec *ex) { (void)ex; }
+void coop_menu_overlay_record(VkCommandBuffer cb) { (void)cb; }   // gfx_present.c: no other player's video
 
 // TASK-152 renderer hooks (vk_line_hooks.h, host.h): co-op's camera and screen mapping (coop_view.c) and heap room
 // (coop_heap.c) without co-op: no camera kept, nothing on the window, no room for other players.
@@ -82,6 +83,7 @@ int coop_menu_overlay_begin(void) { return 0; }      // no name tags, no respawn
 void coop_menu_overlay_draw(uint32_t width, uint32_t height, float scale, const char **shot) {
     (void)width, (void)height, (void)scale, (void)shot;
 }
+void coop_menu_overlay_down(void) {}
 void coop_cutscene_input_filter(uint64_t *buttons) { (void)buttons; }
 void coop_menu_input_filter(uint64_t *buttons, const int32_t axes[4]) { (void)buttons, (void)axes; }
 const char *coop_ui_text(const char *lang, UiTextId id) { (void)lang, (void)id; return NULL; }   // ui_text.c

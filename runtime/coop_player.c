@@ -825,6 +825,14 @@ int coop_player_tags(CoopTag *out, int max) {
     return n;
 }
 
+int coop_player_name(int id, char *name, size_t cap) {
+    if (id < 0 || id >= COOP_PLAYERS) return 0;
+    plat_mutex_lock(&lock);
+    snprintf(name, cap, "%s", g[id].name);
+    plat_mutex_unlock(&lock);
+    return name[0] != 0;
+}
+
 // TASK-116: has player id said anything lately (shown, not hidden)? coop_peer.inc's slot 0 holds player 0 or player 4.
 int coop_player_seen(int id) {
     if (id < 0 || id >= COOP_PLAYERS) return 0;

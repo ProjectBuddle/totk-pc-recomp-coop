@@ -1,6 +1,7 @@
 // TASK-152: the co-op line's part of the in-game menu (moved out of ui/menu.cpp, which calls these at its hook points,
 // line_hooks.h; runtime/coop_off.c answers for them in a build without co-op): the character row of the Game
-// modifications tab, the name tags over the other players, what characters say to them and the black of a respawn.
+// modifications tab, the name tags over the other players, what characters say to them, the video one of them watches and
+// the black of a respawn.
 #include <float.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,10 +9,12 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "backends/imgui_impl_vulkan.h"
 #include "ui/option_rows.h"
 
 extern "C" {
 #include "cfg.h"
+#include "coop_pip.h"
 #include "coop_player.h"
 #include "line_hooks.h"
 #include "ui_text.h"
@@ -67,6 +70,7 @@ extern "C" void coop_menu_rows(void) {
                                 menu_text(UI_MENU_COOP_CUTSCENE_SKIP_ANYONE)};
         opt_choice_list("TOTK_COOP_CUTSCENE_SKIP", UI_MENU_COOP_CUTSCENE_SKIP, svals, snames, 3, UI_MENU_COOP_CUTSCENE_SKIP_DESC);
     }
+    opt_toggle("TOTK_COOP_CUTSCENE_PIP", UI_MENU_COOP_PIP, UI_MENU_COOP_PIP_DESC);
     opt_toggle("TOTK_COOP_DIALOGUE_SYNC", UI_MENU_COOP_DIALOGUE, UI_MENU_COOP_DIALOGUE_DESC);
     opt_slider("TOTK_COOP_MENU_TIMEOUT", UI_MENU_COOP_MENU_TIMEOUT, 0, 60, UI_MENU_COOP_MENU_TIMEOUT_DESC, 1, "%g");
     {
@@ -236,6 +240,80 @@ static void coop_cutscene_hud_draw(uint32_t width, uint32_t height, float scale,
     dl->AddText(font, fs, ImVec2(tl.x + pad_x, tl.y + pad_y), IM_COL32(235, 255, 245, 245), msg);
 }
 
+// ---- the pre-rendered video another player watches (coop_pip.c), small at the top right
+static VkDescriptorSet pip_tex;   // coop_pip_vk.c's image as the overlay's back end draws it
+static int pip_idle;              // presented frames without the window
+
+extern "C" void coop_menu_overlay_down(void) {
+    if (pip_tex) ImGui_ImplVulkan_RemoveTexture(pip_tex);
+    pip_tex = VK_NULL_HANDLE;
+    coop_pip_vk_down();
+}
+
+// A corner of the window's frame: two short strokes. x, y: 1 or -1, the way into the window.
+static void pip_corner(ImDrawList *dl, ImVec2 c, float x, float y, float len, float thick, ImU32 col) {
+    dl->AddLine(c, ImVec2(c.x + x * len, c.y), col, thick);
+    dl->AddLine(c, ImVec2(c.x, c.y + y * len), col, thick);
+}
+
+static void coop_pip_draw(uint32_t width, uint32_t height, float scale, const PipView *v) {
+    if (!pip_tex) {
+        VkSampler smp;
+        VkImageView view = coop_pip_vk_up(&smp);
+        if (!view) return;
+        pip_tex = ImGui_ImplVulkan_AddTexture(smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (!pip_tex) return;
+    }
+    float r[4] = {0, 0, 1, 1};
+    gfx_shown_rect(r);   // the game's picture, without the bars beside it
+    const float W = (float)width, H = (float)height, gx = r[0] * W, gy = r[1] * H, gw = r[2] * W, gh = r[3] * H;
+    float w = gw * 0.24f, most = gw * 0.45f, m = 32 * scale, bar = 38 * scale, card = v->look.card;
+    w = w < 320 * scale ? 320 * scale : w > 480 * scale ? 480 * scale : w;   // 320..480 at 1080 lines
+    if (w > most) w = most;   // a narrow window
+    float h = w * 9 / 16, top = m + (strcmp(cfg_value("TOTK_PERF_OVERLAY"), "off") ? 40 * scale : 0);   // under the frame rate
+    // Growing, the picture goes from its corner to the whole of the game's; the frame and the bar stay behind and fade
+    float k = v->look.grow, x0 = gx + gw - m - w, y0 = gy + top;
+    float fw = gw * 9 > gh * 16 ? gh * 16 / 9 : gw, fh = fw * 9 / 16;   // a wider or taller picture has the video in its middle
+    ImVec2 a(x0 + (gx + (gw - fw) / 2 - x0) * k, y0 + (gy + (gh - fh) / 2 - y0) * k);
+    ImVec2 b(a.x + w + (fw - w) * k, a.y + h + (fh - h) * k);
+    float round = 9 * scale * (1 - k);
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    ImVec2 end(b.x, b.y + bar);
+    if (card > 0) {
+        soft_shadow(dl, a, end, round, 13 * scale, card);
+        dl->AddRectFilled(a, end, tone(IM_COL32(13, 21, 18, 235), card), round);
+    }
+    dl->AddImageRounded((ImTextureID)pip_tex, a, b, ImVec2(0, 0), ImVec2(1, 1), tone(IM_COL32_WHITE, v->look.picture), round,
+                        ImDrawFlags_RoundCornersTop);
+    if (card <= 0) return;
+    // how far the video is: a gold line between the picture and the name
+    float line = 2 * scale;
+    dl->AddRectFilled(ImVec2(a.x, b.y), ImVec2(b.x, b.y + line), tone(IM_COL32(234, 217, 164, 45), card));
+    if (v->progress > 0) dl->AddRectFilled(ImVec2(a.x, b.y), ImVec2(a.x + (b.x - a.x) * v->progress, b.y + line), tone(IM_COL32(216, 184, 106, 255), card));
+    // the name, and what they do
+    ImFont *font = ImGui::GetFont();
+    float fs = ImGui::GetFontSize() * 0.76f, small = ImGui::GetFontSize() * 0.62f, pad = 13 * scale;
+    const char *what = menu_text(UI_COOP_WATCHING);
+    char who[64];
+    if (!drawable(font, v->who, who, sizeof who)) who[0] = 0;
+    float mid = b.y + line + (bar - line) * 0.5f, right = b.x - pad, tw = font->CalcTextSizeA(small, FLT_MAX, 0, what).x;
+    float at = *who ? right - tw : a.x + pad + 12 * scale;
+    dl->AddCircleFilled(ImVec2(a.x + pad + 2 * scale, mid), 3.2f * scale, tone(IM_COL32(98, 214, 190, 255), card), 12);
+    if (*who) {
+        ImVec4 clip(a.x, b.y, at - 10 * scale, end.y);
+        dl->AddText(font, fs, ImVec2(a.x + pad + 12 * scale, mid - fs * 0.5f), tone(IM_COL32(246, 242, 232, 255), card), who, NULL, 0, &clip);
+    }
+    dl->AddText(font, small, ImVec2(at, mid - small * 0.5f), tone(IM_COL32(222, 208, 170, 215), card), what);
+    // the frame, and the corners in the Purah Pad's teal and cream
+    dl->AddRect(a, end, tone(IM_COL32(216, 184, 106, 215), card), round, 0, 1.5f * scale);
+    float o = 5 * scale, len = 15 * scale, th = 1.6f * scale;
+    ImU32 teal = tone(IM_COL32(98, 214, 190, 190), card), cream = tone(IM_COL32(246, 238, 214, 170), card);
+    pip_corner(dl, ImVec2(a.x - o, a.y - o), 1, 1, len, th, teal);
+    pip_corner(dl, ImVec2(end.x + o, a.y - o), -1, 1, len, th, cream);
+    pip_corner(dl, ImVec2(a.x - o, end.y + o), 1, -1, len, th, cream);
+    pip_corner(dl, ImVec2(end.x + o, end.y + o), -1, -1, len, th, teal);
+}
+
 // The countdown to an idle menu closing by itself (coop_menus.c), bottom centre: a dark pill in the Purah Pad's colours,
 // a ring running out around the seconds left and a bar under them; amber, then warm red for the last second and a half.
 static void coop_countdown_draw(uint32_t width, uint32_t height, float scale, int left_ms, int total_ms) {
@@ -278,6 +356,8 @@ static int has_cs_hud;
 static int close_left = -1, close_total;   // an idle menu's countdown (ms)
 static CoopTalkBox talks[COOP_PLAYERS];
 static int ntalks;
+static PipView pip;
+static int has_pip;
 
 extern "C" int coop_menu_overlay_begin(void) {
     ntags = coop_player_tags(tags, COOP_PLAYERS);
@@ -285,7 +365,12 @@ extern "C" int coop_menu_overlay_begin(void) {
     has_cs_hud = coop_cutscene_hud_state(&cs_hud);
     close_left = coop_menu_countdown(&close_total);
     ntalks = coop_dialogue_boxes(talks, COOP_PLAYERS);
-    return ntags || ntalks || has_cs_hud || close_left >= 0 || !(fade <= 0);
+    has_pip = coop_pip_frame(&pip);
+    if (has_pip && !cs_hud.active && cs_hud.remote_pid == pip.id) has_cs_hud = 0;   // the window says it better
+    // Freed some seconds after the last use: more presents than can still be under way
+    pip_idle = has_pip ? 0 : pip_idle + 1;
+    if (pip_idle == 240 && pip_tex) coop_menu_overlay_down();
+    return ntags || ntalks || has_pip || has_cs_hud || close_left >= 0 || !(fade <= 0);
 }
 
 extern "C" void coop_menu_overlay_draw(uint32_t width, uint32_t height, float scale, const char **shot) {
@@ -315,6 +400,7 @@ extern "C" void coop_menu_overlay_draw(uint32_t width, uint32_t height, float sc
             *shot = path;
         }
     }
+    if (has_pip) coop_pip_draw(width, height, scale, &pip);   // under the vote pill: that belongs to this game's own video
     if (has_cs_hud) coop_cutscene_hud_draw(width, height, scale, &cs_hud);
     if (close_left >= 0) coop_countdown_draw(width, height, scale, close_left, close_total);
     if (fade > 0)   // a fallen Link being put back (coop.c respawn_tick): black over everything
