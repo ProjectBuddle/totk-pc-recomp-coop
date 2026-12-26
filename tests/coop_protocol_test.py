@@ -273,6 +273,19 @@ class CoopProtocolTest(unittest.TestCase):
         p_count = sum(1 for l in c2.lines if l.startswith('P\t1\t'))
         self.assertGreaterEqual(p_count, 50)
 
+    def test_06_leaving_player_leaves_its_cutscene(self):
+        port, _ = self.start_server()
+        c1, c2 = Client(port), Client(port)
+        for c in (c1, c2):
+            self.addCleanup(c.close)
+            c.handshake()
+        c1.send('G!')
+        c2.wait_for(lambda l: l == 'G!')
+        c1.send('e s 1 deadbeef 1 Dm_OP_0035')
+        c2.wait_for(lambda l: l == 'e s 1 deadbeef 1 Dm_OP_0035')
+        c1.close()
+        c2.wait_for(lambda l: l == 'e t 1 0')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -334,9 +334,10 @@ void coop_progress_ref(int is_ref) {
 
 void coop_progress_connected(void) {   // host: a guest joined; guest: joined the host
     plat_mutex_lock(&lock);
+    // The held flags (g_evheld) go only where a whole snapshot follows, in a joining guest. A host has no other source for
+    // them: emptied there, what a guest did during the host's cutscene was lost when another guest joined.
     if (P.role == 1) P.snap_next = 0;
-    else P.synced = 0, P.will_back = 1, P.seed = 0, P.snap_next = -1, memset(&g_hestu, 0, sizeof g_hestu);   // TASK-172
-    g_nevheld = 0;
+    else P.synced = 0, P.will_back = 1, P.seed = 0, P.snap_next = -1, g_nevheld = 0, memset(&g_hestu, 0, sizeof g_hestu);   // TASK-172
     P.items_all = 1;   // this side's abilities and story items, all of them, so the other side can catch up
     P.stamps_all = 1;  // and its map stamps
     plat_mutex_unlock(&lock);
@@ -824,6 +825,23 @@ static size_t will_lines(char *out, size_t cap) {   // under lock
     return n;
 }
 
+// Would v take a quest back: out of Complete (1), or behind the step this game is on its way to (2)? 0: no.
+static int quest_back_locked(int i, int32_t here, int32_t v) {
+    if (!kSharedFlags[i].quest || here == v) return 0;
+    if ((uint32_t)here == QUEST_COMPLETE) return 1;
+    if (!P.stepping[i]) return 0;
+    int a = step_index(kSharedFlags[i].hash, (uint32_t)P.step_to[i]), b = step_index(kSharedFlags[i].hash, (uint32_t)v);
+    return a >= 0 && b >= 0 && b < a ? 2 : 0;
+}
+
+// A flag's value for a snapshot: another player's change held until this game's event is over (g_evheld) counts already. Every
+// guest takes a hosting game's snapshot, also those that joined long ago: the value from before the change would undo it there.
+static int32_t snapshot_value_locked(int i) {
+    for (int k = 0; k < g_nevheld; k++)
+        if (g_evheld[k].i == i && !quest_back_locked(i, P.cur[i], g_evheld[k].v)) return g_evheld[k].v;
+    return P.cur[i];
+}
+
 // The lines to send (both sides), at most cap bytes.
 size_t coop_progress_lines(char *out, size_t cap) {
     if (!P.on) return 0;
@@ -833,7 +851,7 @@ size_t coop_progress_lines(char *out, size_t cap) {
     if ((P.role == 1 || P.seed) && P.snap_next >= 0 && P.have) {   // TASK-118: also a server's first player
         while (P.snap_next < NFLAGS && n + 32 < cap) {
             int i = P.snap_next++;
-            if (P.at[i]) n += (size_t)snprintf(out + n, cap - n, "G %x %d\n", kSharedFlags[i].hash, P.cur[i]);
+            if (P.at[i]) n += (size_t)snprintf(out + n, cap - n, "G %x %d\n", kSharedFlags[i].hash, snapshot_value_locked(i));
         }
         if (P.snap_next >= NFLAGS && P.will_mask_known && n + 20 * 48 + 4 < cap) {
             n += will_lines(out + n, cap - n);   // TASK-095: the Will chests, as the shrines: opened anywhere, paid where not
@@ -1135,19 +1153,11 @@ static void apply_flag_locked(int i, int32_t v, int from_evheld, uint64_t now) {
     int got = P.at[i] && read_value(i, &now_v);
     T.ok = copied;
     // Monotonic guard on live updates: never regress a quest out of Complete or backwards during an active step
-    if (P.synced && kSharedFlags[i].quest && got && now_v != v) {
-        if ((uint32_t)now_v == QUEST_COMPLETE && (uint32_t)v != QUEST_COMPLETE) {
-            rt_log("coop: shared progress: quest %08x already Complete here: ignoring stale regression to %08x", h, (uint32_t)v);
-            P.cur[i] = now_v;
-            return;
-        }
-        if (P.stepping[i]) {
-            int a = step_index(h, (uint32_t)P.step_to[i]), b = step_index(h, (uint32_t)v);
-            if (a >= 0 && b >= 0 && b < a) {
-                P.cur[i] = now_v;
-                return;
-            }
-        }
+    int back = P.synced && got ? quest_back_locked(i, now_v, v) : 0;
+    if (back) {
+        if (back == 1) rt_log("coop: shared progress: quest %08x already Complete here: ignoring stale regression to %08x", h, (uint32_t)v);
+        P.cur[i] = now_v;
+        return;
     }
     // TASK-083's travel points (further_here) and TASK-081's quests, forward-only bools and rewards (ahead): further here wins
     if (P.at[i] && got && P.role != 1 && !P.synced && (further_here(i, now_v, v) || ahead(i, now_v, v))) {

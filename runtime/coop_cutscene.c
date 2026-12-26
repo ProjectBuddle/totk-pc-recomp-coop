@@ -197,9 +197,18 @@ void coop_cutscene_init(int my_id) {
     plat_mutex_unlock(&g_cs_lock);
 }
 
+// A session began or ended: nobody else's cutscene counts any more, and lines not sent yet were for the old one. A cutscene
+// running here is entered again at the next tick, so the new session's players hear of it (under this game's new id).
 void coop_cutscene_reset(void) {
+    uint64_t now = plat_now_ms();
     plat_mutex_lock(&g_cs_lock);
     memset(g_peers, 0, sizeof g_peers);
+    if (g_local_in_event) g_local_left_ms = now;   // protected until that tick
+    g_local_in_event = 0;
+    g_local_shared = 0;
+    g_local_hash = 0;
+    g_local_flow[0] = 0;
+    g_last_ev_ptr = 0;   // the flow's name is read again
     g_local_voted = 0;
     g_skip_exec = 0;
     g_nout = 0;

@@ -8878,6 +8878,7 @@ static void guest_line(char *line) {
             rt_log("coop: this game is player %d", id);
             g_my_id = id, g_have_id = 1;
             coop_player_connected();   // name and armor again, under this id
+            coop_cutscene_reset();     // and a cutscene running here, to this session's players
         }
     } else if (!strncmp(line, COOP_WORLD_LINE, sizeof COOP_WORLD_LINE - 1)) {   // TASK-128: a server's world id (before its catch-up)
         unsigned id = 0;
@@ -9065,7 +9066,7 @@ static void net_thread(void *arg) {
                 plat_mutex_unlock(&g_lock);
                 if (heard && g_breaks_replay && n < sizeof out / 2) g_breaks_replay = 0, n += breaks_list_lines(out + n, sizeof out / 2 - n);   // TASK-058: once per join
                 n += coop_progress_lines(out + n, sizeof out - n - 1);
-                n += coop_cutscene_lines(out + n, sizeof out - n - 1);
+                if (g_have_id) n += coop_cutscene_lines(out + n, sizeof out - n - 1);   // they name this player's id
                 n += coop_battery_lines(out + n, sizeof out - n - 1, my_id(), world_ref());
                 n += objects_take_lines(out + n, sizeof out - n - 1);
                 n += p2_take_lines(out + n, sizeof out - n - 1);   // PROP-008 S1
@@ -9111,6 +9112,7 @@ static void net_thread(void *arg) {
         }
         g_joined = 0;
         g_net_players = 0;   // TASK-142
+        coop_cutscene_reset();   // alone now: no votes to wait for
         coop_sock_close(fd);
         plat_mutex_lock(&g_lock);   // TASK-117: no reference until the next session's "c" line
         int was_ref = g_have_id && g_ref_id == g_my_id;
@@ -9195,6 +9197,7 @@ static void start_thread(void *arg) {
     parse_tests();
     coop_player_start();
     coop_progress_start(g_role);
+    coop_cutscene_init(my_id());
     plat_mutex_lock(&g_lock), beaten_file_read(), plat_mutex_unlock(&g_lock);   // TASK-047: the co-op save's beaten list
     const char *pp = cfg_get("TOTK_COOP_PATHS");
     if (g_role == 1 && pp && *pp == '1' && !plat_thread_spawn(paths_thread, NULL, "coop paths", 0)) rt_log("coop: no paths thread");

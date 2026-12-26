@@ -23,11 +23,11 @@
 // deposits). A version-8 game would keep breaking the respawned deposits again and send them back untyped.
 // 10: seamless co-op overhaul — cutscene sync/skip votes ("e"), shared battery pool & power authority ("k"),
 // relay-cached active triggers ("T"), carrier-relative & velocity-interpolated motion ("P"), velocity + grab tie-break
-// on physics v2 ("y"), armor dye + paraglider fabric on look ("W"), and host-mode world ID ("~world").
+// on physics v2 ("y"), armor dye + paraglider fabric on look ("W"), and "e t <id> 0" from the relay when a player leaves.
 #define COOP_PROTO 10
 #define COOP_PROTO_LINE "~proto "   // a joining game's first line: "~proto <COOP_PROTO>"
 #define COOP_SAVE_LINE "~save "     // an older guest's save-id line (TASK-086), skipped
-#define COOP_WORLD_LINE "~world "   // TASK-128: a server's world id (8 hex digits) to a joining game, before its catch-up
+#define COOP_WORLD_LINE "~world "   // TASK-128: a server's world id (8 hex digits) to a joining game, before its catch-up; a hosting game sends none
 
 typedef struct {
     // a log line (no newline at the end); required

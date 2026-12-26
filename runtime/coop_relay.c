@@ -83,10 +83,8 @@ static long long g_started;
 static int g_ref = -1, g_ref_host;
 static int g_ref_bm, g_ref_gen;
 static int g_accept_pause;   // atomic: 1 during world_replace() reset/rollback so joiners wait cleanly
-static uint32_t g_host_world_id;   // host-mode session world ID so rewards/counts stay isolated
 static void cache_blood_moon(int count);   // TASK-118
 static int cache_init(int on);
-static uint32_t new_world_id(void);
 static unsigned long long g_seq;
 
 static void event(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -125,7 +123,6 @@ static int spawn(void (*fn)(void *), void *arg, const char *name) {
 int relay_init(const RelayHooks *hooks, int first_id, int max_conns, int hit_max, int map_send_all, int ref) {
     g_h = *hooks;
     g_ref_host = ref == RELAY_HOST_REF, g_ref = g_ref_host ? 0 : -1, g_ref_bm = g_ref_gen = 0;
-    if (g_ref_host && !g_host_world_id) g_host_world_id = new_world_id();
     if (!cache_init(!g_ref_host)) return 0;   // TASK-118: a server keeps the catch-up
     g_first_id = first_id, g_max = max_conns < 1 ? 1 : max_conns > MAX_CONNS ? MAX_CONNS : max_conns;
     g_hit_max = hit_max, g_send_all = map_send_all;
@@ -943,10 +940,8 @@ static void conn_main(void *arg) {
                 coop_mutex_unlock(&g_maplk);
                 if (now_ref != was) event("coop: player %d is the world reference (clock, weather, Blood Moon): the first to join", now_ref);
                 announce_ref(-1);   // everyone: who the reference is (the reference sends its whole weather on it)
-                if (g_ref_host && g_host_world_id) {
-                    char w[32];
-                    (void)put_ex(c, w, (size_t)snprintf(w, sizeof w, COOP_WORLD_LINE "%08x\n", g_host_world_id), 0);
-                }
+                // No "~world" line from a hosting game: it has no id that lasts, and a new one at each start would make every
+                // guest empty its reward ledger (coop_rewards_world) and be paid again for quests it was paid for.
                 cache_join(c);      // TASK-118: its catch-up (a server)
                 solo_join(c->id);   // TASK-169: the single-player areas
                 s = nl + 1;
@@ -1026,6 +1021,10 @@ static void conn_main(void *arg) {
     coop_mutex_unlock(&g_maplk);
     int cid = c->id;
     cache_left(c, now_ref >= 0);      // clean up psync/seeder/triggers BEFORE releasing slot for reuse!
+    if (proto_ok) {   // it is in no cutscene now: the others would wait for its skip vote. Before its id can be given to a new player
+        char e[32];
+        relay_broadcast(e, (size_t)snprintf(e, sizeof e, "e t %d 0\n", cid), cid);
+    }
     coop_mutex_lock(&c->lk);
     __atomic_store_n(&c->live, 0, __ATOMIC_RELEASE);
     coop_mutex_unlock(&c->lk);
