@@ -154,6 +154,7 @@ void coop_glue_made(uint64_t joint, int generic) {   // generic: the joint of th
     plat_mutex_unlock(&g_lock);
 }
 
+static void uhs_line(const char *line);   // coop_uhfx.inc
 static void glue_gone_note(uint64_t joint, int how) {   // under g_lock
     if (g_nglue_gone == GLUE_Q_MAX) { glue_full("bonds removed here"); return; }
     GlueGone *g = &g_glue_gone[g_nglue_gone++];
@@ -202,6 +203,7 @@ static int glue_died(uint64_t key, int copy, double wall) {   // under g_lock
 static void glue_line(const char *line) {
     if (line[1] != ' ') return;
     if (line[2] == 'h' || line[2] == 'c' || line[2] == 'l') { hold_line(line); return; }
+    if (line[2] == 's') { uhs_line(line); return; }
     if (!glue_on()) return;
     CbBond b[CB_UNGLUE_MAX];
     int from = -1, n = line[2] == '+' ? cb_glue_parse(line, b, &from) : line[2] == '-' ? cb_unglue_parse(line, b, &from) : 0;

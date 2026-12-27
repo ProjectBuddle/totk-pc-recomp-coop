@@ -31,7 +31,9 @@
 // lists every bond one shake broke, "g h" says what a player holds and since when, "g c" compares clocks, and "g l <id>" from the relay
 // says a player left. The grab time in "y" is on the shared clock. The relay drops a "g" line that is malformed or names another player.
 // A version-11 game would read none of the new glue lines, and its own would bring removed bonds back.
-#define COOP_PROTO 12
+// 13: "g s": the glue strings a player sees between a part in the hand and one near it (coop_build.h). A version-12 relay would drop the
+// line, and its players would see none.
+#define COOP_PROTO 13
 #define COOP_PROTO_LINE "~proto "   // a joining game's first line: "~proto <COOP_PROTO>"
 #define COOP_SAVE_LINE "~save "     // an older guest's save-id line (TASK-086), skipped
 #define COOP_WORLD_LINE "~world "   // TASK-128: a server's world id (8 hex digits) to a joining game, before its catch-up; a hosting game sends none

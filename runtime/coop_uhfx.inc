@@ -200,11 +200,158 @@ static void uhfx_green(Cpu *c, int id, uint64_t a, double wall) {   // a: what t
     }
 }
 
+// ---- the glue strings between what they hold and a part near it
+// The game keeps each as a candidate for a bond: an object of a pool of the bond manager (main+0x1d61748 takes one; the ones in use hang on
+// the list at +0xc0, linked through their +[0xd4]), listed at +0x158 of the receiver of its first part, whose update draws it (main+0x1d61d04).
+// The holder's search sends the pair every frame (main+0x1c0b94c): bit 0 at +0x554 lets the string grow (+0x28c, 0..1), without it the
+// string shrinks and gives its object back by itself. So here the same object is made for what another player's game says, and that bit
+// is set as long as they say it. State 1 at +0x550 is the string alone; only the player's own A press makes it pull (2).
+#define UHS_MANAGER 0x7003a4ea30ull          // -> the bond manager
+#define UHS_WORLD 0x7003ad27c8ull            // -> [+0xc8] -> [+0xf8]: the table of rigid bodies by id (as main+0x29a5a08 reads it)
+#define UHS_NEW 0x7001d61748ull              // (): an object of the pool, 0 none left
+#define UHS_SET 0x7001d6196cull              // (string, first part's actor, pair)
+#define UHS_LIST 0x7001c0ba28ull             // (receiver + 0x158, string + 8): on its list
+#define UHS_LINK 0x70000155ecull             // (actor link, actor, 0)
+#define UHS_UNLINK 0x70001aff9cull           // (actor link)
+#define UHS_BODY_ID 0x150
+#define UHS_BODY_AT 0x98                     // a body's place in the world, 3x4
+typedef struct { CbString s; double heard; uint64_t obj; } UhsIn;
+static UhsIn g_uhs_in[COOP_PLAYERS][CB_STRINGS];   // heard: under g_lock with s; obj: the game thread
+static void uhs_line(const char *line) {   // network threads
+    CbString s;
+    int from, at = 0;
+    if (!cb_string_parse(line, &from, &s) || from >= COOP_PLAYERS || from == my_id()) return;
+    plat_mutex_lock(&g_lock);
+    UhsIn *in = g_uhs_in[from];
+    for (int i = 0; i < CB_STRINGS; i++) {
+        if (cb_string_same(&in[i].s, &s)) { at = i; break; }
+        if (in[i].heard < in[at].heard) at = i;
+    }
+    in[at].s = s, in[at].heard = p2_wall();
+    plat_mutex_unlock(&g_lock);
+}
+static uint64_t uhs_body(uint32_t id) {   // the rigid body with this id, 0 none
+    uint64_t w = 0, t = 0, base = 0, rb = 0, e;
+    uint32_t n = 0, is = 0;
+    if (id == ~0u || !rd64(UHS_WORLD, &w) || !w || !rd64(w + 0xc8, &w) || !w || !rd64(w + 0xf8, &t) || !t || !rd(t + 0x38, &n, 4) || (id & 0xffff) >= n || !rd64(t + 0x40, &base) || !base) return 0;
+    e = base + 0xc8 * (uint64_t)(id & 0xffff);
+    return rd(e + 0x50, &is, 4) && is == id && rd64(e + 0x58, &rb) && plausible(rb) ? rb : 0;
+}
+static int uhs_all(uint64_t out[64]) {   // the strings in use
+    uint64_t m = 0, node = 0;
+    int32_t off = 0;
+    int n = 0;
+    if (!rd64(UHS_MANAGER, &m) || !m || !rd(m + 0xd4, &off, 4) || !rd64(m + 0xc0, &node)) return 0;
+    for (; node != m + 0xc0 && n < 64 && plausible(node); n++) {   // (a ring through its head)
+        out[n] = node - (uint64_t)(int64_t)off;
+        if (!rd64(node, &node)) return n;
+    }
+    return n;
+}
+static int uhs_ours(uint64_t obj) {
+    for (int p = 0; p < COOP_PLAYERS; p++) for (int i = 0; i < CB_STRINGS; i++) if (g_uhs_in[p][i].obj == obj) return 1;
+    return 0;
+}
+// This game's player's own strings, for the others.
+static void uhs_say(Cpu *c, const uint64_t *all, int n, double wall) {
+    static struct { CbString s; uint64_t obj; float grown; double at; } was[CB_STRINGS];
+    static struct { uint64_t rb, actor; } known[2 * CB_STRINGS];   // (finding a body's actor walks all of them)
+    static int next;
+    for (int i = 0; i < CB_STRINGS; i++) {
+        int there = 0;
+        for (int j = 0; j < n; j++) there |= all[j] == was[i].obj;
+        if (!there) memset(&was[i], 0, sizeof was[i]);
+    }
+    for (int j = 0; j < n; j++) {
+        uint64_t o = all[j], rb[2], a[2];
+        uint32_t id[2], state = 0;
+        float world[2][12], body[2][12];
+        float grown = 0;
+        CbString s;
+        int at = -1;
+        if (uhs_ours(o) || !rd(o + 0x550, &state, 4) || !state || !rd(o + 0x28c, &grown, 4) || !rd(o + 0x438, &id[0], 4) || !rd(o + 0x4a0, &id[1], 4) ||
+            !rd(o + 0x448, world[0], 48) || !rd(o + 0x4b0, world[1], 48)) continue;
+        for (int i = 0; i < CB_STRINGS; i++) if (was[i].obj == o) at = i;
+        for (int i = 0; i < CB_STRINGS && at < 0; i++) if (!was[i].obj) at = i;
+        if (at < 0) return;
+        int fades = was[at].obj == o && grown < was[at].grown;
+        was[at].obj = o, was[at].grown = grown;
+        if (fades) continue;   // (its pair is not sent any more: the others' fade as this one does)
+        for (int k = 0; k < 2; k++) {
+            a[k] = 0;
+            if (!(rb[k] = uhs_body(id[k]))) break;
+            for (int i = 0; i < 2 * CB_STRINGS; i++) if (known[i].rb == rb[k] && glue_live(known[i].actor) && glue_body_at(c, known[i].actor, glue_body_index(rb[k])) == rb[k]) a[k] = known[i].actor;
+            if (!a[k] && (a[k] = glue_body_actor(c, rb[k]))) known[next].rb = rb[k], known[next].actor = a[k], next = (next + 1) % (2 * CB_STRINGS);
+            if (!a[k]) break;
+        }
+        if (!a[0] || !a[1] || !rd(rb[0] + UHS_BODY_AT, body[0], 48) || !rd(rb[1] + UHS_BODY_AT, body[1], 48)) continue;
+        m34_inv_mul(body[0], world[0], s.a), m34_inv_mul(body[1], world[1], s.b);   // where on the part: the others' copy lies a little off
+        s.ka = p2_key(a[0]), s.kb = p2_key(a[1]), s.ia = glue_body_index(rb[0]), s.ib = glue_body_index(rb[1]);
+        if (!s.ka || !s.kb || !cb_pair_ok(s.ka, s.ia, s.kb, s.ib)) continue;
+        if (cb_string_same(&s, &was[at].s) && !cb_string_moved(&s, &was[at].s) && wall < was[at].at) continue;
+        if (cb_string_same(&s, &was[at].s) && wall < was[at].at - CB_STRING_SAY_S + 0.05) continue;   // 20 a second at most
+        char line[512];
+        plat_mutex_lock(&g_lock);
+        p2_out(line, cb_string_line(line, sizeof line, my_id(), &s));
+        plat_mutex_unlock(&g_lock);
+        was[at].s = s, was[at].at = wall + CB_STRING_SAY_S;
+    }
+}
+static uint64_t uhs_make(Cpu *c, const CbString *s, uint64_t a, uint64_t b, uint32_t ida, uint32_t idb) {
+    static struct { _Alignas(16) uint8_t b[0x100]; } pair;   // what the holder's search sends: the bodies' ids and frames, the second part's actor
+    uint64_t recv = comp_at(a, 0x480), obj;
+    if (!recv || !comp_at(b, 0x480) || !(obj = rt_call(c, UHS_NEW, 0)) || !plausible(obj)) return 0;
+    memset(&pair, 0, sizeof pair);
+    memset(pair.b + 0x88, 0xff, 4), pair.b[0x8c] = 1;   // an empty link: no actor, may be set
+    rt_call(c, UHS_LINK, 3, (uint64_t)(uintptr_t)(pair.b + 0x78), b, (uint64_t)0);
+    memcpy(pair.b + 0x38, &ida, 4), memcpy(pair.b + 0x3c, s->a, 48), memcpy(pair.b + 0x90, &idb, 4), memcpy(pair.b + 0x94, s->b, 48);
+    rt_call(c, UHS_SET, 3, obj, a, (uint64_t)(uintptr_t)pair.b);
+    rt_call(c, UHS_LIST, 2, recv + 0x158, obj + 8);
+    rt_call(c, UHS_UNLINK, 1, (uint64_t)(uintptr_t)(pair.b + 0x78));
+    return obj;
+}
+static void uhs_tick(Cpu *c, int fx, double wall) {
+    uint64_t all[64];
+    int n = uhs_all(all), mine;
+    plat_mutex_lock(&g_lock);
+    mine = cb_by_hand(g_holds[my_id()].kind);
+    plat_mutex_unlock(&g_lock);
+    if (mine) uhs_say(c, all, n, wall);
+    for (int p = 0; p < COOP_PLAYERS; p++) for (int i = 0; i < CB_STRINGS; i++) {
+        UhsIn *in = &g_uhs_in[p][i];
+        plat_mutex_lock(&g_lock);
+        CbString s = in->s;
+        int on = fx && p != my_id() && in->heard > 0 && wall - in->heard < CB_STRING_LOST_S && cb_by_hand(g_holds[p].kind);
+        plat_mutex_unlock(&g_lock);
+        int there = 0;
+        for (int j = 0; j < n && in->obj; j++) there |= all[j] == in->obj;
+        if (!there) in->obj = 0;
+        if (!on) continue;   // (one that is still there shrinks and goes by itself)
+        uint64_t a = glue_actor(s.ka, wall, NULL), b = glue_actor(s.kb, wall, NULL), ra = glue_body_at(c, a, s.ia), rb = glue_body_at(c, b, s.ib);
+        uint32_t ida = ~0u, idb = ~0u, xa, xb;
+        if (!ra || !rb || !rd(ra + UHS_BODY_ID, &ida, 4) || !rd(rb + UHS_BODY_ID, &idb, 4) || uhs_body(ida) != ra || uhs_body(idb) != rb) continue;
+        CbString w = s;   // its ends in the world
+        float ba[12], bb[12];
+        if (!rd(ra + UHS_BODY_AT, ba, 48) || !rd(rb + UHS_BODY_AT, bb, 48)) continue;
+        m34_mul(ba, s.a, w.a), m34_mul(bb, s.b, w.b);
+        if (in->obj && !(rd(in->obj + 0x438, &xa, 4) && rd(in->obj + 0x4a0, &xb, 4) && xa == ida && xb == idb)) in->obj = 0;
+        if (!in->obj) {
+            int other = 0;   // one between the two is there already: this game's player's own
+            for (int j = 0; j < n; j++) other |= rd(all[j] + 0x438, &xa, 4) && rd(all[j] + 0x4a0, &xb, 4) && ((xa == ida && xb == idb) || (xa == idb && xb == ida));
+            if (other || !(in->obj = uhs_make(c, &w, a, b, ida, idb))) continue;
+        }
+        volatile uint8_t *f = (volatile uint8_t *)(uintptr_t)(in->obj + 0x554);
+        memcpy((void *)(uintptr_t)(in->obj + 0x448), w.a, 48), memcpy((void *)(uintptr_t)(in->obj + 0x4b0), w.b, 48);
+        *f = (uint8_t)((*f | 1) & ~2);
+    }
+}
+
 // The game thread, every frame (coop_tick, after glue_tick, under the session gate).
 static void uhfx_tick(Cpu *c) {
     static double last;
     static int fx_was;
     double wall = p2_wall();
+    if (g_role) uhs_tick(c, uhfx_on(), wall);
     float dt = (float)fmin(fmax(wall - last, 0), 0.1), me[3];
     last = wall;
     int fx = g_role && uhfx_on(), any = 0;

@@ -1200,6 +1200,19 @@ static void build_lines(void) {
         "g +1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h0 1 5 5", "g h  0 1 5 5 0 0 0", "g h 0 1 0x5 5 0 0 0", "g h 0 1 5 5 0 0 0\ng l 0", "g h 0 1 5 -3 0 0 0", "g h 32 1 5 5 0 0 0", "g h", "g c 0 1 nan 0", "g c 0 77 1 0", "g c 0 1 1e300 0", "g c 0 1 5 1e300", "g h 0 1 5 1e300 0 0 0", "g", "g ", "g x", "g +", "g - ", "h h 0 0 0 0"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if (cb_line_from(bad[i]) >= 0) g_fails++, printf("taken: %s\n", bad[i]);
     CHECK(cb_line_from("g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0") == 0 && cb_line_from("g - 1 1 1 0 2 0 5 0\n") == 1);
+    CbString g = {.ka = 0xa001, .kb = 0xfffffffffffffffeull, .ia = 1, .ib = 2}, h;   // a glue string: both ends as they were sent
+    memcpy(g.a, kFrame, sizeof g.a), memcpy(g.b, kFrame, sizeof g.b), g.b[3] = -1.25f;
+    CHECK(cb_string_line(line, sizeof line, 3, &g) > 0 && strlen(line) < 512 && cb_string_parse(line, &from, &h) && from == 3 && cb_line_from(line) == 3);
+    CHECK(cb_string_same(&g, &h) && !cb_string_moved(&g, &h) && fabsf(h.b[3] + 1.25f) < 0.001f);
+    h.a[7] += 0.1f;
+    CHECK(cb_string_same(&g, &h) && cb_string_moved(&g, &h));
+    h.ib = 0;
+    CHECK(!cb_string_same(&g, &h) && !cb_string_line(line, 40, 3, &g));
+#define FRAME_OK " 1 0 0 0 0 1 0 0 0 0 1 0"
+    CHECK(cb_line_from("g s 4 1 0 2 0" FRAME_OK FRAME_OK) == 4 && cb_line_from("g s 4 1 0 2 0" FRAME_OK) < 0 && cb_line_from("g s 4 1 0 2 0" FRAME_OK FRAME_OK " 0") < 0);
+    CHECK(cb_line_from("g s 32 1 0 2 0" FRAME_OK FRAME_OK) < 0 && cb_line_from("g s 4 1 0 1 0" FRAME_OK FRAME_OK) < 0 && cb_line_from("g s 4 1 9 2 0" FRAME_OK FRAME_OK) < 0);
+    CHECK(cb_line_from("g s 4 1 0 2 0" FRAME_OK " nan 0 0 0 0 1 0 0 0 0 1 0") < 0 && cb_line_from("g s 4 1 0 2 0 1 0 0 900 0 1 0 0 0 0 1 0" FRAME_OK) < 0);
+#undef FRAME_OK
     CHECK(cb_line_from("g h 3 0 0 0 0 0 0") == 3 && cb_line_from("g h 3 1 5 12.5 0.5 -1 0") == 3 && cb_line_from("g c 2 0 12.5 0") == 2);
 }
 

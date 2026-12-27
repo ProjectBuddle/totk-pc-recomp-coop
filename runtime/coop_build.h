@@ -443,6 +443,37 @@ static inline int cb_pose_from(const char *s) {
     for (; *s >= '0' && *s <= '9' && n < 3; s++, n++) id = id * 10 + (*s - '0');
     return n && (!*s || *s == ' ' || *s == '\n') && cb_id_ok(id) ? id : -1;
 }
+// A glue string: what a holder sees between a part in the hand and one near it, before they are glued. Each end is a body and a frame in
+// that body's space. "g s <from> <key a> <body a> <key b> <body b> <frame a> <frame b>", said again every CB_STRING_SAY_S while it is there
+// and at once when it moved; CB_STRING_LOST_S after the last one it is gone.
+#define CB_STRINGS 4
+#define CB_STRING_SAY_S 0.25
+#define CB_STRING_LOST_S 0.6
+typedef struct { uint64_t ka, kb; int ia, ib; float a[12], b[12]; } CbString;
+static inline int cb_string_line(char *out, size_t cap, int from, const CbString *s) {
+    int at = snprintf(out, cap, "g s %d %llx %d %llx %d", from, (unsigned long long)s->ka, s->ia, (unsigned long long)s->kb, s->ib);
+    for (int i = 0; i < 24 && at > 0 && (size_t)at < cap; i++) {
+        int m = snprintf(out + at, cap - (size_t)at, " %.4f", i < 12 ? s->a[i] : s->b[i - 12]);
+        at = m > 0 ? at + m : -1;
+    }
+    if (at <= 0 || (size_t)at + 2 > cap) return 0;
+    out[at++] = '\n', out[at] = 0;
+    return at;
+}
+static inline int cb_string_parse(const char *line, int *from, CbString *s) {
+    CbRead r = cb_read(line, "g s");
+    memset(s, 0, sizeof *s);
+    *from = cb_read_int(&r, CB_PLAYERS);
+    s->ka = cb_read_num(&r, 16), s->ia = cb_read_int(&r, CB_BODY_MAX + 1), s->kb = cb_read_num(&r, 16), s->ib = cb_read_int(&r, CB_BODY_MAX + 1);
+    for (int i = 0; i < 24; i++) *(i < 12 ? &s->a[i] : &s->b[i - 12]) = (float)cb_read_real(&r);
+    return cb_read_end(&r) && cb_pair_ok(s->ka, s->ia, s->kb, s->ib) && cb_frame_ok(s->a) && cb_frame_ok(s->b);
+}
+static inline int cb_string_same(const CbString *a, const CbString *b) { return a->ka == b->ka && a->ia == b->ia && a->kb == b->kb && a->ib == b->ib; }
+static inline int cb_string_moved(const CbString *a, const CbString *b) {
+    float d = 0;
+    for (int i = 0; i < 12; i++) d = fmaxf(d, fmaxf(fabsf(a->a[i] - b->a[i]), fabsf(a->b[i] - b->b[i])));
+    return d > 0.02f;
+}
 // Who a "g" line says it is from, -1: not one of ours (the relay drops a line that names another player)
 static inline int cb_line_from(const char *s) {
     int from = -1, n = 0;
@@ -450,6 +481,7 @@ static inline int cb_line_from(const char *s) {
     if (s[2] == '+') { CbBond b; return cb_glue_parse(s, &b, &from) ? from : -1; }
     if (s[2] == '-') { CbBond b[CB_UNGLUE_MAX]; return cb_unglue_parse(s, b, &from) ? from : -1; }
     if (s[2] == 'h') { CbHold h; return cb_hold_parse(s, &from, &h) ? from : -1; }
+    if (s[2] == 's') { CbString g; return cb_string_parse(s, &from, &g) ? from : -1; }
     double t0, t1;
     return s[2] == 'c' && cb_clock_parse(s, &from, &n, &t0, &t1) ? from : -1;
 }

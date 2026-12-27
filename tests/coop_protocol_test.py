@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration and stress tests for Protocol v12 coop_relay.c / totk-coop-server.
+"""Integration and stress tests for Protocol v13 coop_relay.c / totk-coop-server.
 
 Builds totk-coop-server into a temporary directory and exercises real TCP sockets
 across 4-player sessions: catch-up snapshots (G..G!), trigger cache & disconnect
@@ -71,7 +71,7 @@ class Client:
                     return l
         raise AssertionError(f'timed out waiting for line; seen={self.lines[-12:]}')
 
-    def handshake(self, proto: int = 12) -> int:
+    def handshake(self, proto: int = 13) -> int:
         self.send(f'~proto {proto}')
         line = self.wait_for(lambda l: l.startswith('I '))
         m = re.match(r'^I (\d+) ', line)
@@ -103,7 +103,7 @@ class CoopProtocolTest(unittest.TestCase):
             text=True,
         )
         ver = subprocess.run([str(cls.bin), '--version'], check=True, capture_output=True, text=True).stdout
-        assert 'version 12' in ver, f'expected protocol v12, got: {ver}'
+        assert 'version 13' in ver, f'expected protocol v13, got: {ver}'
 
     @classmethod
     def tearDownClass(cls):
@@ -201,7 +201,7 @@ class CoopProtocolTest(unittest.TestCase):
         self.addCleanup(c.close)
         with self.assertRaises(RuntimeError) as ctx:
             c.handshake(proto=10)
-        self.assertIn('X version 12', str(ctx.exception))
+        self.assertIn('X version 13', str(ctx.exception))
 
     def test_03_cutscene_vote_skip_and_routing(self):
         port, _ = self.start_server()
@@ -250,6 +250,11 @@ class CoopProtocolTest(unittest.TestCase):
         c1.send(phys_line)
         c2.wait_for(lambda l: l == phys_line)
 
+        # a glue string between the part in the hand and one near it
+        string_line = 'g s 1 a001 0 c003 0' + ' 1 0 0 0.5 0 1 0 0 0 0 1 0' * 2
+        c1.send(string_line)
+        c2.wait_for(lambda l: l == string_line)
+
         # what a player holds, and the clocks compared
         c1.send('g h 1 1 a001 12.500 0.25 -1.00 0.00')
         c2.wait_for(lambda l: l == 'g h 1 1 a001 12.500 0.25 -1.00 0.00')
@@ -259,13 +264,14 @@ class CoopProtocolTest(unittest.TestCase):
         # lines that name another player or make no sense go nowhere, and cost nobody the connection
         for bad in ('g h 2 1 a001 12.500 0 0 0', 'g - a001 b002 1', 'g l 2', 'g - 1 99 1 0 2 0 5 0', 'g h 1 1 a001 nan 0 0 0',
                     glue_line.replace('0.50000', 'nan'), glue_line[:-3] + '2 1',
+                    string_line.replace('g s 1', 'g s 2'), string_line.replace('0.5', '900'), string_line + ' 1',
                     'g c 1 2 1e300 0', 'g h 1 1 a001 1e300 0 0 0', phys_line.replace(' 0 1 1 ', ' 0 2 1 '), 'y e a001 7 2'):
             c1.send(bad)
         unglue_line = 'g - 1 2 a001 0 b002 1 1700000001 1 b002 0 c003 0 1700000001 1'
         c1.send(unglue_line)
         c2.wait_for(lambda l: l == unglue_line)
         self.assertEqual([l for l in c2.lines if l.startswith('y ')], [phys_line])
-        self.assertEqual([l for l in c2.lines if l.startswith('g ')], [glue_line, 'g h 1 1 a001 12.500 0.25 -1.00 0.00', unglue_line])
+        self.assertEqual([l for l in c2.lines if l.startswith('g ')], [glue_line, string_line, 'g h 1 1 a001 12.500 0.25 -1.00 0.00', unglue_line])
 
         # a player who leaves: what they held is free
         c1.close()
