@@ -1153,6 +1153,8 @@ static void build_who_may_end(void) {   // cb_may_end(cur, silent, mover, mine, 
     CHECK(!cb_may_end(-1, 0, -1, 1, 0, 1) && !cb_may_end(-1, 0, -1, 1, 2, 1));   // this game looks after it, whoever has the lower id
     CHECK(!cb_may_end(1, 0.01, -1, 1, 0, 1) && cb_may_end(1, 0.01, -1, 1, 2, 1));   // both move it: the lower id's
     CHECK(!cb_may_end(2, 0.01, -1, 0, 0, 1) && cb_may_end(2, 5, -1, 0, 0, 1));   // another moves it now; moved long ago
+    CbHold h[CB_PLAYERS] = {[1] = {.kind = CB_ULTRAHAND, .key = 1, .since = 10}, [2] = {.kind = CB_DETACH, .key = 2, .since = 5}};
+    CHECK(cb_first(h, 1u << 1 | 1u << 2) == 1 && !cb_may_end(-1, 0, cb_first(h, 1u << 1 | 1u << 2), 1, 1, 2));   // they only shake at a part of what is in this hand
 }
 static void build_pose_sender(void) {
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 1 1 2.5 -0.1 4.2 0.0 1.5 0.0 12.1000") == 1);

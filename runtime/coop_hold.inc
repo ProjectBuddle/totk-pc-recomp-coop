@@ -18,7 +18,7 @@ static CbTable g_cb;                      // every bond anybody said; the game t
 static CbHold g_holds[CB_PLAYERS];        // under g_lock
 static CbClock g_hold_clock;              // under g_lock
 static double g_hold_seen[COOP_PLAYERS];  // wall s of the last "g" line that proves a player is there (g_lock)
-static uint64_t g_hold_build[COOP_PLAYERS];   // the game's own build (actor_build) of what each other player holds, as the last scan found it here (g_lock)
+static uint64_t g_hold_build[COOP_PLAYERS];   // the game's own build (actor_build) of what each player holds, this one too, as the last scan found it here (g_lock)
 static int g_hold_say, g_hold_ask;        // say our own hold / ask for the shared clock again at once (g_lock)
 static int g_hold_joined, g_uh_waits, g_uh_refused;   // atomic:   // somebody new; our Ultrahand waits on a part of another's build; grabs refused
 static uint32_t g_hold_left;              // players gone (bit per id), for the game thread (g_lock)
@@ -36,6 +36,7 @@ static uint64_t glue_actor(uint64_t key, double wall, uint64_t *rec);
 static int solo_key_skip_locked(uint64_t k);
 static void p2_senders_gone_locked(uint32_t set);   // coop_phys2.inc
 static size_t g_np2_out;
+static int g_np2_ends;
 static unsigned g_session;
 static int g_hold_was_id = -1;            // the id this game had in the session before: the bonds it looked after are still marked with it (g_lock)
 static struct { int to; double t0; } g_hold_asked = {-1, 0};   // our last question for the shared time (g_lock)
@@ -97,7 +98,7 @@ static void hold_reset(int id) {
     memset(g_holds, 0, sizeof g_holds), memset(g_hold_seen, 0, sizeof g_hold_seen), memset(g_hold_build, 0, sizeof g_hold_build);
     memset(&g_hold_clock, 0, sizeof g_hold_clock), g_hold_asked.to = -1, p2_senders_gone_locked(~0u);
     __atomic_store_n(&g_uh_waits, 0, __ATOMIC_RELEASE);
-    g_np2_out = 0, g_session++;
+    g_np2_out = 0, g_np2_ends = 0, g_session++;   // (a death said under the ids of the session before is nobody's word now)
     if (id >= 0) {
         if (g_hold_was_id < 0) g_hold_was_id = g_my_id;   // ours stay ours under the new id (hold_new_id)
         g_my_id = id, g_have_id = 1, g_hold_ask = g_hold_say = 1;
@@ -233,6 +234,7 @@ static CbRole hold_mine(Cpu *c, int kind, uint64_t key, uint64_t actor, double w
     int timed = h->since > 0;
     cb_clock_start(&g_hold_clock, me, g_role == 1, hold_lowest(wall) == me, wall);
     cb_hold_set(h, kind, key, hold_now(wall), wall);
+    g_hold_build[me] = kind != CB_NONE ? build : 0;   // (a build without bonds in the table: another's hold on a part of it is not the only one)
     if (kind != CB_NONE) {   // the point is known a frame after the hold began, its first time once the shared clock is: said at once
         const float d[3] = {grip[0] - h->grip[0], grip[1] - h->grip[1], grip[2] - h->grip[2]};
         if (cb_len(grip) > 0) changed |= cb_len(d) > 0.05f, memcpy(h->grip, grip, sizeof grip);

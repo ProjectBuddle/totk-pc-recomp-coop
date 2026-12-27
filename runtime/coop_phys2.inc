@@ -401,7 +401,10 @@ static void p2_own_tick(Cpu *c, double wall) {
             p2_mine_drop_locked(g_p2o[i].ph);
             g_p2o[i--] = g_p2o[--g_np2o];
         }
-        for (int k = 0; k < h.nm; k++) if (hold_mover_in(p2_key(h.moving[k]), actor_build(h.moving[k]), wall) >= 0) h.moving[k--] = h.moving[--h.nm];
+        for (int k = 0; k < h.nm; k++) {   // (moved by this game's own hold, as what hangs on a recalled thing: ours to send)
+            int w = hold_mover_in(p2_key(h.moving[k]), actor_build(h.moving[k]), wall);
+            if (w >= 0 && w != my_id()) h.moving[k--] = h.moving[--h.nm];
+        }
         plat_mutex_unlock(&g_lock);
         for (int k = 0; k < h.nm; k++) {   // moving here and nobody else's: this game owns the whole build until it rests
             uint64_t ph = p2_key(h.moving[k]);
@@ -1261,15 +1264,45 @@ static int p2_follow_end(uint64_t ph) {
     }
     return 1;
 }
-// Is ph player id's to end here (cb_may_end)? Under g_lock, the game thread (g_p2o).
-static int p2_may_end_locked(uint64_t ph, int id, double wall) {
+// Is ph player id's to end here (cb_may_end)? build: the game's own build of its actor here, 0 not known. Under g_lock, the game thread (g_p2o).
+static int p2_may_end_locked(uint64_t ph, uint64_t build, int id, double wall) {
     if (id < 0 || id >= COOP_PLAYERS || solo_key_skip_locked(ph)) return 0;   // TASK-169: local here
-    int cur = -1, mine = p2_is_ours_locked(ph, wall);
+    int cur = -1, mine = 0, mover = hold_mover_in(ph, build, wall);
     double silent = 0;
-    for (int j = 0; j < g_np2f; j++) if (g_p2f[j].ph == ph) { cur = g_p2f[j].sender, silent = wall - g_p2f[j].last_rx; break; }
+    if (p2_is_ours_locked(ph, wall)) return mover == id;   // just split off to this game: as with the pose lines (p2_line)
+    for (int j = 0; j < g_np2f; j++) {
+        const P2Follow *f = &g_p2f[j];
+        if (f->ph != ph) continue;
+        if (f->sender == id || f->sender < 0 || !(g_hold_left >> f->sender & 1))   // (else its player left just now: nobody's, p2_players_left)
+            cur = f->sender, silent = wall < f->expect_until ? 0 : wall - f->last_rx;   // (just given to sender, who may not have said a word yet)
+        break;
+    }
     for (int k = 0; k < g_np2o && !mine; k++) mine = g_p2o[k].ph == ph;
     if (!mine) mine = cur != id && p2_is_mine_locked(ph);   // (a copy of theirs is not this game's any more: p2_tick)
-    return cb_may_end(cur, silent, hold_mover(ph, wall), mine, my_id(), id);
+    return cb_may_end(cur, silent, mover, mine, my_id(), id);
+}
+// Another player ended ph: whatever this game had of it is over too. Else its own death here, asked for next, would be told to them as one of
+// ours, and its bonds broken as ours. What still moves here afterwards is found anew by the next scan. Under g_lock, the game thread.
+static void p2_not_ours_locked(uint64_t ph) {
+    for (int k = 0; k < g_np2o; k++) if (g_p2o[k].ph == ph) g_p2o[k--] = g_p2o[--g_np2o];
+    for (int k = 0; k < g_np2_held; k++) if (g_p2_held[k] == ph) g_p2_held[k--] = g_p2_held[--g_np2_held];
+    p2_mine_drop_locked(ph);
+}
+// Another session: what this game moved in the one before and left lying is nobody's by now, others may have moved it since. Still ours: what
+// moves here now, and the parts of the builds this game looks after (their bonds say so to the others). Under g_lock, the game thread.
+static void p2_new_session_locked(void) {
+    int n = 0;
+    for (int i = 0; i < g_np2_mine; i++) {
+        uint64_t ph = g_p2_mine[i];
+        int keep = 0;
+        for (int k = 0; k < g_np2o && !keep; k++) keep = g_p2o[k].ph == ph;
+        for (int k = 0; k < g_cb.n && !keep; k++) {
+            const CbBond *b = &g_cb.b[k];
+            keep = b->on && (b->ka == ph || b->kb == ph) && (b->owner == g_my_id || (g_hold_was_id >= 0 && b->owner == g_hold_was_id));
+        }
+        if (keep) g_p2_mine[n++] = ph;
+    }
+    g_np2_mine = n;
 }
 // The death state in the Life component: bits 1..3 of the word at +0x20, 0 = alive. The death request goes on only from 0, which it swaps
 // for 1 (main+0x1b4b92c: ldr w8, [x21 = life + 0x20]; tst w8, #0xe; b.ne; orr #2; ldxr/stxr), and else returns 0 (0x1b4b9bc..0x1b4b7b8).
@@ -1319,8 +1352,10 @@ static void p2_deaths_tick(Cpu *c, double wall) {
     for (int i = 0; i < ne; i++) {   // the owner's thing died there
         uint64_t ph = ends[i].ph;
         int r = ends[i].reason, had, waiting;
+        uint64_t twin = glue_actor(ph, wall, NULL), build = twin ? actor_build(twin) : 0;
         plat_mutex_lock(&g_lock);
-        int may = p2_may_end_locked(ph, ends[i].id, wall);
+        int may = p2_may_end_locked(ph, build, ends[i].id, wall);
+        if (may) p2_not_ours_locked(ph);
         plat_mutex_unlock(&g_lock);
         if (!may) {
             static int said;
@@ -1384,7 +1419,9 @@ static void p2_players_left(Cpu *c, double wall) {
     }
 }
 static void p2_tick(Cpu *c) {
+    static unsigned mine_session = 1;   // the session g_p2_mine is of
     plat_mutex_lock(&g_lock);
+    if (mine_session != g_session) mine_session = g_session, p2_new_session_locked();
     t_session = g_session;
     plat_mutex_unlock(&g_lock);
     if (!p2_enabled()) return;
