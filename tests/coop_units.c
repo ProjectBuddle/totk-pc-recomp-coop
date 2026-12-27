@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "coop_build.h"
 #include "coop_game.h"
 #include "coop_idle.h"
 #include "coop_math.h"
@@ -782,7 +783,356 @@ static void pip_small_picture(void) {
         }
 }
 
+// ---- Ultrahand builds (coop_build.h): a few games that only know what the lines told them
+enum { GAMES = 3 };
+typedef struct { CbTable t; CbHold h[CB_PLAYERS]; } Game;
+static Game g_game[GAMES];
+static const float kFrame[12] = {1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0};
+static void games_new(void) { memset(g_game, 0, sizeof g_game); }
+static void hear(int me, const char *line, double now) {   // as coop_glue.inc takes a line
+    CbBond b[CB_UNGLUE_MAX];
+    CbHold h;
+    int from = -1, n;
+    if (line[2] == '+' && cb_glue_parse(line, b, &from) && from != me) cb_put(&g_game[me].t, b, now, NULL);
+    else if (line[2] == '-' && (n = cb_unglue_parse(line, b, &from)) && from != me) for (int i = 0; i < n; i++) cb_put(&g_game[me].t, &b[i], now, NULL);
+    else if (line[2] == 'h' && cb_hold_parse(line, &from, &h) && from != me) cb_hold_set(&g_game[me].h[from], h.kind, h.key, h.since, now);
+}
+static CbBond changed(int me, uint64_t ka, uint64_t kb, int on, double now) {   // glued or unglued in game me
+    CbBond b = {.ka = ka, .kb = kb, .author = me, .owner = me, .on = on, .ver = cb_next_ver(cb_find(&g_game[me].t, ka, 0, kb, 0), 1000)};
+    memcpy(b.t, kFrame, sizeof b.t);
+    CHECK(cb_put(&g_game[me].t, &b, now, NULL) == CB_NEWS);
+    return b;
+}
+static void glue_to(char *line, int me, uint64_t ka, uint64_t kb, double now) {
+    CbBond b = changed(me, ka, kb, 1, now);
+    CHECK(cb_glue_line(line, 400, &b, me) > 0);
+}
+static void unglue_to(char *line, int me, uint64_t ka, uint64_t kb, double now) {
+    CbBond b = changed(me, ka, kb, 0, now);
+    CHECK(cb_unglue_line(line, 400, &b, 1, me) > 0);
+}
+static void everyone(int me, const char *line, double now) { for (int i = 0; i < GAMES; i++) if (i != me) hear(i, line, now); }
+static void hold_in(int game, int id, uint64_t key, double since, double now) { cb_hold_set(&g_game[game].h[id], CB_ULTRAHAND, key, since, now); }
+static CbRole role_in(int game, int id) {
+    return cb_role(g_game[game].h, cb_holders(&g_game[game].t, g_game[game].h, g_game[game].h[id].key), id);
+}
+static CbGrab may_in(int game, int id, uint64_t key) { return cb_may_grab(g_game[game].h, cb_holders(&g_game[game].t, g_game[game].h, key), id, key); }
+static int glued_in(int game, uint64_t ka, uint64_t kb) { CbBond *b = cb_find(&g_game[game].t, ka, 0, kb, 0); return b && b->on; }
+
+static void build_grab_same_part(void) {
+    static const struct { double t0, t1; int wins; } kCase[] = {{10.0, 10.3, 0}, {10.3, 10.0, 1}, {10.0, 10.04, 0}, {10.04, 10.0, 0}, {0, 10.0, 0}, {10.0, 0, 0}};
+    for (size_t c = 0; c < sizeof kCase / sizeof *kCase; c++)
+        for (int order = 0; order < 2; order++) {   // whichever of the two lines comes first
+            games_new();
+            for (int k = 0; k < GAMES; k++)
+                for (int i = 0; i < 2; i++) { int id = i ^ order; hold_in(k, id, 7, id ? kCase[c].t1 : kCase[c].t0, 11); }
+            for (int k = 0; k < GAMES; k++) {   // the two, and a third who watches: the same winner, and the other has to let go
+                int w = kCase[c].wins;
+                CHECK(role_in(k, w) == CB_ROLE_MOVES && role_in(k, !w) == CB_ROLE_LOSES);
+                CHECK(cb_owner(g_game[k].h, cb_holders(&g_game[k].t, g_game[k].h, 7), 2) == w);
+            }
+        }
+    // three in a row, each within a tie of the next: still one winner, the same for all
+    games_new();
+    hold_in(0, 0, 7, 10.08, 11), hold_in(0, 1, 7, 10.04, 11), hold_in(0, 2, 7, 10.0, 11);
+    CHECK(cb_first(g_game[0].h, 7) == 1);
+}
+static void build_one_sender(void) {
+    // Two games send poses of one thing. A watcher follows the winner whichever came first, and does not go back and forth.
+    CHECK(cb_follow(-1, 0, 0, 0, 1, 1, 10.3) == 1);
+    CHECK(cb_follow(1, 0.01, 1, 10.3, 0, 1, 10.0) == 1 && cb_follow(0, 0.01, 1, 10.0, 1, 1, 10.3) == 0);
+    CHECK(cb_follow(0, 0.01, 1, 10.3, 1, 1, 10.0) == 1 && cb_follow(1, 0.01, 1, 10.0, 0, 1, 10.3) == 0);
+    CHECK(cb_follow(1, 0.01, 1, 10.0, 0, 1, 10.02) == 1 && cb_follow(0, 0.01, 1, 10.02, 1, 1, 10.0) == 0);   // a tie: the lower id
+    CHECK(cb_follow(0, 0.01, 0, 0, 2, 1, 10.0) == 1 && cb_follow(2, 0.01, 1, 10.0, 0, 0, 0) == 0);           // held beats not held
+    CHECK(cb_follow(0, 0.3, 1, 10.0, 2, 0, 0) == 1);                                                          // the first went silent
+    // the first time is kept while the hold is said again, and a new hold has its own
+    CbHold h = {0};
+    cb_hold_set(&h, CB_ULTRAHAND, 7, 10, 1), cb_hold_set(&h, CB_ULTRAHAND, 7, 12, 2);
+    CHECK(h.since == 10 && h.heard == 2);
+    cb_hold_set(&h, CB_NONE, 0, 0, 3), cb_hold_set(&h, CB_ULTRAHAND, 7, 12, 4);
+    CHECK(h.since == 12);
+}
+static void build_refused_then_free(void) {
+    char line[400];
+    games_new();
+    glue_to(line, 0, 1, 2, 1), everyone(0, line, 1);
+    for (int kind = CB_ULTRAHAND; kind < CB_KINDS; kind++) {
+        CbHold h = {.kind = kind, .key = 1, .since = 10};
+        CHECK(cb_hold_line(line, sizeof line, 0, &h) > 0);
+        everyone(0, line, 10);
+        CHECK(may_in(1, 1, 1) == CB_GRAB_NO);                                                 // the very part
+        CHECK(may_in(1, 1, 2) == (kind == CB_ULTRAHAND ? CB_GRAB_DETACH : CB_GRAB_NO));       // another of its build
+        CHECK(may_in(1, 1, 3) == CB_GRAB_YES && may_in(0, 0, 1) == CB_GRAB_YES);
+        if (kind == CB_ULTRAHAND) { CHECK(cb_hold_line(line, sizeof line, 0, &(CbHold){0}) > 0); everyone(0, line, 11); }   // let go
+        else if (kind == CB_AUTOBUILD) everyone(-1, "g h 0 0 0 0", 11);                       // gone: the relay says it for them
+        else {                                                                                // silent
+            CHECK(!cb_hold_expire(&g_game[1].h[0], 10 + CB_HOLD_LOST_S - 0.1) && may_in(1, 1, 1) == CB_GRAB_NO);
+            CHECK(cb_hold_expire(&g_game[1].h[0], 10 + CB_HOLD_LOST_S + 0.1));
+        }
+        CHECK(may_in(1, 1, 1) == CB_GRAB_YES && may_in(1, 1, 2) == CB_GRAB_YES);
+        memset(g_game[2].h, 0, sizeof g_game[2].h);
+    }
+}
+static void build_detach_grab(void) {
+    char line[400];
+    games_new();
+    for (uint64_t k = 1; k < 5; k++) glue_to(line, 0, k, k + 1, 1), everyone(0, line, 1);   // 1-2-3-4-5
+    for (int k = 0; k < GAMES; k++) {
+        hold_in(k, 0, 1, 10, 10);
+        CHECK(may_in(k, 1, 4) == CB_GRAB_DETACH);
+        hold_in(k, 1, 4, 11, 11);
+        for (uint64_t p = 1; p <= 5; p++) CHECK(cb_owner(g_game[k].h, cb_holders(&g_game[k].t, g_game[k].h, p), 2) == 0);   // all still player 0's
+        CHECK(role_in(k, 0) == CB_ROLE_MOVES && role_in(k, 1) == CB_ROLE_WAITS);
+        CHECK(may_in(k, 2, 4) == CB_GRAB_NO && may_in(k, 2, 5) == CB_GRAB_DETACH);   // the part in player 1's hand is taken too
+        cb_hold_set(&g_game[k].h[0], CB_STEER, 1, 10, 10);
+        CHECK(role_in(k, 1) == CB_ROLE_LOSES);   // nothing is shaken off a build somebody drives
+    }
+}
+static void build_split_owners(void) {
+    char line[800];
+    for (int breaker = 0; breaker < 2; breaker++) {
+        games_new();
+        for (uint64_t k = 1; k < 5; k++) glue_to(line, 0, k, k + 1, 1), everyone(0, line, 1);   // 1-2-3-4-5
+        for (int k = 0; k < GAMES; k++) hold_in(k, 0, 1, 10, 10), hold_in(k, 1, 4, 11, 11);
+        uint64_t part = breaker ? 4 : 1;   // a shake takes every bond of the part in the hand, in one line
+        CbBond b[2];
+        int n = 0;
+        if (breaker) b[n++] = changed(1, 3, 4, 0, 12), b[n++] = changed(1, 4, 5, 0, 12);
+        else b[n++] = changed(0, 1, 2, 0, 12);
+        CHECK(cb_unglue_line(line, sizeof line, b, n, breaker) > 0);
+        everyone(breaker, line, 12.05);
+        for (int k = 0; k < GAMES; k++) {
+            Game *g = &g_game[k];
+            for (uint64_t p = 1; p <= 5; p++) {
+                int own = cb_owner(g->h, cb_holders(&g->t, g->h, p), breaker);
+                CHECK(own == (breaker ? (p <= 3 ? 0 : 1) : p == 1 ? 0 : 1));   // two pieces; or three: 1-2-3, 4 and the loose 5
+            }
+            CHECK(role_in(k, 0) == CB_ROLE_MOVES && role_in(k, 1) == CB_ROLE_MOVES);
+            CHECK(cb_just_split(&g->t, part, 12.1) && !cb_just_split(&g->t, part, 14));
+            CHECK(breaker ? !cb_joined(&g->t, 4, 5) && !cb_joined(&g->t, 3, 4) && cb_joined(&g->t, 1, 3) : cb_joined(&g->t, 2, 5) && !cb_joined(&g->t, 1, 2));
+        }
+    }
+}
+static void build_same_bonds_everywhere(void) {
+    // Player 0 glues, player 1 unglues, player 0 glues again, player 2 unglues at the same moment: every game hears the others' lines
+    // in some order, some twice, and all end with the same bond.
+    char line[4][400];
+    static const int from[4] = {0, 1, 0, 2};
+    games_new();
+    glue_to(line[0], 0, 1, 2, 1), hear(1, line[0], 1);
+    unglue_to(line[1], 1, 1, 2, 2), hear(0, line[1], 2), hear(2, line[1], 2);
+    glue_to(line[2], 0, 1, 2, 3);
+    unglue_to(line[3], 2, 1, 2, 3);
+    CbBond *a = cb_find(&g_game[0].t, 1, 0, 2, 0), *c = cb_find(&g_game[2].t, 1, 0, 2, 0);
+    Game was[GAMES];
+    int want = cb_newer(a->ver, a->author, c->ver, c->author) ? a->on : c->on, runs = 0;
+    memcpy(was, g_game, sizeof was);
+    for (int o = 0; o < 4 * 4 * 4 * 4 * 4 * 4; o++) {   // six deliveries, any lines
+        int seen = 0, x = o;
+        for (int i = 0; i < 6; i++, x /= 4) seen |= 1 << x % 4;
+        if (seen != 15) continue;
+        memcpy(g_game, was, sizeof was);
+        for (int k = 0; k < GAMES; k++) {
+            x = o;
+            for (int i = 0; i < 6; i++, x /= 4) if (from[x % 4] != k) hear(k, line[x % 4], 4 + i);
+            CHECK(glued_in(k, 1, 2) == want && glued_in(k, 2, 1) == want && g_game[k].t.n == 1);
+        }
+        runs++;
+    }
+    CHECK(runs > 1000);
+}
+static void build_stale_glue(void) {
+    char glue[400], line[400];
+    games_new();
+    glue_to(glue, 0, 1, 2, 1), everyone(0, glue, 1);
+    unglue_to(line, 1, 1, 2, 2), hear(0, line, 2);
+    hear(1, glue, 3);   // player 0 had said the bond again before the unglue reached them
+    CHECK(!glued_in(1, 1, 2) && !glued_in(0, 1, 2));
+    CbBond b, *e = NULL;
+    int from;
+    CHECK(cb_glue_parse(glue, &b, &from) && cb_put(&g_game[1].t, &b, 3, &e) == CB_STALE && e && !e->on && e->ver > b.ver);   // the answer: what it is now
+    CHECK(glued_in(2, 1, 2));   // player 2 missed the unglue; the answer sets that right
+    CHECK(cb_unglue_line(line, sizeof line, e, 1, 1) > 0);
+    hear(2, line, 4);
+    CHECK(!glued_in(2, 1, 2));
+    glue_to(line, 2, 1, 2, 5), everyone(2, line, 5);   // glued anew: that is newer
+    for (int k = 0; k < GAMES; k++) CHECK(glued_in(k, 1, 2));
+}
+static void build_table_full(void) {
+    static CbTable t;
+    memset(&t, 0, sizeof t);
+    CbBond b = {.ver = 5, .on = 1};
+    int full = 0;
+    for (int i = 0; i < CB_BONDS; i++) b.ka = 2 * i + 1, b.kb = 2 * i + 2, b.on = i != 3 && i != 9, full += cb_put(&t, &b, i == 9 ? 1 : 2, NULL) == CB_NEWS;
+    CHECK(full == CB_BONDS);
+    b.ka = 5000, b.kb = 5001, b.on = 1;
+    CHECK(cb_put(&t, &b, 3, NULL) == CB_NEWS && !cb_find(&t, 19, 0, 20, 0) && cb_find(&t, 7, 0, 8, 0));   // the oldest removed one went
+    b.ka = 6000;
+    CHECK(cb_put(&t, &b, 4, NULL) == CB_NEWS);
+    b.ka = 7000;
+    CHECK(cb_put(&t, &b, 5, NULL) == CB_FULL && t.n == CB_BONDS);   // a live bond is never thrown out for another
+}
+static void build_glue_retries(void) {
+    CbTry t = {0};
+    double now = 0, last = 0;
+    int made = 0, woken = 0;
+    CHECK(cb_make_step(&t, CB_PART_AWAY, CB_PART_HERE, now) == CB_DO_WAIT && t.tries == 0);
+    for (; now < 60; now += 0.016) {   // one part asleep for a second, then the game refuses the joint
+        CbDo d = cb_make_step(&t, CB_PART_HERE, now < 1 ? CB_PART_SCENERY : CB_PART_HERE, now);
+        if (d == CB_DO_WAKE) woken++;
+        if (d != CB_DO_MAKE) continue;
+        made++;
+        CHECK(made < 2 || now - last <= 8.1);
+        last = now;
+    }
+    CHECK(woken >= 2 && woken < 5 && made > 6 && made < 14);   // asked again, less and less often, never given up
+}
+static void build_unload_is_no_unglue(void) {
+    CHECK(cb_joint_gone(1, 0, 0, 0, 0) == CB_GONE_BROKEN);      // shaken off: at once
+    CHECK(cb_joint_gone(0, 0, 0, 0, 0.1) == CB_GONE_LATER && cb_joint_gone(0, 0, 0, 0, 0.3) == CB_GONE_BROKEN);
+    CHECK(cb_joint_gone(0, 1, 0, 0, 0.1) == CB_GONE_UNLOADED && cb_joint_gone(1, 1, 0, 0, 0) == CB_GONE_UNLOADED);
+    CHECK(cb_joint_gone(0, 0, 0, 1, 0) == CB_GONE_UNLOADED);
+    CHECK(cb_joint_gone(0, 1, 1, 0, 0) == CB_GONE_BROKEN);      // a part was destroyed
+    char line[400];
+    games_new();
+    glue_to(line, 0, 1, 2, 1), everyone(0, line, 1);            // the bond stays while its parts are away, and is made when they return
+    CbTry t = {0};
+    CHECK(cb_make_step(&t, CB_PART_AWAY, CB_PART_AWAY, 5) == CB_DO_WAIT && glued_in(1, 1, 2));
+    CHECK(cb_make_step(&t, CB_PART_HERE, CB_PART_HERE, 900) == CB_DO_MAKE);
+}
+static void build_late_joiner(void) {
+    char line[400];
+    games_new();
+    glue_to(line, 0, 1, 2, 1), hear(1, line, 1);
+    double next = 1 + CB_AGAIN_S;
+    int said = 0;
+    for (double now = 2; now < 70; now += 0.1)                  // at rest; player 2 joins at 50
+        if (cb_again_due(&next, now, now > 49.95 && now < 50.05)) {
+            CbBond *b = cb_find(&g_game[0].t, 1, 0, 2, 0);
+            CHECK(cb_glue_line(line, sizeof line, b, 0) > 0);
+            said++;
+            if (now >= 49.9) { hear(2, line, now); break; }
+        }
+    CHECK(said == 3 && glued_in(2, 1, 2));
+}
+static void build_clock(void) {
+    CbClock c = {0};
+    // the reference's clock is 100 s ahead; the answers take 20, 200 and 22 ms
+    cb_clock_answer(&c, 0, 10, 110.010, 10.020);
+    CHECK(c.have && fabs(c.off - 100) < 1e-6);
+    cb_clock_answer(&c, 0, 15, 115.190, 15.200);
+    CHECK(fabs(c.off - 100) < 1e-6);                            // the slow one teaches nothing
+    cb_clock_answer(&c, 0, 20, 120.011, 20.022);
+    CHECK(fabs(c.off - 100) < 1e-6);
+    cb_clock_answer(&c, 1, 30, 35, 30.5);
+    CHECK(c.ref == 1 && c.off < 6);                             // another reference: its own clock
+    cb_clock_answer(&c, 1, 30, NAN, 30.1), cb_clock_answer(&c, 1, 40, 5, 30);
+    CHECK(c.off < 6);
+}
+static void build_lines(void) {
+    char line[4000];
+    int from;
+    CbBond b = {.ka = 0xa001, .kb = 0xfffffffffffffffeull, .ia = 1, .ib = 2, .ver = 1ull << 40, .author = 3, .owner = 1, .on = 1}, in, many[CB_UNGLUE_MAX], back[CB_UNGLUE_MAX];
+    memcpy(b.t, kFrame, sizeof b.t);
+    CHECK(cb_glue_line(line, sizeof line, &b, 2) > 0 && cb_glue_parse(line, &in, &from) && from == 2 && cb_line_from(line) == 2);
+    CHECK(in.ka == b.ka && in.kb == b.kb && in.ia == 1 && in.ib == 2 && in.ver == b.ver && in.author == 3 && in.owner == 1 && !memcmp(in.t, b.t, sizeof b.t));
+    CHECK(!cb_glue_line(line, 40, &b, 2) && !cb_unglue_line(line, 40, &b, 1, 2));
+    for (int i = 0; i < CB_UNGLUE_MAX; i++) many[i] = b, many[i].ka = 0xfffffffffffff000ull + (unsigned)i;
+    CHECK(cb_unglue_line(line, sizeof line, many, CB_UNGLUE_MAX, 4) > 0 && strlen(line) < 2600 && cb_unglue_parse(line, back, &from) == CB_UNGLUE_MAX);
+    CHECK(from == 4 && back[31].ka == many[31].ka && back[31].ver == b.ver && !back[31].on && cb_line_from(line) == 4);
+    CHECK(!cb_unglue_line(line, sizeof line, many, 0, 4) && !cb_unglue_line(line, sizeof line, many, CB_UNGLUE_MAX + 1, 4));
+    static const char *const bad[] = {
+        "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0", "g + 1 0 1 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 0 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0",
+        "g + ffffffffffffffff 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 3 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 0 2 -1 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0",
+        "g + 1 0 2 0 nan 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 0 2 0 1 0 0 inf 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 0 2 0 1 0 0 900 0 1 0 0 0 0 1 0 5 0 0 0",
+        "g + 1 0 2 0 2 0 0 1 0 2 0 0 0 0 2 0 5 0 0 0", "g + 1 0 2 0 -1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 0 0 0 0",
+        "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 32 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 -1 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 99",
+        "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0 7", "g - 0 1", "g - 0 0", "g - 0 -1", "g - 0 33 1 0 2 0 5 0", "g - 0 2 1 0 2 0 5 0",
+        "g - 40 1 1 0 2 0 5 0", "g - 0 1 1 0 2 0 5 0 9", "g - 0 1 1 9 2 0 5 0", "g - 0 99999999999 1 0 2 0 5 0", "g h 0 9 1 5", "g h 0 -1 1 5", "g h 0 1 0 5",
+        "g h 0 1 5 nan", "g h 0 1 5 -3", "g h 32 1 5 5", "g h", "g c 0 1 nan 0", "g c 0 77 1 0", "g", "g ", "g x", "g +", "g - ", "h h 0 0 0 0"};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if (cb_line_from(bad[i]) >= 0) g_fails++, printf("taken: %s\n", bad[i]);
+    CHECK(cb_line_from("g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0") == 0 && cb_line_from("g - 1 1 1 0 2 0 5 0\n") == 1);
+    CHECK(cb_line_from("g h 3 0 0 0") == 3 && cb_line_from("g h 3 1 5 12.5") == 3 && cb_line_from("g c 2 0 12.5 0") == 2);
+}
+
+// A build of five parts, moved and turned by its owner at 60 poses a second; the copy is driven 0.1 s behind at another frame rate.
+// How far each copy is from where the owner had it, and how much the parts pull on their joints (they move freely here).
+static void owner_pose(double t, int part, float p[3], float q[4]) {
+    float a = 0.9f * (float)t, b = 0.5f * sinf(1.7f * (float)t);   // turning at about 1 rad/s, moving at up to 4 m/s
+    const float qa[4] = {0, sinf(a / 2), 0, cosf(a / 2)}, qb[4] = {sinf(b / 2), 0, 0, cosf(b / 2)};
+    const float at[3] = {(float)(part - 2) * 1.5f, part == 4 ? 1.0f : 0, part == 0 ? 0.7f : 0};
+    float r[9];
+    quat_mul(qa, qb, q), quat_to_rot9(q, r);
+    const float c[3] = {3 * sinf(1.3f * (float)t), 2 + 0.5f * sinf(2 * (float)t), 2 * cosf(0.9f * (float)t)};
+    for (int k = 0; k < 3; k++) p[k] = c[k] + r[3 * k] * at[0] + r[3 * k + 1] * at[1] + r[3 * k + 2] * at[2];
+}
+static void sampled(double t, int part, float p[3], float q[4]) {   // between two of the owner's poses, as p2_at
+    double s = floor(t * 60) / 60, u = (t - s) * 60;
+    float p0[3], q0[4], p1[3], q1[4];
+    owner_pose(s, part, p0, q0), owner_pose(s + 1.0 / 60, part, p1, q1);
+    for (int k = 0; k < 3; k++) p[k] = p0[k] + (p1[k] - p0[k]) * (float)u;
+    p2_slerp(q0, q1, (float)u, q);
+}
+static void build_drive_holds_together(void) {
+    static const float kDt[] = {1 / 30.0f, 1 / 47.0f, 1 / 144.0f};
+    for (size_t f = 0; f < 3; f++) {
+        float p[5][3], q[5][4], dt = kDt[f], worst = 0, joint = 0, start = 0;
+        double t = 5;
+        // it starts 40 cm and 0.3 rad off, all parts by the same rigid motion
+        float o[3], oq[4], off[4] = {0, 0, sinf(0.15f), cosf(0.15f)}, r[9];
+        sampled(t, 2, o, oq), quat_to_rot9(off, r);
+        for (int i = 0; i < 5; i++) {
+            float a[3], b[4];
+            sampled(t, i, a, b), quat_mul(off, b, q[i]);
+            for (int k = 0; k < 3; k++) p[i][k] = o[k] + (k == 0 ? 0.4f : 0) + r[3 * k] * (a[0] - o[0]) + r[3 * k + 1] * (a[1] - o[1]) + r[3 * k + 2] * (a[2] - o[2]);
+        }
+        for (double end = t + 8; t < end; t += dt) {
+            CbDrive d[5];
+            float fits = 1;
+            for (int i = 0; i < 5; i++) {
+                float a[3], b[4], c[3], e[4];
+                sampled(t, i, a, b), sampled(t + dt, i, c, e);
+                cb_drive(a, b, c, e, p[i], q[i], dt, &d[i]);
+                if (d[i].fits < fits) fits = d[i].fits;
+            }
+            for (int i = 0; i < 5; i++) {
+                float v[3], w[3], a[3], b[4], turned[4];
+                cb_drive_out(&d[i], fits, v, w);
+                float s = cb_len(w) * dt, k2 = s > 1e-6f ? sinf(s / 2) / s * dt : dt / 2;
+                const float dq[4] = {w[0] * k2, w[1] * k2, w[2] * k2, cosf(s / 2)};
+                for (int k = 0; k < 3; k++) p[i][k] += v[k] * dt;
+                quat_mul(dq, q[i], turned), memcpy(q[i], turned, 16), p2_qnorm(q[i]);
+                sampled(t + dt, i, a, b);
+                for (int k = 0; k < 3; k++) a[k] -= p[i][k];
+                float err = cb_len(a);
+                if (t < end - 7) start = err > start ? err : start;
+                else worst = err > worst ? err : worst;
+            }
+            for (int i = 1; i < 5; i++) {   // the distance between two glued parts stays what it is
+                float a[3], b[3], qq[4], x[3], y[3];
+                owner_pose(0, 0, a, qq), owner_pose(0, i, b, qq);
+                for (int k = 0; k < 3; k++) x[k] = a[k] - b[k], y[k] = p[0][k] - p[i][k];
+                float s = fabsf(cb_len(x) - cb_len(y));
+                joint = s > joint ? s : joint;
+            }
+        }
+        if (worst > 0.05f || joint > 0.06f || start < 0.2f) g_fails++, printf("dt %.4f: err %.3f m, joints %.3f m, start %.3f m\n", dt, worst, joint, start);
+    }
+    // limits: a copy 5 m off closes at most at CB_PULL_MPS
+    CbDrive d;
+    float v[3], w[3];
+    cb_drive((float[3]){5, 0, 0}, (float[4]){0, 0, 0, 1}, (float[3]){5, 0, 0}, (float[4]){0, 0, 0, 1}, (float[3]){0, 0, 0}, (float[4]){0, 0, 0, -1}, 0.016f, &d);
+    cb_drive_out(&d, d.fits, v, w);
+    CHECK(fabsf(v[0] - CB_PULL_MPS) < 0.01f && cb_len(w) < 1e-4f);
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+    {"build_grab_same_part", build_grab_same_part}, {"build_one_sender", build_one_sender},
+    {"build_refused_then_free", build_refused_then_free}, {"build_detach_grab", build_detach_grab},
+    {"build_split_owners", build_split_owners}, {"build_same_bonds_everywhere", build_same_bonds_everywhere},
+    {"build_stale_glue", build_stale_glue}, {"build_table_full", build_table_full}, {"build_glue_retries", build_glue_retries},
+    {"build_unload_is_no_unglue", build_unload_is_no_unglue}, {"build_late_joiner", build_late_joiner}, {"build_clock", build_clock},
+    {"build_lines", build_lines}, {"build_drive_holds_together", build_drive_holds_together},
     {"webm_frames", webm_frames}, {"webm_seeks", webm_seeks}, {"webm_cut_short", webm_cut_short}, {"webm_bad_sizes", webm_bad_sizes},
     {"pip_comes_and_goes", pip_comes_and_goes}, {"pip_grows", pip_grows}, {"pip_keeps_up", pip_keeps_up}, {"pip_small_picture", pip_small_picture},
     {"talk_text", talk_text}, {"talk_tags", talk_tags}, {"talk_lines", talk_lines}, {"talk_bad_lines", talk_bad_lines}, {"talk_when", talk_when},
