@@ -15,11 +15,12 @@ int coop_time_on(void);                          // TOTK_COOP_WORLD_TIME is not 
 void coop_pause_watch(void);                     // coop_pause.c, once a frame (game thread): a log line when a pause that stops the world begins or ends
 int coop_cutscene_all_in(uint32_t others);       // coop_cutscene.c: every one of these players (bits) is in the shared scene or video this player is in
 int coop_pause_wanted(void);                               // TOTK_COOP set and TOTK_COOP_MENU_PAUSE not 1
+int coop_pause_table_wanted(void);                         // that, or Recall and Autobuild not stopping the world (TOTK_COOP_WORLD_TIME)
 int coop_pause_build(const void *in, size_t n, const void *zsdic, size_t zsdic_n, void **out, size_t *out_n);
-                                                           // Pack/Bootup.Nin_NX_NVN.pack.zs with the menu pause cells
+                                                           // Pack/Bootup.Nin_NX_NVN.pack.zs with our pause cells
                                                            // cleared, malloc'd; 0 = not wanted or cannot (logged)
 void coop_pause_set_served(void);                          // romfs.c serves that pack
-int coop_pause_served(void);                               // 1 once it does
+int coop_pause_served(void);                               // 1 once it does, with the menus' cells
 void coop_pause_player_hold(Cpu *c);                     // main+0xf24028: Link keeps his held buttons while a menu pauses his controller (TASK-126)
 void coop_pause_can_throw_material(Cpu *c);             // main+0x1d025e0's 3 calls: not while a menu pauses Link's controller (TASK-146)
 void coop_pause_throwbox_tidy(Cpu *c);                  // main+0x4c8d2c: Link's ThrowBox tidy request, not while a menu pauses his controller (TASK-146)

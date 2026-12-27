@@ -9,11 +9,17 @@
 //  - Two players who took hold before hearing of each other: coop_build.h's cb_role gives every game the same winner. The other's hold
 //    ends with the game's own forced release: message ..06 from the held object to the player, which main+0x1d5d0d4 answers with
 //    main+0xb9b3a4 (the object is told ..05 and the hold's state is reset), as the receiver's update main+0x465f8c does it itself.
+//    A Recall that lost ends the same way: message ..1d to the player, which main+0x1d540ac (in the vtable at main+0x36954a0 of Link's
+//    Recall control) answers with main+0x1d53ef0, the function every end of a Recall goes through: the object is told ..1b, the control's
+//    state and the Recall of the special power manager ([[main+0x395f700]]+0x5108) are reset. The game sends ..1d itself, from
+//    main+0x1d54930, with the flag 0 and no payload, as here. While one player chooses a target the others' worlds and this one go on
+//    (coop_pause_table.h), so two players on one thing are likelier than with the game's own time stop.
 //  - A grab on another part of a held build waits for that part to come off (rule 4 of the task: snapping a part off). Its player's game
 //    neither claims nor sends anything of the build, and the Ultrahand's own pull is left out meanwhile (main+0x1cf7430, called once a
 //    frame at main+0x1d548a8, works out the forces from the hold's target; it returns early by itself when the held body is gone).
 #define UH_POST_MSG 0x7002b76c34ull       // (from transceiver = actor+0x378, &{u32 to = [actor+0x380], u32 type, u8 flag}, payload): queues it
 #define UH_MSG_DROP 0x20510006u           // held object -> its player: let go
+#define RECALL_MSG_END 0x2051001du        // recalled object -> its player: the Recall ends
 static CbTable g_cb;                      // every bond anybody said; written under g_lock, labels made: by the game thread, the owners also by a network thread (a hold that ended, a new session); others read under g_lock
 static CbHold g_holds[CB_PLAYERS];        // under g_lock
 static CbClock g_hold_clock;              // under g_lock
@@ -26,6 +32,7 @@ _Static_assert((int)COOP_PLAYERS <= (int)CB_PLAYERS, "coop_build.h has room for 
 static struct { uint64_t rb; float p[3]; double at; } g_uh_grip;   // the held body and the gripped point in it (g_lock; coop_uh_pull)
 
 static uint64_t p2_rb(uint64_t a);
+static int p2_recalled(uint64_t a);
 static double p2_wall(void);
 static void p2_out(const char *line, int n);
 static uint64_t p2_key(uint64_t a);
@@ -269,12 +276,12 @@ static CbRole hold_mine(Cpu *c, int kind, uint64_t key, uint64_t actor, double w
         was = role, was_key = key;
     }
     __atomic_store_n(&g_uh_waits, role == CB_ROLE_WAITS || (role == CB_ROLE_LOSES && cb_by_hand(kind)), __ATOMIC_RELEASE);
-    if (role == CB_ROLE_LOSES && cb_by_hand(kind) && (key != drop_key || wall >= drop_at)) {   // asked again if it is still in the hand
+    if (role == CB_ROLE_LOSES && (cb_by_hand(kind) || kind == CB_RECALL) && (key != drop_key || wall >= drop_at)) {   // asked again if it is still in the hand
         uint64_t link = player_actor();
         static struct { uint32_t to, type; uint8_t flag, pad[7]; } msg;
         memset(&msg, 0, sizeof msg);
-        msg.type = UH_MSG_DROP;
-        if (link && p2_key(actor) == key && held_by_ultrahand(actor) && rd(link + 0x380, &msg.to, 4))
+        msg.type = kind == CB_RECALL ? RECALL_MSG_END : UH_MSG_DROP;
+        if (link && p2_key(actor) == key && (kind == CB_RECALL ? p2_recalled(actor) : held_by_ultrahand(actor)) && rd(link + 0x380, &msg.to, 4))
             rt_call(c, UH_POST_MSG, 3, actor + 0x378, (uint64_t)(uintptr_t)&msg, (uint64_t)0);
         drop_key = key, drop_at = wall + 0.5;
     }

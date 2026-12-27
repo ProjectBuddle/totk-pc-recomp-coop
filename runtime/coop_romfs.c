@@ -9,12 +9,12 @@
 #include "host.h"
 #include "line_hooks.h"
 
-// The Bootup pack with the menu pause cells cleared in a co-op session (coop_pause.c), so neither player's menus stop the
-// world. Built like the camera pack: the base is a mod's Bootup pack when one replaces it, else the RomFS original.
+// The Bootup pack with our pause cells cleared in a co-op session (coop_pause.c), so neither player's menus, Recall or
+// Autobuild stop the world. Built like the camera pack: the base is a mod's Bootup pack when one replaces it, else the RomFS original.
 #define BOOTPACK "Pack/Bootup.Nin_NX_NVN.pack.zs"
 static void coop_pause_overlay(void) {
-    if (!coop_pause_wanted()) return;
-    static const char keeps[] = "menus pause the world as usual";
+    if (!coop_pause_table_wanted()) return;
+    static const char keeps[] = "menus and abilities pause the world as usual";
     void *base, *dic_base;
     size_t n, dn;
     void *in = romfs_read_served(BOOTPACK, &base, &n, keeps), *out = NULL;
@@ -23,7 +23,7 @@ static void coop_pause_overlay(void) {
     int ok = in && dic && coop_pause_build(in, n, dic, dn, &out, &out_n);
     free(in);
     free(dic);
-    if (ok && romfs_serve_generated(BOOTPACK, base, out, out_n, "coop", "co-op menus", keeps)) coop_pause_set_served();
+    if (ok && romfs_serve_generated(BOOTPACK, base, out, out_n, "coop", "co-op pauses", keeps)) coop_pause_set_served();
 }
 
 // The quick-select strips' sequences with the scene layer left on in a co-op session (coop_pause.c coop_strip_build,

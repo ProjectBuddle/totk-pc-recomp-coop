@@ -11,6 +11,7 @@
 #include "coop_game.h"
 #include "coop_idle.h"
 #include "coop_math.h"
+#include "coop_pause_table.h"
 #include "coop_pip.h"
 #include "coop_rules.h"
 #include "coop_shots.h"
@@ -1355,6 +1356,116 @@ static void time_join_and_leave(void) {
     CHECK(ct_ease(.001f, 1, .5f) > .0109f);   // at least 0.01 a frame, at any frame rate
 }
 
+// ---- The pause table (coop_pause_table.h), on a table made here with the shape of the game's: a CellList of our cells and two that must
+// stay paused, each {IsPause: true}. `drop`: this cell left out; `off`: this cell false; `share`: its dictionary is LoadingPause's.
+static const char *const kStay[] = {"Custom_PhysicsUpdateWorld___LoadingPause", "Custom_PhysicsUpdateWorld___PostGamePause"};
+static void w32(uint8_t *at, size_t v) { uint32_t w = (uint32_t)v; memcpy(at, &w, 4); }
+static size_t pause_table(uint8_t *p, const char *drop, const char *off, const char *share) {
+    const char *keys[PT_CELLS + 4] = {"CellList", "IsPause"};
+    int nk = 2, nc = 0;
+    for (int i = 0; i < 2; i++) keys[nk++] = kStay[i];
+    for (int i = 0; i < PT_CELLS; i++) if (!drop || strcmp(kPtCells[i].cell, drop)) keys[nk++] = kPtCells[i].cell;
+    size_t at = 16;
+    memset(p, 0, 16);
+    memcpy(p, "YB\7", 3);
+    w32(p + 4, at);   // the key table: its offsets, then the strings
+    w32(p + at, 0xc2 | (uint32_t)nk << 8);
+    size_t str = 4 + 4 * ((size_t)nk + 1);
+    for (int i = 0; i < nk; i++) w32(p + at + 4 + 4 * (size_t)i, str), strcpy((char *)p + at + str, keys[i]), str += strlen(keys[i]) + 1;
+    w32(p + at + 4 + 4 * (size_t)nk, str);
+    at = (at + str + 3) & ~(size_t)3;
+    w32(p + 12, at), w32(p + at, 0xc1 | 1 << 8), w32(p + at + 4, 0 | 0xc1u << 24), w32(p + at + 8, at + 12);   // root: {CellList: ...}
+    size_t list = at + 12, cell = list + 4 + 8 * (size_t)(nk - 2);
+    w32(p + list, 0xc1 | (uint32_t)(nk - 2) << 8);
+    for (int i = 2; i < nk; i++, nc++) {
+        size_t to = share && !strcmp(keys[i], share) ? list + 4 + 8 * (size_t)(nk - 2) : cell;
+        w32(p + list + 4 + 8 * (size_t)nc, (uint32_t)i | 0xc1u << 24), w32(p + list + 8 + 8 * (size_t)nc, to);
+        w32(p + cell, 0xc1 | 1 << 8), w32(p + cell + 4, 1 | 0xd0u << 24), w32(p + cell + 8, !(off && !strcmp(keys[i], off)));
+        cell += 12;
+    }
+    return cell;
+}
+static int paused(uint8_t *p, size_t n, const char *cell) {   // -1: no such cell
+    PtTable t;
+    uint8_t type;
+    size_t v;
+    uint32_t c, val;
+    if (pt_open(&t, p, n) || !pt_find(&t, t.list, cell, &type, &v) || !pt_u32(p, n, v, &c) || !pt_find(&t, c, "IsPause", &type, &v) || !pt_u32(p, n, v, &val)) return -1;
+    return (int)val;
+}
+static int pause_clear(uint8_t *p, size_t n, int on, const char **bad, const char **why) {   // how many
+    const char *cells[PT_CELLS];
+    int count = 0;
+    PtTable t;
+    CHECK(!pt_open(&t, p, n));
+    for (int i = 0; i < PT_CELLS; i++) if (pt_goes(&kPtCells[i], on)) cells[count++] = kPtCells[i].cell;
+    *bad = pt_clear(&t, cells, count, why);
+    return count;
+}
+
+static void pause_cells_cleared(void) {
+    static uint8_t p[32768], was[sizeof p];
+    const char *bad, *why;
+    for (int on = 0; on < 4; on++) {
+        memset(p, 0xee, sizeof p);
+        size_t n = pause_table(p, NULL, NULL, NULL);
+        memcpy(was, p, sizeof p);
+        int count = pause_clear(p, n, on, &bad, &why), changed = 0;
+        CHECK(!bad);
+        for (int i = 0; i < PT_CELLS; i++) CHECK(paused(was, n, kPtCells[i].cell) == 1 && paused(p, n, kPtCells[i].cell) == !pt_goes(&kPtCells[i], on));
+        for (int i = 0; i < 2; i++) CHECK(paused(p, n, kStay[i]) == 1);
+        for (size_t i = 0; i < sizeof p; i++) changed += p[i] != was[i];   // the bools' own bytes and no other: the size stays too
+        CHECK(changed == count);
+    }
+    for (int i = 0; i < PT_CELLS; i++) {
+        const char *type = strstr(kPtCells[i].cell, "___");
+        CHECK(type && kPtCells[i].with && !(kPtCells[i].with & ~(PT_MENUS | PT_WORLD)));
+        // no type that swaps the game's resources, and one frame of PostGamePause only where the menus always had it
+        CHECK(type && (!strcmp(type, "___PreGamePause") || !strcmp(type, "___GamePause") || !strcmp(type, "___PostGamePause") || !strcmp(type, "___GamePauseWithoutEvent") ||
+                       !strcmp(type, "___ReverseRecorderPause") || !strcmp(type, "___AutoBuilderPause")));
+        int ability = type && (!strcmp(type, "___ReverseRecorderPause") || !strcmp(type, "___AutoBuilderPause"));
+        CHECK(ability == (kPtCells[i].with == PT_WORLD));   // the menus' switch leaves the abilities alone, and the other way round
+        for (int k = 0; k < i; k++) CHECK(strcmp(kPtCells[i].cell, kPtCells[k].cell));
+    }
+}
+
+// One cell missing, already false or shared with one that stays paused: nothing at all is changed
+static void pause_cells_all_or_nothing(void) {
+    static uint8_t p[32768], was[sizeof p];
+    const char *bad, *why;
+    for (int i = 0; i < PT_CELLS; i++)
+        for (int how = 0; how < 3; how++) {
+            const char *c = kPtCells[i].cell;
+            memset(p, 0, sizeof p);
+            size_t n = pause_table(p, how == 0 ? c : NULL, how == 1 ? c : NULL, how == 2 ? c : NULL);
+            memcpy(was, p, sizeof p);
+            pause_clear(p, n, PT_MENUS | PT_WORLD, &bad, &why);
+            CHECK(bad && !strcmp(bad, c));
+            CHECK(bad && strstr(why, how == 0 ? "not in the table" : how == 1 ? "not an explicit" : "shares"));
+            CHECK(!memcmp(p, was, sizeof p));
+        }
+}
+
+static void pause_table_damaged(void) {   // cut short or overwritten: refused or cleared, never read outside
+    static uint8_t p[32768], was[sizeof p];
+    const char *bad, *why;
+    size_t n = pause_table(was, NULL, NULL, NULL);
+    for (size_t cut = 0; cut < n; cut += 1 + cut / 40) {
+        uint8_t *q = malloc(cut ? cut : 1);   // its own block, so the address sanitizer sees a read past the end
+        PtTable t;
+        memcpy(q, was, cut);
+        const char *cells[1] = {kPtCells[PT_CELLS - 1].cell};
+        if (!pt_open(&t, q, cut)) { bad = pt_clear(&t, cells, 1, &why); CHECK(bad); }
+        free(q);
+    }
+    for (size_t at = 0; at + 4 <= n; at += 4) {
+        memcpy(p, was, n), memset(p + at, 0xff, 4);
+        PtTable t;
+        const char *cells[1] = {kPtCells[0].cell};
+        if (!pt_open(&t, p, n)) pt_clear(&t, cells, 1, &why);
+    }
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"build_grab_same_part", build_grab_same_part}, {"build_one_sender", build_one_sender},
     {"build_refused_then_free", build_refused_then_free}, {"build_detach_grab", build_detach_grab},
@@ -1366,6 +1477,7 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"build_versions_sane", build_versions_sane}, {"build_pose_sender", build_pose_sender},
     {"build_lines", build_lines}, {"build_drive_holds_together", build_drive_holds_together},
     {"time_each_cause", time_each_cause}, {"time_two_causes", time_two_causes}, {"time_join_and_leave", time_join_and_leave},
+    {"pause_cells_cleared", pause_cells_cleared}, {"pause_cells_all_or_nothing", pause_cells_all_or_nothing}, {"pause_table_damaged", pause_table_damaged},
     {"webm_frames", webm_frames}, {"webm_seeks", webm_seeks}, {"webm_cut_short", webm_cut_short}, {"webm_bad_sizes", webm_bad_sizes},
     {"pip_comes_and_goes", pip_comes_and_goes}, {"pip_grows", pip_grows}, {"pip_keeps_up", pip_keeps_up}, {"pip_small_picture", pip_small_picture},
     {"talk_text", talk_text}, {"talk_tags", talk_tags}, {"talk_lines", talk_lines}, {"talk_bad_lines", talk_bad_lines}, {"talk_when", talk_when},

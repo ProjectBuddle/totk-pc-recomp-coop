@@ -3,16 +3,17 @@
 // one cell per (subsystem row, pause type) with a bool IsPause, applied once when a menu requests its pause type. The
 // inventory and map request PreGamePause while opening, then hold GamePause (or GamePauseWithoutEvent), and
 // PostGamePause on closing (Sequence/PlusMinusPauseCapture and friends; docs/notes/saito-actor-pause.md on the share).
-// romfs.c serves a copy of the pack with the cells of kCells set to false (coop_pause_build), so with a menu open the
-// clock, weather, physics, actors and their attacks go on, while Link's own controls stay paused.
+// romfs.c serves a copy of the pack with some cells set to false (coop_pause_build), so with a menu open the clock, weather,
+// physics, actors and their attacks go on, while Link's own controls stay paused. Which cells, and why: coop_pause_table.h. Choosing a
+// Recall target and picking an Autobuild design stop the game through the same table, and are cleared there too: the world runs for
+// everyone whatever one player does. The table is read once at the start, so that holds for a player alone in a session as well.
 //
-// The set and why (the share's docs/notes/coop-tests.md tests 36-58, 2026-11-24): the world rows under PreGamePause and
+// The menus' set (the share's docs/notes/coop-tests.md tests 36-58, 2026-11-24): the world rows under PreGamePause and
 // GamePause (Saito's coop-nopause: clock, physics, actor update, spawning, perception, attention, chemistry,
 // reactions) keep the clock running but actors still freeze; Custom_AllowStartScript is the row that stops actors in
 // the menu, and Custom_GameBalance the one that keeps an enemy attacking (paused, it stands or walks off; most likely
-// the attack permission manager); those two under all four menu types. Every cell is an explicit IsPause true in the
-// 1.4.3 table, so each change is the bool's value word in place: no offset moves and the sizes stay as they are.
-// TOTK_COOP_MENU_PAUSE=1 keeps the game's own pause in co-op (for comparisons).
+// the attack permission manager); those two under all four menu types.
+// TOTK_COOP_MENU_PAUSE=1 keeps the game's own pause in menus, TOTK_COOP_WORLD_TIME=0 the one of the two abilities (for comparisons).
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@
 
 #include "cfg.h"
 #include "coop_game.h"
+#include "coop_pause_table.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
@@ -28,67 +30,21 @@
 #define MEMBER "System/CombinationDataTableData/Default_engine__system__PauseConfig.pp__CombinationDataTableData.bgyml"
 #define MAX_RAW (64u << 20)
 
-static const char *const kCells[] = {
-    // coop-nopause (Saito's J-004 set): the world goes on
-    "Custom_WorldMgr___PreGamePause", "Custom_WorldMgr___GamePause",                     // clock, weather, sky
-    "Custom_PhysicsUpdateWorld___PreGamePause", "Custom_PhysicsUpdateWorld___GamePause", // the physics step
-    "Custom_ActorCalcDrawExceptPouchActor___PreGamePause",                               // every actor's update
-    "Custom_ActorCalcDrawExceptPouchActor___GamePause",                                  //   and draw
-    "Custom_ActorRenderingProxy___PreGamePause", "Custom_ActorRenderingProxy___GamePause",
-    "Custom_ASGlobalFrame___PreGamePause", "Custom_ASGlobalFrame___GamePause",           // animation frame
-    "Custom_TimerMgr___PreGamePause", "Custom_TimerMgr___GamePause",
-    "Custom_AutoPlacementMgr___PreGamePause", "Custom_AutoPlacementMgr___GamePause",     // spawning
-    "Custom_PerceptionCalc___PreGamePause", "Custom_PerceptionCalc___GamePause",         // enemies see and hear
-    "Custom_AttentionSystem___PreGamePause", "Custom_AttentionSystem___GamePause",
-    "Custom_Chemical___PreGamePause", "Custom_Chemical___GamePause",                     // fire, electricity, water
-    "Reaction___PreGamePause", "Reaction___GamePause",                                   // hit reactions
-    // actors move (coop-tests 40-45)
-    "Custom_AllowStartScript___PreGamePause", "Custom_AllowStartScript___GamePause",
-    "Custom_AllowStartScript___PostGamePause", "Custom_AllowStartScript___GamePauseWithoutEvent",
-    // enemies keep attacking (coop-tests 47-55)
-    "Custom_GameBalance___PreGamePause", "Custom_GameBalance___GamePause",
-    "Custom_GameBalance___PostGamePause", "Custom_GameBalance___GamePauseWithoutEvent",
-    // effects go on, the Depths fog among them (TASK-126, coop-tests 246: with a strip open and the scene drawn, the fog
-    // and sky were gone until this row ran; its PreGamePause and PostGamePause cells are an explicit false already)
-    "Custom_GameEffect___GamePause", "Custom_GameEffect___GamePauseWithoutEvent",
-};
-enum { NCELLS = sizeof kCells / sizeof *kCells };
-
 static int served;
 
-int coop_pause_wanted(void) {
-    const char *c = cfg_get("TOTK_COOP"), *k = cfg_get("TOTK_COOP_MENU_PAUSE");
-    return c && (!strncmp(c, "host:", 5) || !strncmp(c, "join:", 5)) && !(k && !strcmp(k, "1"));
+static int in_session(void) {
+    const char *c = cfg_get("TOTK_COOP");
+    return c && (!strncmp(c, "host:", 5) || !strncmp(c, "join:", 5));
 }
+int coop_pause_wanted(void) {
+    const char *k = cfg_get("TOTK_COOP_MENU_PAUSE");
+    return in_session() && !(k && !strcmp(k, "1"));
+}
+int coop_pause_table_wanted(void) { return in_session() && (coop_pause_wanted() || coop_time_on()); }
 
 int coop_pause_served(void) { return served; }
 
-void coop_pause_set_served(void) { served = 1; }
-
-static int u32_at(const uint8_t *p, size_t n, size_t off, uint32_t *v) {
-    if (off > n || n - off < 4) return 0;
-    memcpy(v, p + off, 4);
-    return 1;
-}
-
-// The value of key `name` in the BYML dictionary at d: its type byte and the offset of its value word; 0 when absent.
-static int dict_find(const uint8_t *p, size_t n, uint32_t keys, uint32_t nkeys, uint32_t d, const char *name,
-                     uint8_t *type, size_t *val) {
-    uint32_t head;
-    if (!u32_at(p, n, d, &head) || (head & 0xff) != 0xc1) return 0;
-    size_t len = strlen(name);
-    for (uint32_t i = 0; i < head >> 8; i++) {
-        uint32_t e, at;
-        if (!u32_at(p, n, d + 4 + 8 * (size_t)i, &e) || (e & 0xffffff) >= nkeys ||
-            !u32_at(p, n, keys + 4 + 4 * (size_t)(e & 0xffffff), &at) || keys + (size_t)at + len + 1 > n)
-            return 0;
-        if (memcmp(p + keys + at, name, len + 1)) continue;
-        *type = (uint8_t)(e >> 24);
-        *val = d + 8 + 8 * (size_t)i;
-        return 1;
-    }
-    return 0;
-}
+void coop_pause_set_served(void) { served = coop_pause_wanted(); }   // the abilities' cells alone leave the menus as they are
 
 // Research: TOTK_COOP_PAUSE_EXTRA=<Row___Column>[,...] clears those cells too (each must be an explicit true).
 static int extra_cells(const char *out[], int max) {
@@ -101,7 +57,7 @@ static int extra_cells(const char *out[], int max) {
     return n;
 }
 
-// Research (TASK-026): TOTK_COOP_PAUSE_KEEP=<text>[,...] leaves every kCells cell whose name contains one of the texts
+// Research (TASK-026): TOTK_COOP_PAUSE_KEEP=<text>[,...] leaves every one of our cells whose name contains one of the texts
 // paused (the game's own value), to find which cleared cell changes a menu's behaviour.
 static int kept_cell(const char *cell) {
     static char buf[1024];
@@ -120,63 +76,50 @@ static int kept_cell(const char *cell) {
     return 0;
 }
 
-// kCells' IsPause set to false in the table BYML p[0..n). All or nothing: 1 when every cell was found holding true.
+// Our cells' IsPause set to false in the table BYML p[0..n). All or nothing: the number cleared, 0 when one was not there holding true.
 static int clear_cells(uint8_t *p, size_t n) {
-    uint32_t keys, root, head;
-    if (n < 16 || memcmp(p, "YB", 2) || !u32_at(p, n, 4, &keys) || !u32_at(p, n, 12, &root) ||
-        !u32_at(p, n, keys, &head) || (head & 0xff) != 0xc2) {
-        rt_log("coop: pause table: not a BYML with a key table");
+    PtTable tab;
+    const char *why = pt_open(&tab, p, n);
+    if (why) {
+        rt_log("coop: pause table: %s", why);
         return 0;
     }
-    uint32_t nkeys = head >> 8, list;
-    uint8_t t;
-    size_t v, at[NCELLS];
-    if (!dict_find(p, n, keys, nkeys, root, "CellList", &t, &v) || t != 0xc1 || !u32_at(p, n, v, &list)) {
-        rt_log("coop: pause table: no CellList");
-        return 0;
-    }
+    uint32_t nkeys = tab.nkeys, keys = tab.keys, list = tab.list;
     // Research (TASK-026): TOTK_COOP_PAUSE_LIST=<text> logs every cell whose name contains the text, with its IsPause
     // ("*" every cell): which rows the table has (one only for the player?).
     const char *want = cfg_get("TOTK_COOP_PAUSE_LIST");
     uint32_t lh;
-    if (want && *want && u32_at(p, n, list, &lh) && (lh & 0xff) == 0xc1) {
+    if (want && *want && pt_u32(p, n, list, &lh) && (lh & 0xff) == 0xc1) {
         int shown = 0;
         for (uint32_t i = 0; i < lh >> 8 && shown < 600; i++) {
             uint32_t e, ka, cell, val;
             size_t vat;
             uint8_t vt;
-            if (!u32_at(p, n, list + 4 + 8 * (size_t)i, &e) || (e & 0xffffff) >= nkeys ||
-                !u32_at(p, n, keys + 4 + 4 * (size_t)(e & 0xffffff), &ka) || keys + (size_t)ka >= n)
+            if (!pt_u32(p, n, list + 4 + 8 * (size_t)i, &e) || (e & 0xffffff) >= nkeys ||
+                !pt_u32(p, n, keys + 4 + 4 * (size_t)(e & 0xffffff), &ka) || keys + (size_t)ka >= n)
                 break;
             const char *name = (const char *)p + keys + ka;
             if (strcmp(want, "*") && !strstr(name, want)) continue;
-            int has = u32_at(p, n, list + 8 + 8 * (size_t)i, &cell) && dict_find(p, n, keys, nkeys, cell, "IsPause", &vt, &vat) &&
-                      u32_at(p, n, vat, &val);
+            int has = pt_u32(p, n, list + 8 + 8 * (size_t)i, &cell) && pt_find(&tab, cell, "IsPause", &vt, &vat) &&
+                      pt_u32(p, n, vat, &val);
             rt_log("coop: pause cell %s: IsPause %s", name, has ? (val ? "true" : "false") : "(not set)");
             shown++;
         }
     }
-    const char *cells[NCELLS + 64];
-    size_t at2[NCELLS + 64];
-    int total = 0, kept = 0;
-    for (int i = 0; i < NCELLS; i++)
-        if (kept_cell(kCells[i])) kept++, rt_log("coop: pause table: %s kept paused (TOTK_COOP_PAUSE_KEEP)", kCells[i]);
-        else cells[total++] = kCells[i];
+    const char *cells[PT_CELLS + 64];
+    int on = (coop_pause_wanted() ? PT_MENUS : 0) | (coop_time_on() ? PT_WORLD : 0), total = 0, kept = 0;
+    for (int i = 0; i < PT_CELLS; i++) {
+        if (!pt_goes(&kPtCells[i], on)) continue;
+        if (kept_cell(kPtCells[i].cell)) kept++, rt_log("coop: pause table: %s kept paused (TOTK_COOP_PAUSE_KEEP)", kPtCells[i].cell);
+        else cells[total++] = kPtCells[i].cell;
+    }
     int base_n = total;
     total += extra_cells(cells + total, 64);
-    for (int i = 0; i < total; i++) {
-        uint32_t cell, val;
-        if (!dict_find(p, n, keys, nkeys, list, cells[i], &t, &v) || t != 0xc1 || !u32_at(p, n, v, &cell)) {
-            rt_log("coop: pause table: no cell %s", cells[i]);
-            return 0;
-        }
-        if (!dict_find(p, n, keys, nkeys, cell, "IsPause", &t, &at2[i]) || t != 0xd0 || !u32_at(p, n, at2[i], &val) ||
-            val != 1) {
-            rt_log("coop: pause table: %s is not an explicit IsPause true (another game version?)", cells[i]);
-            return 0;
-        }
+    const char *bad = pt_clear(&tab, cells, total, &why);
+    if (bad) {
+        rt_log("coop: pause table: %s %s", bad, why);
+        return 0;
     }
-    for (int i = 0; i < total; i++) memset(p + at2[i], 0, 4);
     // Research (TASK-026): TOTK_COOP_PAUSE_SHARE=<cell>=<from cell>[,...] points <cell>'s entry in CellList at <from cell>'s
     // dictionary (an offset in place: no size change), so a cell the game leaves unset gets that cell's values: e.g.
     // Custom_Player___GamePause=Custom_Player___SceneBeginning pauses Link himself in menus while the world goes on.
@@ -191,8 +134,8 @@ static int clear_cells(uint8_t *p, size_t n) {
             uint32_t from_cell;
             if (!eq) continue;
             *eq = 0;
-            if (dict_find(p, n, keys, nkeys, list, tk, &t1, &to_at) && t1 == 0xc1 &&
-                dict_find(p, n, keys, nkeys, list, eq + 1, &t2, &from_at) && t2 == 0xc1 && u32_at(p, n, from_at, &from_cell)) {
+            if (pt_find(&tab, list, tk, &t1, &to_at) && t1 == 0xc1 &&
+                pt_find(&tab, list, eq + 1, &t2, &from_at) && t2 == 0xc1 && pt_u32(p, n, from_at, &from_cell)) {
                 memcpy(p + to_at, &from_cell, 4);
                 rt_log("coop: pause table: %s now shares %s's values (TOTK_COOP_PAUSE_SHARE)", tk, eq + 1);
             } else
@@ -200,15 +143,14 @@ static int clear_cells(uint8_t *p, size_t n) {
         }
     }
     if (total > base_n) rt_log("coop: pause table: %d extra cells cleared (TOTK_COOP_PAUSE_EXTRA)", total - base_n);
-    if (kept) rt_log("coop: pause table: %d of the %d cells kept paused", kept, NCELLS);
-    (void)at;
-    return 1;
+    if (kept) rt_log("coop: pause table: %d of the cells kept paused", kept);
+    return total;
 }
 
 int coop_pause_build(const void *in, size_t n, const void *zsdic, size_t zsdic_n, void **out, size_t *out_n) {
     *out = NULL;
-    if (!coop_pause_wanted()) return 0;
-    int ok = 0;
+    if (!coop_pause_table_wanted()) return 0;
+    int ok = 0, cleared = 0;
     uint8_t *dics = NULL, *raw = NULL;
     ZSTD_DDict *dd = NULL;
     ZSTD_CDict *cd = NULL;
@@ -219,7 +161,7 @@ int coop_pause_build(const void *in, size_t n, const void *zsdic, size_t zsdic_n
     if (dn == ZSTD_CONTENTSIZE_UNKNOWN || dn == ZSTD_CONTENTSIZE_ERROR || dn > MAX_RAW || !(dics = malloc((size_t)dn)) ||
         ZSTD_decompress(dics, (size_t)dn, zsdic, zsdic_n) != dn ||
         !sarc_member(dics, (size_t)dn, "pack.zsdic", &dic_at, &dic_n)) {
-        rt_log("coop: no pack.zsdic in Pack/ZsDic.pack.zs; menus pause the world as usual");
+        rt_log("coop: no pack.zsdic in Pack/ZsDic.pack.zs; menus and abilities pause the world as usual");
         goto done;
     }
     unsigned long long rn = ZSTD_getFrameContentSize(in, n);
@@ -227,7 +169,7 @@ int coop_pause_build(const void *in, size_t n, const void *zsdic, size_t zsdic_n
     dd = ZSTD_createDDict(dics + dic_at, dic_n);
     if (!dd || id != ZSTD_getDictID_fromDDict(dd) || rn == ZSTD_CONTENTSIZE_UNKNOWN ||
         rn == ZSTD_CONTENTSIZE_ERROR || rn > MAX_RAW || !(raw = malloc((size_t)rn))) {
-        rt_log("coop: Pack/Bootup.Nin_NX_NVN.pack.zs is not a pack.zsdic frame with a size; menus pause the world as usual");
+        rt_log("coop: Pack/Bootup.Nin_NX_NVN.pack.zs is not a pack.zsdic frame with a size; menus and abilities pause the world as usual");
         goto done;
     }
     ZSTD_DCtx *dctx = ZSTD_createDCtx();
@@ -235,8 +177,8 @@ int coop_pause_build(const void *in, size_t n, const void *zsdic, size_t zsdic_n
     ZSTD_freeDCtx(dctx);
     size_t at, size;
     if (ZSTD_isError(got) || got != rn || !sarc_member(raw, (size_t)rn, MEMBER, &at, &size) ||
-        !clear_cells(raw + at, size)) {
-        rt_log("coop: the pause table is not as expected; menus pause the world as usual");
+        !(cleared = clear_cells(raw + at, size))) {
+        rt_log("coop: the pause table is not as expected; menus and abilities pause the world as usual");
         goto done;
     }
     cd = ZSTD_createCDict(dics + dic_at, dic_n, 9);
@@ -249,8 +191,8 @@ int coop_pause_build(const void *in, size_t n, const void *zsdic, size_t zsdic_n
     *out_n = zn;
     z = NULL;
     ok = 1;
-    rt_log("coop: menus don't pause the world (%d pause-table cells cleared; TOTK_COOP_MENU_PAUSE=1 keeps the pause)",
-           NCELLS);
+    rt_log("coop: %s don't pause the world (%d pause-table cells cleared; TOTK_COOP_MENU_PAUSE=1 and TOTK_COOP_WORLD_TIME=0 keep the pause)",
+           !coop_time_on() ? "menus" : coop_pause_wanted() ? "menus, Recall and Autobuild" : "Recall and Autobuild", cleared);
 done:
     free(z);
     free(raw);
@@ -271,7 +213,7 @@ done:
 // Link's input node main+0xf23d70 reads the "Player" pad (0xf23e14) every frame and writes the buttons his actor reads:
 // PlayerVirtualKey (pressed) at [[node+0x28]], PlayerVirtualKeyHold at [[node+0x38]] (main+0xf24028 `str x21, [x8]`),
 // PlayerVirtualKeyRelease at [[node+0x48]]. The menus' pause types pause Custom_Controller_Player; in the plain game they
-// pause Link's update too, so he never sees it. In co-op his update runs (kCells clear Custom_ActorCalcDrawExceptPouchActor),
+// pause Link's update too, so he never sees it. In co-op his update runs (coop_pause_table.h clears Custom_ActorCalcDrawExceptPouchActor),
 // so with a strip open he read Hold = 0: R let go, the weapon thrown instead of the picked material (TASK-026, coop-tests
 // 165; the bow's fuse list fires the same way). TASK-040 paused every actor again while R/ZR was held; Saito 2026-12-01: no
 // strip pauses. Now, at the Hold store: while the controller row is paused only by the four menu pause types, Link keeps
@@ -314,7 +256,7 @@ static int pm_row_bit(uint64_t pm, uint32_t hash) {
 }
 
 // ---- Which pauses stop the world (coop.c, once a frame on the game thread): a log line when one begins and when it ends. A type stops
-// it when its row mask, as the game loaded it (kCells' rows cleared), still has one of these rows.
+// it when its row mask, as the game loaded it (our cells cleared), still has one of these rows.
 void coop_pause_watch(void) {
     static const char *const kTypes[] = {"PreGamePause", "GamePause", "PostGamePause", "GamePauseWithoutEvent", "ReverseRecorderPause", "AutoBuilderPause",
         "GameOverPause", "EventPlayMovie", "EventSetupOrRestore", "EventBancChangePause", "LoadingPause", "SystemPauseWhileLoading", "SceneTransition",
@@ -496,7 +438,7 @@ void coop_strip_set_served(void) { strip_served = 1; }
 
 static uint32_t ainb_u32(const uint8_t *p, size_t n, size_t off, int *ok) {
     uint32_t v = 0;
-    if (!u32_at(p, n, off, &v)) *ok = 0;
+    if (!pt_u32(p, n, off, &v)) *ok = 0;
     return v;
 }
 static const char *ainb_str(const uint8_t *p, size_t n, uint32_t pool, uint32_t off) {
