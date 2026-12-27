@@ -820,7 +820,7 @@ static CbGrab may_in(int game, int id, uint64_t key) { return cb_may_grab(g_game
 static int glued_in(int game, uint64_t ka, uint64_t kb) { CbBond *b = cb_find(&g_game[game].t, ka, 0, kb, 0); return b && b->on; }
 
 static void build_grab_same_part(void) {
-    static const struct { double t0, t1; int wins; } kCase[] = {{10.0, 10.3, 0}, {10.3, 10.0, 1}, {10.0, 10.04, 0}, {10.04, 10.0, 0}, {0, 10.0, 0}, {10.0, 0, 0}};
+    static const struct { double t0, t1; int wins; } kCase[] = {{10.0, 10.3, 0}, {10.3, 10.0, 1}, {10.0, 10.04, 0}, {10.04, 10.0, 0}, {0, 10.0, 1}, {10.0, 0, 0}, {0, 0, 0}};
     for (size_t c = 0; c < sizeof kCase / sizeof *kCase; c++)
         for (int order = 0; order < 2; order++) {   // whichever of the two lines comes first
             games_new();
@@ -836,15 +836,27 @@ static void build_grab_same_part(void) {
     games_new();
     hold_in(0, 0, 7, 10.08, 11), hold_in(0, 1, 7, 10.04, 11), hold_in(0, 2, 7, 10.0, 11);
     CHECK(cb_first(g_game[0].h, 7) == 1);
+    // a hold from before its player knew the shared time comes last, and still does once the time is known
+    games_new();
+    hold_in(0, 0, 7, 0, 11), hold_in(0, 1, 7, 10, 11);
+    CHECK(role_in(0, 1) == CB_ROLE_MOVES);
+    hold_in(0, 0, 7, 11, 11);
+    CHECK(g_game[0].h[0].since == 11 && role_in(0, 1) == CB_ROLE_MOVES);
 }
 static void build_one_sender(void) {
     // Two games send poses of one thing. A watcher follows the winner whichever came first, and does not go back and forth.
-    CHECK(cb_follow(-1, 0, 0, 0, 1, 1, 10.3) == 1);
-    CHECK(cb_follow(1, 0.01, 1, 10.3, 0, 1, 10.0) == 1 && cb_follow(0, 0.01, 1, 10.0, 1, 1, 10.3) == 0);
-    CHECK(cb_follow(0, 0.01, 1, 10.3, 1, 1, 10.0) == 1 && cb_follow(1, 0.01, 1, 10.0, 0, 1, 10.3) == 0);
-    CHECK(cb_follow(1, 0.01, 1, 10.0, 0, 1, 10.02) == 1 && cb_follow(0, 0.01, 1, 10.02, 1, 1, 10.0) == 0);   // a tie: the lower id
-    CHECK(cb_follow(0, 0.01, 0, 0, 2, 1, 10.0) == 1 && cb_follow(2, 0.01, 1, 10.0, 0, 0, 0) == 0);           // held beats not held
-    CHECK(cb_follow(0, 0.3, 1, 10.0, 2, 0, 0) == 1);                                                          // the first went silent
+    CHECK(cb_follow(-1, 0, 0, 1, 1, -1) == 1 && cb_follow(0, 0.3, 1, 2, 0, 0) == 1);   // the first one; the one before went silent
+    for (int mover = -1; mover < 3; mover++)
+        for (int held = 0; held < 8; held++) {   // three send at once, some say they hold it: one stays the one followed, and no cycle
+            int want = mover, cur = -1, changes = 0;
+            for (int i = 0; want < 0 && i < 3; i++) if (held >> i & 1) want = i;
+            if (want < 0) want = 0;
+            for (int n = 0; n < 300; n++) {
+                int id = (n * 7 + n / 5) % 3;
+                if (cur != id && cb_follow(cur, 0.01, cur >= 0 && held >> cur & 1, id, held >> id & 1, mover)) cur = id, changes++;
+            }
+            CHECK(cur == want && changes <= 3);
+        }
     // the first time is kept while the hold is said again, and a new hold has its own
     CbHold h = {0};
     cb_hold_set(&h, CB_ULTRAHAND, 7, 10, 1), cb_hold_set(&h, CB_ULTRAHAND, 7, 12, 2);
@@ -861,7 +873,7 @@ static void build_refused_then_free(void) {
         CHECK(cb_hold_line(line, sizeof line, 0, &h) > 0);
         everyone(0, line, 10);
         CHECK(may_in(1, 1, 1) == CB_GRAB_NO);                                                 // the very part
-        CHECK(may_in(1, 1, 2) == (kind == CB_ULTRAHAND ? CB_GRAB_DETACH : CB_GRAB_NO));       // another of its build
+        CHECK(may_in(1, 1, 2) == (cb_by_hand(kind) ? CB_GRAB_DETACH : CB_GRAB_NO));       // another of its build
         CHECK(may_in(1, 1, 3) == CB_GRAB_YES && may_in(0, 0, 1) == CB_GRAB_YES);
         if (kind == CB_ULTRAHAND) { CHECK(cb_hold_line(line, sizeof line, 0, &(CbHold){0}) > 0); everyone(0, line, 11); }   // let go
         else if (kind == CB_AUTOBUILD) everyone(-1, "g h 0 0 0 0", 11);                       // gone: the relay says it for them
@@ -886,6 +898,74 @@ static void build_detach_grab(void) {
         CHECK(may_in(k, 2, 4) == CB_GRAB_NO && may_in(k, 2, 5) == CB_GRAB_DETACH);   // the part in player 1's hand is taken too
         cb_hold_set(&g_game[k].h[0], CB_STEER, 1, 10, 10);
         CHECK(role_in(k, 1) == CB_ROLE_LOSES);   // nothing is shaken off a build somebody drives
+    }
+}
+static void build_detach_never_moves(void) {
+    // Player 0 grips a part a moment after player 1 took the build, knows it, and is within a tie of them or has no shared time yet:
+    // player 1 keeps moving it, in every game, also when the time becomes known.
+    static const double kSince[] = {0, 10.001, 10.04, 9.99, 11};
+    char line[400];
+    for (size_t c = 0; c < sizeof kSince / sizeof *kSince; c++) {
+        games_new();
+        glue_to(line, 1, 1, 2, 1), everyone(1, line, 1);
+        for (int k = 0; k < GAMES; k++) {
+            CbHold *h = g_game[k].h;
+            hold_in(k, 1, 1, 10, 10), cb_hold_set(&h[0], CB_DETACH, 2, kSince[c], 10);
+            CHECK(role_in(k, 1) == CB_ROLE_MOVES && role_in(k, 0) == CB_ROLE_WAITS);
+            cb_hold_set(&h[0], CB_DETACH, 2, 10.03, 10.5);
+            CHECK(role_in(k, 1) == CB_ROLE_MOVES && role_in(k, 0) == CB_ROLE_WAITS);
+            CHECK(may_in(k, 2, 2) == CB_GRAB_NO && may_in(k, 2, 1) == CB_GRAB_NO);
+            changed(k, 1, 2, 0, 12);
+            CHECK(role_in(k, 1) == CB_ROLE_MOVES && role_in(k, 0) == CB_ROLE_MOVES && may_in(k, 2, 2) == CB_GRAB_NO);
+        }
+    }
+}
+static void build_labels(void) {
+    static CbTable t;   // the longest chain, in the order that is worst for passing labels along
+    memset(&t, 0, sizeof t);
+    for (int i = 0; i < CB_BONDS; i++) {
+        int k = i ? CB_BONDS - i : CB_BONDS;
+        CbBond b = {.ka = (uint64_t)k * 4096, .kb = (uint64_t)(k + 1) * 4096, .ver = 5, .on = 1};
+        CHECK(cb_put(&t, &b, 1, NULL) == CB_NEWS);
+    }
+    CHECK(cb_joined(&t, 4096, (CB_BONDS + 1) * 4096ull) && cb_build_of(&t, 4096) == 0);
+    CbBond cut = {.ka = 500 * 4096, .kb = 501 * 4096, .ver = 6};
+    CHECK(cb_put(&t, &cut, 2, NULL) == CB_NEWS && !cb_joined(&t, 4096, (CB_BONDS + 1) * 4096ull) && cb_joined(&t, 4096, 500 * 4096));
+    uint32_t x = 7;
+    for (int run = 0; run < 200; run++) {   // random builds against the plain way: pass the lowest number along until nothing changes
+        int n = 2 + run % 60, want[64];
+        memset(&t, 0, sizeof t);
+        for (int i = 0; i < n; i++) {
+            CbBond b = {.ver = 5, .on = 1};
+            x = x * 1664525u + 1013904223u, b.ka = 1 + (x >> 8) % 50, x = x * 1664525u + 1013904223u, b.kb = 100 + (x >> 8) % 50, x = x * 1664525u + 1013904223u;
+            b.on = (x >> 8) % 4 != 0;
+            cb_put(&t, &b, 1, NULL);
+        }
+        for (int i = 0; i < t.n; i++) want[i] = i;
+        for (int again = 1; again;) {
+            again = 0;
+            for (int i = 0; i < t.n; i++)
+                for (int j = 0; j < t.n; j++)
+                    if (t.b[i].on && t.b[j].on && want[j] > want[i] && (t.b[i].ka == t.b[j].ka || t.b[i].kb == t.b[j].kb)) want[j] = want[i], again = 1;
+        }
+        cb_label(&t);
+        for (int i = 0; i < t.n; i++) CHECK(t.b[i].label == (t.b[i].on ? want[i] : -1));
+    }
+}
+static void build_versions_end(void) {
+    char line[400];
+    CbBond b = {.ka = 1, .kb = 2, .ver = CB_VER_MAX - 1, .on = 1}, in;
+    CbTable *t = &g_game[0].t;
+    int from;
+    games_new();
+    memcpy(b.t, kFrame, sizeof b.t);
+    CHECK(cb_glue_line(line, sizeof line, &b, 0) > 0 && cb_glue_parse(line, &in, &from) && cb_put(t, &in, 1, NULL) == CB_NEWS);
+    b.ver = cb_next_ver(&in, 1000), b.on = 0;   // the highest glue there is can still be unglued
+    CHECK(cb_unglue_line(line, sizeof line, &b, 1, 0) > 0 && cb_unglue_parse(line, &in, &from) == 1 && cb_put(t, &in, 2, NULL) == CB_NEWS);
+    for (int order = 0; order < 2; order++) {   // one version, said both ways: removed, whichever comes first
+        games_new();
+        for (int i = 0; i < 2; i++) b.ver = 7, b.on = i ^ order, cb_put(t, &b, 1, NULL);
+        CHECK(t->n == 1 && !t->b[0].on);
     }
 }
 static void build_split_owners(void) {
@@ -1032,7 +1112,7 @@ static void build_clock(void) {
 static void build_lines(void) {
     char line[4000];
     int from;
-    CbBond b = {.ka = 0xa001, .kb = 0xfffffffffffffffeull, .ia = 1, .ib = 2, .ver = 1ull << 40, .author = 3, .owner = 1, .on = 1}, in, many[CB_UNGLUE_MAX], back[CB_UNGLUE_MAX];
+    CbBond b = {.ka = 0xa001, .kb = 0xfffffffffffffffeull, .ia = 1, .ib = 2, .ver = 1ull << 39, .author = 3, .owner = 1, .on = 1}, in, many[CB_UNGLUE_MAX], back[CB_UNGLUE_MAX];
     memcpy(b.t, kFrame, sizeof b.t);
     CHECK(cb_glue_line(line, sizeof line, &b, 2) > 0 && cb_glue_parse(line, &in, &from) && from == 2 && cb_line_from(line) == 2);
     CHECK(in.ka == b.ka && in.kb == b.kb && in.ia == 1 && in.ib == 2 && in.ver == b.ver && in.author == 3 && in.owner == 1 && !memcmp(in.t, b.t, sizeof b.t));
@@ -1049,7 +1129,10 @@ static void build_lines(void) {
         "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 32 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 -1 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 99",
         "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0 7", "g - 0 1", "g - 0 0", "g - 0 -1", "g - 0 33 1 0 2 0 5 0", "g - 0 2 1 0 2 0 5 0",
         "g - 40 1 1 0 2 0 5 0", "g - 0 1 1 0 2 0 5 0 9", "g - 0 1 1 9 2 0 5 0", "g - 0 99999999999 1 0 2 0 5 0", "g h 0 9 1 5", "g h 0 -1 1 5", "g h 0 1 0 5",
-        "g h 0 1 5 nan", "g h 0 1 5 -3", "g h 32 1 5 5", "g h", "g c 0 1 nan 0", "g c 0 77 1 0", "g", "g ", "g x", "g +", "g - ", "h h 0 0 0 0"};
+        "g h 0 1 5 nan", "g - 0 4294967297 1 0 2 0 5 0", "g - 4294967296 1 1 0 2 0 5 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 4294967296 0",
+        "g + -2 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 -5 0 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 2000000000000 0 0 0",
+        "g + 10000000000000001 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h 0 1 5 10.0 x", "g c 0 1 10.0 0.0 x", "g h 0 0 0 nan", "g c 0 1 -5 0", "g c 0 1 5 -5",
+        "g +1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h0 1 5 5", "g h  0 1 5 5", "g h 0 1 0x5 5", "g h 0 1 5 5\ng l 0", "g h 0 1 5 -3", "g h 32 1 5 5", "g h", "g c 0 1 nan 0", "g c 0 77 1 0", "g", "g ", "g x", "g +", "g - ", "h h 0 0 0 0"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if (cb_line_from(bad[i]) >= 0) g_fails++, printf("taken: %s\n", bad[i]);
     CHECK(cb_line_from("g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0") == 0 && cb_line_from("g - 1 1 1 0 2 0 5 0\n") == 1);
     CHECK(cb_line_from("g h 3 0 0 0") == 3 && cb_line_from("g h 3 1 5 12.5") == 3 && cb_line_from("g c 2 0 12.5 0") == 2);
@@ -1118,6 +1201,18 @@ static void build_drive_holds_together(void) {
         }
         if (worst > 0.05f || joint > 0.06f || start < 0.2f) g_fails++, printf("dt %.4f: err %.3f m, joints %.3f m, start %.3f m\n", dt, worst, joint, start);
     }
+    // frames longer than the closing time: it arrives, it does not swing past further each time
+    for (float dt = 0.12f; dt < 1.1f; dt += 0.12f) {
+        float x[3] = {0.5f, 0, 0}, turn = 0.4f;
+        for (int n = 0; n < 6; n++) {
+            CbDrive d;
+            float v[3], w[3];
+            const float q[4] = {0, sinf(turn / 2), 0, cosf(turn / 2)}, o[3] = {0}, oq[4] = {0, 0, 0, 1};
+            cb_drive(o, oq, o, oq, x, q, dt, &d), cb_drive_out(&d, d.fits, v, w);
+            x[0] += v[0] * dt, turn += w[1] * dt;
+        }
+        CHECK(fabsf(x[0]) < 0.001f && fabsf(turn) < 0.001f);
+    }
     // limits: a copy 5 m off closes at most at CB_PULL_MPS
     CbDrive d;
     float v[3], w[3];
@@ -1129,7 +1224,8 @@ static void build_drive_holds_together(void) {
 static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"build_grab_same_part", build_grab_same_part}, {"build_one_sender", build_one_sender},
     {"build_refused_then_free", build_refused_then_free}, {"build_detach_grab", build_detach_grab},
-    {"build_split_owners", build_split_owners}, {"build_same_bonds_everywhere", build_same_bonds_everywhere},
+    {"build_split_owners", build_split_owners}, {"build_detach_never_moves", build_detach_never_moves}, {"build_labels", build_labels},
+    {"build_versions_end", build_versions_end}, {"build_same_bonds_everywhere", build_same_bonds_everywhere},
     {"build_stale_glue", build_stale_glue}, {"build_table_full", build_table_full}, {"build_glue_retries", build_glue_retries},
     {"build_unload_is_no_unglue", build_unload_is_no_unglue}, {"build_late_joiner", build_late_joiner}, {"build_clock", build_clock},
     {"build_lines", build_lines}, {"build_drive_holds_together", build_drive_holds_together},

@@ -7,7 +7,8 @@
 //  - A hold names the one part a player grips (or, for Recall and a steering stick, the part they started on), and since when.
 //    The times are on one clock (CbClock), so every game compares the same numbers and finds the same winner.
 //  - A build (parts joined by bonds) with holds on it is moved by one player: the first who took hold; within CB_TIE_S of each other
-//    the lower id. Another Ultrahand hold on another part of it only waits for that part to be shaken off.
+//    the lower id. Another Ultrahand hold on another part of it only waits for that part to be shaken off (CB_DETACH: taken when the
+//    build was already another player's; it comes after every other hold, however close the times are).
 //
 // Lines, all reliable ("from" is the sender, checked by the relay):
 //   g + <ka> <ia> <kb> <ib> <B in A: 12 floats> <version> <author> <from> <owner>     glued ("owner": who simulates the build at rest)
@@ -56,6 +57,8 @@ static inline CbBond *cb_find(CbTable *t, uint64_t ka, int ia, uint64_t kb, int 
 }
 // The version for a change made here: above the one it replaces, and above anything a forgotten or restarted game could have
 // said before (epoch: seconds since 1970). Games whose clocks differ still agree: the higher number wins everywhere.
+// A line may glue with a version below CB_VER_MAX and unglue with one up to it: whatever anybody glued can be unglued.
+#define CB_VER_MAX (1ull << 40)
 static inline uint64_t cb_next_ver(const CbBond *old, uint64_t epoch) { return old && old->ver >= epoch ? old->ver + 1 : epoch; }
 
 typedef enum { CB_FULL = -1, CB_STALE, CB_SAME, CB_NEWS } CbPut;
@@ -65,10 +68,9 @@ static inline CbPut cb_put(CbTable *t, const CbBond *in, double now, CbBond **ou
     if (out) *out = b;
     if (b) {
         if (b->ver == in->ver && b->author == in->author) {
-            if (b->on == in->on) b->owner = in->owner;
-            return CB_SAME;
-        }
-        if (!cb_newer(in->ver, in->author, b->ver, b->author)) return CB_STALE;
+            if (b->on == in->on) b->owner = in->owner;   // (the last word on who looks after it: the player who let go of it)
+            if (b->on <= in->on) return CB_SAME;
+        } else if (!cb_newer(in->ver, in->author, b->ver, b->author)) return CB_STALE;
     } else if (t->n < CB_BONDS) b = &t->b[t->n++];
     else {   // full: the bond removed longest ago makes room
         for (int i = 0; i < t->n; i++) if (!t->b[i].on && (!b || t->b[i].at < b->at)) b = &t->b[i];
@@ -80,23 +82,24 @@ static inline CbPut cb_put(CbTable *t, const CbBond *in, double now, CbBond **ou
 }
 
 // Every live bond gets the number of its build: bonds that share a part, directly or through others, have the same one.
+static inline int cb_root(const CbTable *t, int i) { while (t->b[i].label != i) i = t->b[i].label; return i; }
 static inline void cb_label(CbTable *t) {
+    enum { SLOTS = 4 * CB_BONDS };   // part key -> a bond it is in; two parts a bond: never more than half full
+    int16_t in[SLOTS];
     if (t->labelled) return;
+    memset(in, -1, sizeof in);
     for (int i = 0; i < t->n; i++) t->b[i].label = t->b[i].on ? i : -1;
-    for (int again = 1; again;) {
-        again = 0;
-        for (int i = 0; i < t->n; i++) {
-            if (!t->b[i].on) continue;
-            for (int j = i + 1; j < t->n; j++) {
-                CbBond *a = &t->b[i], *b = &t->b[j];
-                if (!b->on || a->label == b->label) continue;
-                if (a->ka != b->ka && a->ka != b->kb && a->kb != b->ka && a->kb != b->kb) continue;
-                if (a->label < b->label) b->label = a->label;
-                else a->label = b->label;
-                again = 1;
-            }
+    for (int i = 0; i < t->n; i++)
+        for (int side = 0; t->b[i].on && side < 2; side++) {
+            uint64_t k = side ? t->b[i].kb : t->b[i].ka;
+            unsigned at = (unsigned)((k * 0x9e3779b97f4a7c15ull) >> 40) % SLOTS;
+            while (in[at] >= 0 && t->b[in[at]].ka != k && t->b[in[at]].kb != k) at = (at + 1) % SLOTS;
+            if (in[at] < 0) { in[at] = (int16_t)i; continue; }
+            int x = cb_root(t, i), y = cb_root(t, in[at]);
+            if (x < y) t->b[y].label = x;
+            else t->b[x].label = y;
         }
-    }
+    for (int i = 0; i < t->n; i++) if (t->b[i].on) t->b[i].label = cb_root(t, i);   // (a root is the lowest of its build: done before the others)
     t->labelled = 1;
 }
 static inline int cb_build_of(CbTable *t, uint64_t key) {   // the build a part is glued into, -1: none
@@ -111,13 +114,17 @@ static inline int cb_joined(CbTable *t, uint64_t k1, uint64_t k2) {
 }
 // key's own piece had a bond removed a moment ago: it came off something, whatever the game's build still says
 static inline int cb_just_split(CbTable *t, uint64_t key, double now) {
-    for (int i = 0; i < t->n; i++)
-        if (!t->b[i].on && now - t->b[i].at < CB_SPLIT_S && (cb_joined(t, key, t->b[i].ka) || cb_joined(t, key, t->b[i].kb))) return 1;
+    int own = cb_build_of(t, key);
+    for (int i = 0; i < t->n; i++) {
+        const CbBond *b = &t->b[i];
+        if (b->on || now - b->at >= CB_SPLIT_S) continue;
+        if (b->ka == key || b->kb == key || (own >= 0 && (cb_build_of(t, b->ka) == own || cb_build_of(t, b->kb) == own))) return 1;
+    }
     return 0;
 }
 
 // ---- holds
-typedef enum { CB_NONE, CB_ULTRAHAND, CB_AUTOBUILD, CB_RECALL, CB_STEER, CB_KINDS } CbKind;
+typedef enum { CB_NONE, CB_ULTRAHAND, CB_AUTOBUILD, CB_RECALL, CB_STEER, CB_DETACH, CB_KINDS } CbKind;   // CB_DETACH: Ultrahand on a part of what another holds
 typedef struct { uint64_t key; double since, heard; int kind; } CbHold;   // since: shared clock, 0 not known; heard: local clock
 
 // A hold as said (kind CB_NONE: let go). While the same part stays held the way it was, its first time stays.
@@ -126,18 +133,23 @@ static inline void cb_hold_set(CbHold *h, int kind, uint64_t key, double since, 
     if (h->kind != kind || h->key != key || h->since == 0) h->since = since;
     h->kind = kind, h->key = key, h->heard = now;
 }
+static inline int cb_by_hand(int kind) { return kind == CB_ULTRAHAND || kind == CB_DETACH; }
 static inline int cb_hold_expire(CbHold *h, double now) {   // 1: it ended just now
     if (h->kind == CB_NONE || now - h->heard <= CB_HOLD_LOST_S) return 0;
     memset(h, 0, sizeof *h);
     return 1;
 }
-// Which of the players in the set (bit per id) took hold first. A time nobody knows counts as a tie with the first.
+// Which of the players in the set (bit per id) took hold first. A detaching hold comes after all others, a time nobody knows yet after
+// every known one (it becomes "now" when it is known, which is later too: the winner stays the same).
 static inline int cb_first(const CbHold h[CB_PLAYERS], uint32_t set) {
+    uint32_t firm = 0;
     double first = 0;
+    for (int i = 0; i < CB_PLAYERS; i++) if ((set >> i & 1) && h[i].kind != CB_DETACH) firm |= 1u << i;
+    if (firm) set = firm;
     for (int i = 0; i < CB_PLAYERS; i++)
         if ((set >> i & 1) && h[i].since > 0 && (first == 0 || h[i].since < first)) first = h[i].since;
     for (int i = 0; i < CB_PLAYERS; i++)
-        if ((set >> i & 1) && (h[i].since <= 0 || h[i].since <= first + CB_TIE_S)) return i;
+        if ((set >> i & 1) && (first == 0 || (h[i].since > 0 && h[i].since <= first + CB_TIE_S))) return i;
     return -1;
 }
 // joined: bit per player whose hold is on the same build as the part asked about (cb_holders, plus what only the game knows)
@@ -154,7 +166,7 @@ static inline CbGrab cb_may_grab(const CbHold h[CB_PLAYERS], uint32_t joined, in
     if (!joined) return CB_GRAB_YES;
     for (int i = 0; i < CB_PLAYERS; i++) if ((joined >> i & 1) && h[i].key == key) return CB_GRAB_NO;   // that very part is in a hand
     int w = cb_first(h, joined);
-    return h[w].kind == CB_ULTRAHAND ? CB_GRAB_DETACH : CB_GRAB_NO;
+    return cb_by_hand(h[w].kind) ? CB_GRAB_DETACH : CB_GRAB_NO;
 }
 typedef enum { CB_ROLE_NONE, CB_ROLE_MOVES, CB_ROLE_WAITS, CB_ROLE_LOSES } CbRole;
 // What player me's own hold is worth now: it moves the build; it waits on a part of another's (rule 4: no effect on the motion);
@@ -164,7 +176,7 @@ static inline CbRole cb_role(const CbHold h[CB_PLAYERS], uint32_t joined, int me
     joined |= 1u << me;
     int w = cb_first(h, joined);
     if (w == me) return CB_ROLE_MOVES;
-    if (h[me].kind != CB_ULTRAHAND || h[w].kind != CB_ULTRAHAND) return CB_ROLE_LOSES;
+    if (!cb_by_hand(h[me].kind) || !cb_by_hand(h[w].kind)) return CB_ROLE_LOSES;
     uint32_t same = 0;
     for (int i = 0; i < CB_PLAYERS; i++) if ((joined >> i & 1) && h[i].key == h[me].key) same |= 1u << i;
     return cb_first(h, same) == me ? CB_ROLE_WAITS : CB_ROLE_LOSES;
@@ -173,12 +185,14 @@ static inline CbRole cb_role(const CbHold h[CB_PLAYERS], uint32_t joined, int me
 static inline int cb_owner(const CbHold h[CB_PLAYERS], uint32_t joined, int last) { return joined ? cb_first(h, joined) : last; }
 
 // ---- whose pose lines to follow for one thing
-// cur: the player followed now (-1 none), silent: s since their last line, cur_held: they said they hold it, cur_since: since when.
-static inline int cb_follow(int cur, double silent, int cur_held, double cur_since, int id, int held, double since) {
+// cur: the player followed now (-1 none), silent: s since their last line, cur_held/held: they say they hold it; mover: the player
+// whose hold moves it by everybody's holds (cb_first), -1 nobody. One order for any number of senders: the mover, one who holds it,
+// the lower id.
+static inline int cb_follow(int cur, double silent, int cur_held, int id, int held, int mover) {
     if (cur < 0 || cur == id) return 1;
     if (silent > 0.25) return 1;             // they stopped: a handover
-    if (cur_held != held) return held;
-    if (held && cur_since > 0 && since > 0 && fabs(cur_since - since) > CB_TIE_S) return since < cur_since;
+    if (mover >= 0 && (id == mover || cur == mover)) return id == mover;
+    if (!cur_held != !held) return held != 0;
     return id < cur;
 }
 
@@ -193,15 +207,17 @@ static inline void cb_clock_answer(CbClock *c, int ref, double t0, double t1, do
 
 // ---- making the joints
 typedef enum { CB_PART_HERE, CB_PART_SCENERY, CB_PART_AWAY } CbPart;   // live; there but asleep (no actor); not loaded
-typedef struct { double next; int tries; } CbTry;
+typedef struct { double next; int tries, woken; } CbTry;
 typedef enum { CB_DO_WAIT, CB_DO_WAKE, CB_DO_MAKE } CbDo;
 static inline double cb_backoff(int tries) { return tries < 5 ? 0.25 * (1 << tries) : 8.0; }   // 0.25 0.5 1 2 4 8 8 ...
 // The next step for a bond that has no joint here. It is never given up: a part may load an hour later.
 static inline CbDo cb_make_step(CbTry *t, CbPart a, CbPart b, double now) {
-    if (a == CB_PART_AWAY || b == CB_PART_AWAY) { t->tries = 0; return CB_DO_WAIT; }   // looked up again next time, nothing asked
+    if (a == CB_PART_AWAY || b == CB_PART_AWAY) { memset(t, 0, sizeof *t); return CB_DO_WAIT; }   // looked up again next time, nothing asked
+    int here = a == CB_PART_HERE && b == CB_PART_HERE;
+    if (here && t->woken) memset(t, 0, sizeof *t);   // awake now: the wait was for that
     if (now < t->next) return CB_DO_WAIT;
-    t->next = now + cb_backoff(t->tries), t->tries++;
-    return a == CB_PART_HERE && b == CB_PART_HERE ? CB_DO_MAKE : CB_DO_WAKE;
+    t->next = now + cb_backoff(t->tries), t->tries++, t->woken = !here;
+    return here ? CB_DO_MAKE : CB_DO_WAKE;
 }
 // A joint went away here: did somebody break it, or did its parts only unload?
 // how: 1 the game's own shake-off or joint removal message; 0 only seen destroyed. leaving: a part is being deleted or is gone.
@@ -234,9 +250,10 @@ typedef struct { float v[3], w[3], ev[3], ew[3]; float fits; } CbDrive;
 static inline float cb_len(const float v[3]) { return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 static inline void cb_drive(const float p0[3], const float q0[4], const float p1[3], const float q1[4], const float cp[3], const float cq[4],
                             float dt, CbDrive *d) {
-    if (dt < 0.004f) dt = 0.004f;
+    if (!(dt >= 0.004f)) dt = 0.004f;
+    float pull = dt > CB_PULL_S ? dt : CB_PULL_S;   // a long frame closes it whole, never past it
     cb_turn(q0, q1, d->w), cb_turn(cq, q0, d->ew);
-    for (int k = 0; k < 3; k++) d->v[k] = (p1[k] - p0[k]) / dt, d->w[k] /= dt, d->ev[k] = (p0[k] - cp[k]) / CB_PULL_S, d->ew[k] /= CB_PULL_S;
+    for (int k = 0; k < 3; k++) d->v[k] = (p1[k] - p0[k]) / dt, d->w[k] /= dt, d->ev[k] = (p0[k] - cp[k]) / pull, d->ew[k] /= pull;
     float m = cb_len(d->ev), s = cb_len(d->ew);
     d->fits = 1;
     if (m > CB_PULL_MPS) d->fits = CB_PULL_MPS / m;
@@ -261,6 +278,39 @@ static inline int cb_frame_ok(const float t[12]) {   // a turn and a place withi
     float det = t[0] * (t[5] * t[10] - t[6] * t[9]) - t[1] * (t[4] * t[10] - t[6] * t[8]) + t[2] * (t[4] * t[9] - t[5] * t[8]);
     return det > 0;
 }
+// The fields of a line, each after exactly one space, whole and in range; at the first that is not, bad stays set.
+typedef struct { const char *s; int bad; } CbRead;
+static inline int cb_hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; }
+static inline uint64_t cb_read_num(CbRead *r, int base) {
+    uint64_t v = 0;
+    int n = 0, d;
+    if (r->bad || *r->s != ' ') { r->bad = 1; return 0; }
+    for (r->s++; (d = cb_hexval(*r->s)) >= 0 && d < base; r->s++, n++) {
+        if (v > (~0ull - (unsigned)d) / (unsigned)base) { r->bad = 1; return 0; }
+        v = v * (unsigned)base + (unsigned)d;
+    }
+    if (!n) r->bad = 1;
+    return v;
+}
+static inline int cb_read_int(CbRead *r, int below) {   // 0..below-1
+    uint64_t v = cb_read_num(r, 10);
+    if (v >= (uint64_t)below) { r->bad = 1; return 0; }
+    return (int)v;
+}
+static inline double cb_read_real(CbRead *r) {
+    if (r->bad || r->s[0] != ' ' || !(r->s[1] == '-' || (r->s[1] >= '0' && r->s[1] <= '9'))) { r->bad = 1; return 0; }
+    char *end;
+    double v = strtod(r->s + 1, &end);
+    if (end == r->s + 1 || !isfinite(v)) r->bad = 1;
+    r->s = end;
+    return v;
+}
+static inline int cb_read_end(const CbRead *r) { return !r->bad && (!*r->s || (*r->s == '\n' && !r->s[1])); }
+static inline CbRead cb_read(const char *s, const char *tag) {
+    size_t n = strlen(tag);
+    int ok = !strncmp(s, tag, n);
+    return (CbRead){ok ? s + n : s, !ok};
+}
 static inline int cb_id_ok(int id) { return id >= 0 && id < CB_PLAYERS; }
 static inline int cb_pair_ok(uint64_t ka, int ia, uint64_t kb, int ib) {
     return cb_key_ok(ka) && cb_key_ok(kb) && ka != kb && ia >= 0 && ia <= CB_BODY_MAX && ib >= 0 && ib <= CB_BODY_MAX;
@@ -272,53 +322,56 @@ static inline int cb_glue_line(char *out, size_t cap, const CbBond *b, int from)
                      t[9], t[10], t[11], (unsigned long long)b->ver, b->author, from, b->owner);
     return n > 0 && (size_t)n < cap ? n : 0;
 }
+static inline void cb_read_pair(CbRead *r, CbBond *b) {
+    b->ka = cb_read_num(r, 16), b->ia = cb_read_int(r, CB_BODY_MAX + 1), b->kb = cb_read_num(r, 16), b->ib = cb_read_int(r, CB_BODY_MAX + 1);
+}
 static inline int cb_glue_parse(const char *s, CbBond *b, int *from) {
-    unsigned long long ka, kb, ver;
-    float *t = b->t;
+    CbRead r = cb_read(s, "g +");
     memset(b, 0, sizeof *b);
-    int end = 0;
-    if (sscanf(s, "g + %llx %d %llx %d %f %f %f %f %f %f %f %f %f %f %f %f %llu %d %d %d%n", &ka, &b->ia, &kb, &b->ib, &t[0], &t[1], &t[2], &t[3],
-               &t[4], &t[5], &t[6], &t[7], &t[8], &t[9], &t[10], &t[11], &ver, &b->author, from, &b->owner, &end) != 20) return 0;
-    b->ka = ka, b->kb = kb, b->ver = ver, b->on = 1;
-    return (!s[end] || s[end] == '\n') && ver && ver < 1ull << 62 && cb_pair_ok(ka, b->ia, kb, b->ib) && cb_frame_ok(t) && cb_id_ok(b->author) &&
-           cb_id_ok(*from) && cb_id_ok(b->owner);
+    cb_read_pair(&r, b);
+    for (int i = 0; i < 12; i++) b->t[i] = (float)cb_read_real(&r);
+    b->ver = cb_read_num(&r, 10), b->author = cb_read_int(&r, CB_PLAYERS), *from = cb_read_int(&r, CB_PLAYERS), b->owner = cb_read_int(&r, CB_PLAYERS);
+    b->on = 1;
+    return cb_read_end(&r) && b->ver && b->ver < CB_VER_MAX && cb_pair_ok(b->ka, b->ia, b->kb, b->ib) && cb_frame_ok(b->t);
 }
 static inline int cb_unglue_line(char *out, size_t cap, const CbBond *b, int n, int from) {
     if (n < 1 || n > CB_UNGLUE_MAX) return 0;
-    size_t at = (size_t)snprintf(out, cap, "g - %d %d", from, n);
-    for (int i = 0; i < n && at < cap; i++)
-        at += (size_t)snprintf(out + at, cap - at, " %llx %d %llx %d %llu %d", (unsigned long long)b[i].ka, b[i].ia, (unsigned long long)b[i].kb,
-                               b[i].ib, (unsigned long long)b[i].ver, b[i].author);
-    if (at + 2 > cap) return 0;
+    int at = snprintf(out, cap, "g - %d %d", from, n);
+    for (int i = 0; i < n && at > 0 && (size_t)at < cap; i++) {
+        int m = snprintf(out + at, cap - (size_t)at, " %llx %d %llx %d %llu %d", (unsigned long long)b[i].ka, b[i].ia, (unsigned long long)b[i].kb,
+                         b[i].ib, (unsigned long long)b[i].ver, b[i].author);
+        at = m > 0 ? at + m : -1;
+    }
+    if (at <= 0 || (size_t)at + 2 > cap) return 0;
     out[at++] = '\n', out[at] = 0;
-    return (int)at;
+    return at;
 }
 static inline int cb_unglue_parse(const char *s, CbBond b[CB_UNGLUE_MAX], int *from) {   // how many bonds; 0: not a good line
-    int n = 0, at = 0;
-    if (sscanf(s, "g - %d %d%n", from, &n, &at) != 2 || !cb_id_ok(*from) || n < 1 || n > CB_UNGLUE_MAX) return 0;
+    CbRead r = cb_read(s, "g -");
+    *from = cb_read_int(&r, CB_PLAYERS);
+    int n = cb_read_int(&r, CB_UNGLUE_MAX + 1);
     for (int i = 0; i < n; i++) {
-        unsigned long long ka, kb, ver;
-        int used = 0;
         memset(&b[i], 0, sizeof b[i]);
-        if (sscanf(s + at, " %llx %d %llx %d %llu %d%n", &ka, &b[i].ia, &kb, &b[i].ib, &ver, &b[i].author, &used) != 6) return 0;
-        b[i].ka = ka, b[i].kb = kb, b[i].ver = ver, b[i].owner = *from, at += used;
-        if (!cb_pair_ok(ka, b[i].ia, kb, b[i].ib) || !ver || ver >= 1ull << 62 || !cb_id_ok(b[i].author)) return 0;
+        cb_read_pair(&r, &b[i]);
+        b[i].ver = cb_read_num(&r, 10), b[i].author = cb_read_int(&r, CB_PLAYERS), b[i].owner = *from;
+        if (r.bad || !cb_pair_ok(b[i].ka, b[i].ia, b[i].kb, b[i].ib) || !b[i].ver || b[i].ver > CB_VER_MAX) return 0;
     }
-    return !s[at] || s[at] == '\n' ? n : 0;
+    return cb_read_end(&r) ? n : 0;
 }
 static inline int cb_hold_line(char *out, size_t cap, int from, const CbHold *h) {
     int n = snprintf(out, cap, "g h %d %d %llx %.3f\n", from, h->kind, (unsigned long long)h->key, h->since);
     return n > 0 && (size_t)n < cap ? n : 0;
 }
 static inline int cb_hold_parse(const char *s, int *from, CbHold *h) {
-    unsigned long long key;
+    CbRead r = cb_read(s, "g h");
     memset(h, 0, sizeof *h);
-    if (sscanf(s, "g h %d %d %llx %lf", from, &h->kind, &key, &h->since) != 4 || !cb_id_ok(*from) || h->kind < 0 || h->kind >= CB_KINDS) return 0;
-    h->key = key;
-    return h->kind == CB_NONE || (cb_key_ok(key) && isfinite(h->since) && h->since >= 0);
+    *from = cb_read_int(&r, CB_PLAYERS), h->kind = cb_read_int(&r, CB_KINDS), h->key = cb_read_num(&r, 16), h->since = cb_read_real(&r);
+    return cb_read_end(&r) && (h->kind == CB_NONE || (cb_key_ok(h->key) && h->since >= 0));
 }
 static inline int cb_clock_parse(const char *s, int *from, int *to, double *t0, double *t1) {
-    return sscanf(s, "g c %d %d %lf %lf", from, to, t0, t1) == 4 && cb_id_ok(*from) && cb_id_ok(*to) && isfinite(*t0) && isfinite(*t1);
+    CbRead r = cb_read(s, "g c");
+    *from = cb_read_int(&r, CB_PLAYERS), *to = cb_read_int(&r, CB_PLAYERS), *t0 = cb_read_real(&r), *t1 = cb_read_real(&r);
+    return cb_read_end(&r) && *t0 >= 0 && *t1 >= 0;
 }
 // Who a "g" line says it is from, -1: not one of ours (the relay drops a line that names another player)
 static inline int cb_line_from(const char *s) {
