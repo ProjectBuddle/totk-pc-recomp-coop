@@ -9,7 +9,7 @@
 
 // ---- co-op menus (coop_pause.c): with TOTK_COOP set, menus don't pause the world
 // One player's slow motion and time stops (coop_time.c, coop_time.h)
-void coop_time_people(int others, int shared);   // coop.c, once a frame: how many others are here, and whether all of them are in this player's scene
+void coop_time_people(int others, int shared);   // coop.c, once a frame: how many others are here (-1: no session), and whether all of them are in this player's scene
 int coop_time_others(void);                      // any thread: that number
 int coop_time_on(void);                          // TOTK_COOP_WORLD_TIME is not 0
 void coop_pause_watch(void);                     // coop_pause.c, once a frame (game thread): a log line when a pause that stops the world begins or ends

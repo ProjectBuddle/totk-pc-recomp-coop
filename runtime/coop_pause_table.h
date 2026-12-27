@@ -96,9 +96,9 @@ static inline int pt_find(const PtTable *t, uint32_t d, const char *name, uint8_
     for (uint32_t i = 0; i < head >> 8; i++) {
         uint32_t e, at, v;
         if (!pt_u32(t->p, t->n, d + 4 + 8 * (size_t)i, &e) || !pt_u32(t->p, t->n, d + 8 + 8 * (size_t)i, &v) || (e & 0xffffff) >= t->nkeys ||
-            !pt_u32(t->p, t->n, t->keys + 4 + 4 * (size_t)(e & 0xffffff), &at) || t->keys + (size_t)at + len + 1 > t->n)
+            !pt_u32(t->p, t->n, t->keys + 4 + 4 * (size_t)(e & 0xffffff), &at) || t->keys + (size_t)at >= t->n)
             return 0;
-        if (memcmp(t->p + t->keys + at, name, len + 1)) continue;
+        if (t->n - t->keys - at < len + 1 || memcmp(t->p + t->keys + at, name, len + 1)) continue;
         *type = (uint8_t)(e >> 24);
         *val = d + 8 + 8 * (size_t)i;
         return 1;
@@ -122,15 +122,19 @@ static inline const char *pt_open(PtTable *t, uint8_t *p, size_t n) {
 // Sets IsPause to false in every one of these cells, all or nothing: NULL when that is done, else the first cell that stops it (nothing is
 // changed then), *why saying how. A dictionary two cells point at counts as a stop unless both are ours: BYML writers may store equal
 // nodes once (the game's own table does not; a mod's repacked one could), and clearing a menu's cell there would let the world run while
-// a level loads.
+// a level loads. A cell named twice is one cell.
 static inline const char *pt_clear(const PtTable *t, const char *const *cells, int count, const char **why) {
     uint32_t lh = 0, at[256];
-    if (count > 256 || !pt_u32(t->p, t->n, t->list, &lh)) return *why = "too many cells", count ? cells[0] : "";
+    size_t from[256];   // the cell's own entry in the list
+    if (count <= 0) return NULL;
+    if (count > 256) return *why = "is one of too many", cells[0];
+    if (!pt_u32(t->p, t->n, t->list, &lh) || (lh & 0xff) != 0xc1 || t->list + 4 + 8 * (size_t)(lh >> 8) > t->n) return *why = "is in a list that is cut short", cells[0];
     for (int i = 0; i < count; i++) {
         uint32_t val;
         uint8_t type;
         size_t v;
         if (!pt_find(t, t->list, cells[i], &type, &v) || type != 0xc1 || !pt_u32(t->p, t->n, v, &at[i])) return *why = "is not in the table", cells[i];
+        from[i] = v;
         if (!pt_find(t, at[i], "IsPause", &type, &v) || type != 0xd0 || !pt_u32(t->p, t->n, v, &val) || val != 1)
             return *why = "is not an explicit IsPause true (another game version?)", cells[i];
     }
@@ -140,7 +144,11 @@ static inline const char *pt_clear(const PtTable *t, const char *const *cells, i
             uint32_t to;
             uses += pt_u32(t->p, t->n, t->list + 8 + 8 * (size_t)k, &to) && to == at[i];
         }
-        for (int k = 0; k < count; k++) ours += at[k] == at[i];
+        for (int k = 0; k < count; k++) {
+            int again = 0;
+            for (int m = 0; m < k; m++) again |= from[m] == from[k];
+            ours += at[k] == at[i] && !again;
+        }
         if (uses > ours) return *why = "shares its values with a cell that stays paused", cells[i];
     }
     for (int i = 0; i < count; i++) {

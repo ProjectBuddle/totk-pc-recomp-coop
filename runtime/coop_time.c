@@ -12,6 +12,7 @@
 //       this frame off its time; then every rate eases towards its target (coop_time.h ct_ease).
 // The hook there runs on the game's frame thread. It takes no lock and allocates nothing; it writes a log line only when the rate leaves
 // or comes back to 1.
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -21,15 +22,15 @@
 #include "host.h"
 #include "platform/platform.h"
 
-static float g_would = 1;      // atomic: the world's rate as it would be without the others (Link's own state goes by it)
+static _Atomic float g_would = 1;   // the world's rate as it would be without the others (Link's own state goes by it)
 static int32_t g_act;          // atomic: with others here and the switch on, the world's rate is not that one
-static int32_t g_others, g_shared;   // atomics: the other players here; all of them are in this player's scene (coop.c, once a frame)
+static int32_t g_others = -1, g_shared;   // atomics: the other players here, -1 no session; all of them are in this player's scene (coop.c, once a frame)
 
 void coop_time_people(int others, int shared) {
     __atomic_store_n(&g_others, others, __ATOMIC_RELAXED);
     __atomic_store_n(&g_shared, shared, __ATOMIC_RELAXED);
 }
-int coop_time_others(void) { return __atomic_load_n(&g_others, __ATOMIC_RELAXED); }
+int coop_time_others(void) { int n = __atomic_load_n(&g_others, __ATOMIC_RELAXED); return n > 0 ? n : 0; }
 
 // TOTK_COOP_WORLD_TIME=0: every player's slow motion and time stops as the game has them (for comparisons). Read once.
 int coop_time_on(void) {
@@ -111,9 +112,10 @@ void coop_time_targets(uint64_t t, const CtCause *on, int n) {
         f32_to(t + 0xb4 + 8 * CT_DEATH, ct_target(on, n, CT_DEATH, others, shared, NULL));
     }
     // What the world's rate would be without that: where the two are the same it starts from the real one
-    float t_cur = f32_of(t + 0xb0), cur = act ? __atomic_load_n(&g_would, __ATOMIC_RELAXED) : t_cur;
-    __atomic_store_n(&g_would, ct_ease(cur, game, f32_of(t + 0x10)), __ATOMIC_RELAXED);
+    float t_cur = f32_of(t + 0xb0), cur = act ? atomic_load_explicit(&g_would, memory_order_relaxed) : t_cur;
+    atomic_store_explicit(&g_would, ct_ease(cur, game, f32_of(t + 0x10)), memory_order_relaxed);
     __atomic_store_n(&g_act, act, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_others, __ATOMIC_RELAXED) < 0) return;   // no session: single player's log says nothing of it
     log_rate(world < 1 ? world : f32_of(t + 0xb0) * f32_of(t + 0x130), act ? cause : game_cause, others);
     log_kept(game < world, game, game_cause, others);
 }
@@ -133,7 +135,7 @@ float coop_time_rate(void) {
     uint64_t t = 0;
     memcpy(&t, (const void *)(uintptr_t)0x7003ada848ull, 8);
     if (!t) return 1;
-    return (__atomic_load_n(&g_act, __ATOMIC_ACQUIRE) ? __atomic_load_n(&g_would, __ATOMIC_RELAXED) : f32_of(t + 0xb0)) * f32_of(t + 0x130);
+    return (__atomic_load_n(&g_act, __ATOMIC_ACQUIRE) ? atomic_load_explicit(&g_would, memory_order_relaxed) : f32_of(t + 0xb0)) * f32_of(t + 0x130);
 }
 
 // Link's slow fall behind a bow (or the scope) in mid-air. The game has it only because the whole physics step is slow then. Here his body

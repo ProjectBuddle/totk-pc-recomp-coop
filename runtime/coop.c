@@ -7509,7 +7509,7 @@ static void others_tick(void) {
         others = others_here(p2_wall());
         plat_mutex_unlock(&g_lock);
     }
-    coop_time_people(__builtin_popcount(others), others && coop_cutscene_all_in(others));
+    coop_time_people(g_role && RT_V143 ? __builtin_popcount(others) : -1, others && coop_cutscene_all_in(others));
 }
 static void coop_tick_body(Cpu *c) {
     others_tick();

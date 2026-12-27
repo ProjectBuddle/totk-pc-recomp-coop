@@ -1308,9 +1308,11 @@ static void time_each_cause(void) {
             CHECK(ct_target(&on, 1, CT_LINK, others, 0, NULL) == (hit ? kLinkRate[k] : 1));   // only the short stop of a hit is left on Link
             CHECK(ct_target(&on, 1, CT_CAMERA, others, 0, NULL) == on.rate[CT_CAMERA]);       // his own picture
             CHECK(ct_target(&on, 1, CT_CLOTH, others, 0, NULL) == on.rate[CT_CLOTH]);
+            CHECK(ct_target(&on, 1, CT_POUCH, others, 0, NULL) == on.rate[CT_POUCH]);
         }
         // everybody in one scene: an event's slow motion goes on, a player's own does not
         CHECK(ct_target(&on, 1, CT_WORLD, 2, 1, NULL) == (event ? kWorldRate[k] : 1));
+        CHECK(ct_target(&on, 1, CT_DEATH, 2, 1, NULL) == (event ? on.rate[CT_DEATH] : 1));
         CHECK(ct_target(&on, 1, CT_LINK, 2, 1, NULL) == (event || hit ? kLinkRate[k] : 1));
     }
     CHECK(ct_target(NULL, 0, CT_WORLD, 0, 0, NULL) == 1);
@@ -1446,6 +1448,45 @@ static void pause_cells_all_or_nothing(void) {
         }
 }
 
+// The same table with its keys at the very end, the shortest last, as another writer may lay it out: a longer name must be looked for past it
+static void pause_table_keys_last(void) {
+    static uint8_t p[32768], q[65536];
+    const char *bad, *why;
+    size_t n = pause_table(p, NULL, NULL, NULL), keys = 16;
+    uint32_t nk, off, root;
+    memcpy(&nk, p + keys, 4), memcpy(&root, p + 12, 4), nk >>= 8;
+    memcpy(q, p, n);
+    size_t to = n, str = 4 + 4 * ((size_t)nk + 1);
+    w32(q + 4, to), w32(q + to, 0xc2 | nk << 8);
+    for (int pass = 0; pass < 2; pass++)   // the short strings after the others
+        for (uint32_t i = 0; i < nk; i++) {
+            memcpy(&off, p + keys + 4 + 4 * (size_t)i, 4);
+            const char *s = (const char *)p + keys + off;
+            if ((strlen(s) < 24) != pass) continue;
+            w32(q + to + 4 + 4 * (size_t)i, str), strcpy((char *)q + to + str, s), str += strlen(s) + 1;
+        }
+    w32(q + to + 4 + 4 * (size_t)nk, str);
+    n = to + str;
+    int count = pause_clear(q, n, PT_MENUS | PT_WORLD, &bad, &why), off_now = 0;
+    CHECK(!bad && count == PT_CELLS);
+    for (int i = 0; i < PT_CELLS; i++) off_now += paused(q, n, kPtCells[i].cell) == 0;
+    CHECK(off_now == PT_CELLS && paused(q, n, kStay[0]) == 1);
+}
+// A cell named twice (TOTK_COOP_PAUSE_EXTRA) is one cell: it does not make up for another that shares its values
+static void pause_cells_named_twice(void) {
+    static uint8_t p[32768], was[sizeof p];
+    const char *c = kPtCells[0].cell, *twice[2] = {c, c}, *why;
+    PtTable t;
+    size_t n = pause_table(p, NULL, NULL, c);
+    memcpy(was, p, sizeof p);
+    CHECK(!pt_open(&t, p, n) && pt_clear(&t, twice, 2, &why) && strstr(why, "shares") && !memcmp(p, was, sizeof p));
+    n = pause_table(p, NULL, NULL, NULL);
+    CHECK(!pt_open(&t, p, n) && !pt_clear(&t, twice, 2, &why) && !paused(p, n, c));
+    w32(p + t.list, 0xffffffc1u);   // a list longer than the file
+    memcpy(was, p, sizeof p);
+    CHECK(pt_clear(&t, twice, 1, &why) && strstr(why, "cut short") && !memcmp(p, was, sizeof p));
+}
+
 static void pause_table_damaged(void) {   // cut short or overwritten: refused or cleared, never read outside
     static uint8_t p[32768], was[sizeof p];
     const char *bad, *why;
@@ -1478,6 +1519,7 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"build_lines", build_lines}, {"build_drive_holds_together", build_drive_holds_together},
     {"time_each_cause", time_each_cause}, {"time_two_causes", time_two_causes}, {"time_join_and_leave", time_join_and_leave},
     {"pause_cells_cleared", pause_cells_cleared}, {"pause_cells_all_or_nothing", pause_cells_all_or_nothing}, {"pause_table_damaged", pause_table_damaged},
+    {"pause_table_keys_last", pause_table_keys_last}, {"pause_cells_named_twice", pause_cells_named_twice},
     {"webm_frames", webm_frames}, {"webm_seeks", webm_seeks}, {"webm_cut_short", webm_cut_short}, {"webm_bad_sizes", webm_bad_sizes},
     {"pip_comes_and_goes", pip_comes_and_goes}, {"pip_grows", pip_grows}, {"pip_keeps_up", pip_keeps_up}, {"pip_small_picture", pip_small_picture},
     {"talk_text", talk_text}, {"talk_tags", talk_tags}, {"talk_lines", talk_lines}, {"talk_bad_lines", talk_bad_lines}, {"talk_when", talk_when},
