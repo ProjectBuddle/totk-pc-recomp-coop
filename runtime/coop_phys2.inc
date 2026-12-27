@@ -35,6 +35,7 @@ typedef struct {
     int started, mode_set, frames, snaps, turns, resting, sender, rest_written, wait_logged;
     double miss_since;   // TASK-088: since when no actor here (the fallback)
     int sheld;           // PROP-011: the sender's player holds it (Ultrahand/Recall) - its last line said so
+    int left;            // the sender left: nobody's, until another player's line takes it on (p2_players_left)
     double expect_until;   // a split or a bond says whose it is: until then (wall s) sender counts though the ring is empty
     double rest_since;     // the owner's is at rest since then (wall s), this copy still on its way there
     double sgrab_t;      // sender's grab timestamp (sender wall s) for simultaneous grab tie-break
@@ -547,7 +548,7 @@ static P2Follow *p2_follow_slot_locked(uint64_t ph) {
 // game thread picks up what they moved: p2_players_left). Under g_lock.
 static void p2_senders_gone_locked(uint32_t set) {
     for (int i = 0; i < COOP_PLAYERS; i++) if (set >> i & 1) g_p2_off_have[i] = 0;
-    for (int i = 0; i < g_np2f; i++) if (g_p2f[i].sender >= 0 && (set >> g_p2f[i].sender & 1)) g_p2f[i].n = g_p2f[i].head = 0, g_p2f[i].sheld = 0;
+    for (int i = 0; i < g_np2f; i++) if (g_p2f[i].sender >= 0 && (set >> g_p2f[i].sender & 1)) g_p2f[i].n = g_p2f[i].head = 0, g_p2f[i].sheld = 0, g_p2f[i].expect_until = 0, g_p2f[i].left = 1;
 }
 static void p2_awake(P2Follow *f) { f->resting = 0, f->rest_since = 0, f->rest_written = 0; }   // it is driven to its owner's pose again, at rest or not
 
@@ -601,7 +602,7 @@ static void p2_line(const char *line) {
         else memset(s->v, 0, 12), memset(s->w, 0, 12);
         f->head = (f->head + 1) % P2_RING;
         if (f->n < P2_RING) f->n++;
-        f->last_rx = now, f->sender = id, f->sheld = held, f->sgrab_t = grab_t;
+        f->last_rx = now, f->sender = id, f->sheld = held, f->sgrab_t = grab_t, f->left = 0;
     }
     plat_mutex_unlock(&g_lock);
 }
@@ -1123,7 +1124,7 @@ static void p2_expect_locked(uint64_t ph, int id, double wall) {
     int had = p2_following(ph);   // (not followed: it was this game's. It is waited for all the same, or its fall here would make it ours again)
     P2Follow *f = p2_follow_slot_locked(ph);
     if (!f || (had && f->sender == id)) return;
-    f->sender = id, f->n = f->head = 0, f->sheld = 0, f->sgrab_t = 0, f->last_rx = wall, f->expect_until = wall + CB_SPLIT_S;
+    f->sender = id, f->n = f->head = 0, f->sheld = 0, f->sgrab_t = 0, f->left = 0, f->last_rx = wall, f->expect_until = wall + CB_SPLIT_S;
     p2_awake(f);
 }
 static uint64_t p2_actor_of(uint64_t ph, double wall, uint64_t *rec_out) {
@@ -1273,7 +1274,7 @@ static int p2_may_end_locked(uint64_t ph, uint64_t build, int id, double wall) {
     for (int j = 0; j < g_np2f; j++) {
         const P2Follow *f = &g_p2f[j];
         if (f->ph != ph) continue;
-        if (f->sender == id || f->sender < 0 || !(g_hold_left >> f->sender & 1))   // (else its player left just now: nobody's, p2_players_left)
+        if (f->sender == id || !f->left)   // (else its player left just now: nobody's, p2_players_left)
             cur = f->sender, silent = wall < f->expect_until ? 0 : wall - f->last_rx;   // (just given to sender, who may not have said a word yet)
         break;
     }
@@ -1403,11 +1404,9 @@ static void p2_players_left(Cpu *c, double wall) {
     uint64_t keys[P2_MAX], acts[P2_MAX];
     int n = 0;
     plat_mutex_lock(&g_lock);
-    uint32_t left = g_hold_left;
-    g_hold_left = 0;
-    for (int i = 0; left && i < g_np2f; i++) {
+    for (int i = 0; i < g_np2f; i++) {
         P2Follow *f = &g_p2f[i];
-        if (f->sender < 0 || !(left >> f->sender & 1)) continue;
+        if (!f->left) continue;
         if (f->a && !f->resting && wall - f->last_rx < 5 && hold_mover(f->ph, wall) < 0) keys[n] = f->ph, acts[n++] = f->a;
         g_p2f[i--] = g_p2f[--g_np2f];   // a copy of nobody's: free here, at rest or not
     }

@@ -14,14 +14,13 @@
 //    frame at main+0x1d548a8, works out the forces from the hold's target; it returns early by itself when the held body is gone).
 #define UH_POST_MSG 0x7002b76c34ull       // (from transceiver = actor+0x378, &{u32 to = [actor+0x380], u32 type, u8 flag}, payload): queues it
 #define UH_MSG_DROP 0x20510006u           // held object -> its player: let go
-static CbTable g_cb;                      // every bond anybody said; the game thread writes, under g_lock, labels made; others read under g_lock
+static CbTable g_cb;                      // every bond anybody said; written under g_lock, labels made: by the game thread, the owners also by a network thread (a hold that ended, a new session); others read under g_lock
 static CbHold g_holds[CB_PLAYERS];        // under g_lock
 static CbClock g_hold_clock;              // under g_lock
 static double g_hold_seen[COOP_PLAYERS];  // wall s of the last "g" line that proves a player is there (g_lock)
 static uint64_t g_hold_build[COOP_PLAYERS];   // the game's own build (actor_build) of what each player holds, this one too, as the last scan found it here (g_lock)
 static int g_hold_say, g_hold_ask;        // say our own hold / ask for the shared clock again at once (g_lock)
 static int g_hold_joined, g_uh_waits, g_uh_refused;   // atomic:   // somebody new; our Ultrahand waits on a part of another's build; grabs refused
-static uint32_t g_hold_left;              // players gone (bit per id), for the game thread (g_lock)
 _Static_assert((int)COOP_PLAYERS <= (int)CB_PLAYERS, "coop_build.h has room for every player");
 
 static struct { uint64_t rb; float p[3]; double at; } g_uh_grip;   // the held body and the gripped point in it (g_lock; coop_uh_pull)
@@ -82,8 +81,9 @@ static int hold_mover(uint64_t key, double wall) { return hold_mover_in(key, 0, 
 static int hold_others(uint64_t key) {   // the player whose hold moves key's build when that is not this game's, else -1
     plat_mutex_lock(&g_lock);
     int w = hold_mover(key, p2_wall());
+    if (w == my_id()) w = -1;
     plat_mutex_unlock(&g_lock);
-    return w == my_id() ? -1 : w;
+    return w;
 }
 // A hold on key ended: its player simulates the build until somebody else takes it. Under g_lock.
 static void hold_keeps_locked(uint64_t key, int id) {
@@ -96,9 +96,8 @@ static void hold_keeps_locked(uint64_t key, int id) {
 static void hold_reset(int id) {
     plat_mutex_lock(&g_session_gate);
     plat_mutex_lock(&g_lock);
-    g_hold_left |= ~(1u << my_id());   // what they moved falls and rests here (p2_players_left)
     memset(g_holds, 0, sizeof g_holds), memset(g_hold_seen, 0, sizeof g_hold_seen), memset(g_hold_build, 0, sizeof g_hold_build);
-    memset(&g_hold_clock, 0, sizeof g_hold_clock), g_hold_asked.to = -1, p2_senders_gone_locked(~0u);
+    memset(&g_hold_clock, 0, sizeof g_hold_clock), g_hold_asked.to = -1, p2_senders_gone_locked(~0u);   // (what they moved falls and rests here)
     __atomic_store_n(&g_uh_waits, 0, __ATOMIC_RELEASE);
     g_np2_out = 0, g_np2_ends = 0, g_nglue_in = 0, g_session++;   // (what was said under the ids of the session before is nobody's word now)
     if (id >= 0) {
@@ -120,7 +119,7 @@ static void hold_line(const char *line) {
         plat_mutex_lock(&g_lock);
         int kind = g_holds[from].kind;
         memset(&g_holds[from], 0, sizeof g_holds[from]);
-        g_hold_seen[from] = 0, g_hold_build[from] = 0, g_hold_left |= 1u << from;
+        g_hold_seen[from] = 0, g_hold_build[from] = 0;
         p2_senders_gone_locked(1u << from);   // (the next player with this id has another clock)
         plat_mutex_unlock(&g_lock);
         rt_log("coop: hold: player %d left%s", from, kind ? ": what they held is free" : "");

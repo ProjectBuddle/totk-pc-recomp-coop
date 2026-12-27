@@ -47,6 +47,7 @@ typedef struct {
     double heard_at, apart_since;   // when anybody said the bond last; since when its parts lie apart here
     int gone_how, said;      // said: bit per cause of not being made, logged once each
     int built;               // the physics world has built the joint (it was seen so)
+    int owner;               // whose the bond was at the last look (glue_again_tick)
 } GlueHere;
 static GlueHere g_here[CB_BONDS];
 static GlueHere g_orphans[32];   // joints here that no bond of the table stands for any more: taken out as soon as they are built
@@ -828,6 +829,13 @@ static void glue_again_tick(Cpu *c, double wall) {
     if (room > CB_AGAIN_PER_S) room = CB_AGAIN_PER_S;
     plat_mutex_lock(&g_lock);
     for (int i = 0; i < COOP_PLAYERS; i++) others |= i != my_id() && g_hold_seen[i] > 0 && wall - g_hold_seen[i] < 15;
+    for (int i = 0; i < g_cb.n; i++) {   // it changed hands (a hold on it ended): the new owner has a whole round's time to say it, then the others
+        GlueHere *h = &g_here[i];
+        if (g_cb.b[i].owner == h->owner) continue;
+        h->owner = g_cb.b[i].owner;
+        double at = h->owner == my_id() ? wall + CB_AGAIN_S : glue_say_after(wall);
+        if (h->owner == my_id() ? h->say_at > at : h->say_at < at) h->say_at = at;
+    }
     plat_mutex_unlock(&g_lock);
     if (others && !g_glue_others) joined = 1;
     g_glue_others = others;
@@ -853,8 +861,11 @@ static void glue_again_tick(Cpu *c, double wall) {
         if (!cb_again_due(&h->say_at, wall, 0)) continue;
         int by = hold_others(b->ka);
         if (by >= 0) continue;   // in a hand: that player's game has all of it
-        if (b->owner != my_id()) {
-            int was = b->owner;
+        plat_mutex_lock(&g_lock);
+        int was = b->owner;
+        plat_mutex_unlock(&g_lock);
+        if (was != my_id()) {
+            if (was != h->owner) continue;   // let go just now: seen above next time
             uint64_t a = glue_actor(b->ka, wall, NULL), bb = glue_actor(b->kb, wall, NULL);
             if (!a || !bb) continue;
             plat_mutex_lock(&g_lock);
