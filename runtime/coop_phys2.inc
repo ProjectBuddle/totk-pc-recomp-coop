@@ -1218,7 +1218,7 @@ static void p2_died(uint64_t actor, int reason) {
     for (int i = 0; !copy && !p2_is_mine_locked(ph) && i < g_cb.n; i++) copy = g_cb.b[i].on && (g_cb.b[i].ka == ph || g_cb.b[i].kb == ph) && g_cb.b[i].owner != my_id();
     glue_part_died(ph, copy);   // (the glue is shared without this sync too)
     if (!p2_enabled()) { plat_mutex_unlock(&g_lock); return; }
-    if (copy && !p2_following(ph) && p2_dead_find(ph) < 0) p2_dead_add(ph, 1, p2_wall());   // (a follow ends in p2_deaths_tick, which notes it)
+    if (copy && !p2_following(ph) && p2_dead_find(ph) < 0) p2_dead_add(ph, 0, p2_wall());   // its owner's may live on, its lines on their way (a follow ends in p2_deaths_tick, which notes it)
     if ((p2_following(ph) || p2_is_mine_locked(ph)) && g_np2_died < P2_DIED_Q)
         g_p2_died[g_np2_died].ph = ph, g_p2_died[g_np2_died].reason = reason, g_p2_died[g_np2_died++].id = my_id();
     char nm[48] = "";   // a placed weapon into the pouch: nobody moved it before, but another player may yet move theirs (p2_taken)
@@ -1261,6 +1261,10 @@ static int p2_follow_end(uint64_t ph) {
     }
     return 1;
 }
+// The death state in the Life component: bits 1..3 of the word at +0x20, 0 = alive. The death request goes on only from 0, which it swaps
+// for 1 (main+0x1b4b92c: ldr w8, [x21 = life + 0x20]; tst w8, #0xe; b.ne; orr #2; ldxr/stxr), and else returns 0 (0x1b4b9bc..0x1b4b7b8).
+#define LIFE_DEATH_STATE_AT 0x20
+#define LIFE_DEATH_STATE 0xeu
 static void p2_deaths_tick(Cpu *c, double wall) {
     P2Died died[P2_DIED_Q], ends[P2_DIED_Q];
     plat_mutex_lock(&g_lock);
@@ -1320,13 +1324,16 @@ static void p2_deaths_tick(Cpu *c, double wall) {
                 p2_dead_add(ph, 1, wall);   // the late lines of the old life are dropped until it is made again here
                 plat_mutex_unlock(&g_lock);
                 uint64_t ok = rt_call(c, DEATH_REQUEST, 4, life, (uint64_t)r, (uint64_t)0, (uint64_t)0);
-                if (!(ok & 1)) {   // it lives on here
+                // 0 also for one that was dying already (nothing is accepted twice): that one stays noted as dead
+                uint32_t ds = 0;
+                int dying = !(ok & 1) && rd(life + LIFE_DEATH_STATE_AT, &ds, 4) && (ds & LIFE_DEATH_STATE);
+                if (!(ok & 1) && !dying) {   // it lives on here
                     plat_mutex_lock(&g_lock);
                     int again = p2_dead_find(ph);
                     if (again >= 0) p2_dead_drop(again);
                     plat_mutex_unlock(&g_lock);
                 }
-                what = ok & 1 ? "the same death here" : "the same death asked here, the game refused it";
+                what = ok & 1 ? "the same death here" : dying ? "its twin here is dying already" : "the same death asked here, the game refused it";
             } else what = a ? "its twin here is not running: left to this game" : "no twin loaded here";
         } else if (death_is_break(r)) what = "a break: left to the breaks lines";
         rt_log("coop: p2: placement %016llx died in player %d's game (reason %d)%s: %s", (unsigned long long)ph, ends[i].id, r,
