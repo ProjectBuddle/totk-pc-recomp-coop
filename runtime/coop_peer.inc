@@ -795,6 +795,47 @@ static void peer_world_players(uint64_t model) {
     }
 }
 
+// The right hand of each remote player's figure in the world, for the Ultrahand beam: read right after its world matrices are made (job
+// threads; one writer per figure). The matrices: main+0x28408a0 (nn::g3d's skeleton calc) reads locals at [skel+0x18] (0x60 a bone) and
+// writes worlds at [skel+0x20], 0x40 a bone: three axis columns and the translation at +0x30, the parent's already multiplied in.
+static struct { uint32_t seq; float at[3]; uint64_t ms; } g_pa_hand[PEER_N];
+void coop_peer_world_done(uint64_t model) {
+    static int bone_i = -1, wrist_i = -1;
+    for (int k = 0; k < PEER_N; k++) {
+        if (!model || __atomic_load_n(&g_pa_m[k], __ATOMIC_ACQUIRE) != model) continue;
+        if (wrist_i < 0)
+            for (int i = 0; i < 127; i++) {   // the knuckle in the middle of the palm; the wrist when the character has none
+                if (!strcmp(kLinkBones[i], "Finger_C_1_R")) bone_i = i;
+                if (!strcmp(kLinkBones[i], "Wrist_R")) wrist_i = i;
+            }
+        if (bone_i < 0 || wrist_i < 0) return;
+        int j = g_pa[k].map[bone_i] > 0 ? g_pa[k].map[bone_i] : g_pa[k].map[wrist_i];
+        uint64_t a = 0, sk = 0, res = 0, worlds = 0;
+        uint16_t nb = 0;
+        float at[3];
+        if (!pose_locals(model, &a) || !rd64(a + 0x110, &sk) || !rd64(sk, &res) || !rd(res + 0x38, &nb, 2) || j < 1 || j >= nb ||
+            !rd64(sk + 0x20, &worlds) || !plausible(worlds) || !rd(worlds + (uint64_t)j * 0x40 + 0x30, at, 12) || !isfinite(at[0] + at[1] + at[2])) return;
+        __atomic_fetch_add(&g_pa_hand[k].seq, 1, __ATOMIC_ACQ_REL);
+        for (int i = 0; i < 3; i++) __atomic_store(&g_pa_hand[k].at[i], &at[i], __ATOMIC_RELAXED);
+        __atomic_store_n(&g_pa_hand[k].ms, plat_now_ms(), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_pa_hand[k].seq, 1, __ATOMIC_ACQ_REL);
+        return;
+    }
+}
+int coop_peer_hand(int id, float at[3]) {   // any thread; 0: no figure of theirs drawn lately
+    for (int k = 0; k < PEER_N; k++) {
+        if (peer_id(k) != id) continue;
+        for (int tries = 0; tries < 4; tries++) {
+            uint32_t s0 = __atomic_load_n(&g_pa_hand[k].seq, __ATOMIC_ACQUIRE);
+            for (int i = 0; i < 3; i++) __atomic_load(&g_pa_hand[k].at[i], &at[i], __ATOMIC_RELAXED);
+            uint64_t ms = __atomic_load_n(&g_pa_hand[k].ms, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (!(s0 & 1) && s0 == __atomic_load_n(&g_pa_hand[k].seq, __ATOMIC_RELAXED)) return ms && plat_now_ms() - ms < 500;
+        }
+    }
+    return 0;
+}
+
 // coop_player.c: Link's battery as last shown (amount, capacity in energy units); 0 none (no battery, or not shown for 2 s).
 int coop_battery_own(float out[2]) {
     CoopBatteryState st;

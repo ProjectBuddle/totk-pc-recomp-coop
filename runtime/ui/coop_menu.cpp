@@ -21,20 +21,8 @@ extern "C" {
 // host.h does not compile as C++; forward declarations for co-op overlay data
 int gfx_world_to_screen(const float world[3], float out[2], float *dist);
 int gfx_occlusion(const float (*pts)[3], int n, float *visible);
-int coop_p2_pose_get(uint64_t key, float p[3], float q[4], float v[3]);
-typedef struct {
-    float amount, capacity, extra, inf_timer;
-    uint32_t flags;
-} CoopBatteryStateUi;
-typedef struct {
-    uint32_t dye[3];
-    uint32_t parasail_pattern;
-    uint64_t uh_key;
-    uint64_t carrier_key;
-    CoopBatteryStateUi batt;
-    float feet[3];
-} CoopPeerExtUi;
-int coop_player_ext(int k, CoopPeerExtUi *out);
+int coop_uh_grip_of(int id, float at[3]);
+int coop_peer_hand(int id, float at[3]);
 typedef struct {
     int active, votes, participants, local_voted, skip_policy, is_ref, remote_active, remote_pid;
     char flow[64];
@@ -191,26 +179,97 @@ static void coop_talk_draw(uint32_t width, uint32_t height, float scale, const C
     }
 }
 
-// Draw glowing green Ultrahand tether beam & target highlight for remote players holding objects/builds.
-static void coop_ultrahand_draw(uint32_t width, uint32_t height, float scale, const CoopTag *tags, int n) {
-    if (!cfg_bool("TOTK_COOP_ULTRAHAND_BEAM")) return;
+static CoopTag tags[COOP_PLAYERS];   // this frame's (coop_menu_overlay_begin)
+static int ntags;
+
+// ---- Ultrahand beams: from another player's hand to the point they grip, as long as they hold it (coop_hold.inc). Where the scene is in
+// front of it the beam is not drawn: its points are tested in the one gfx_occlusion call of the frame.
+enum { BEAM_TESTS = 6, BEAM_SEGS = 28 };
+typedef struct { float from[3], to[3], shown, vis[BEAM_TESTS]; int live; } Beam;
+static Beam beams[COOP_PLAYERS];
+static int nbeams;   // the ones drawn this frame
+
+static void beam_point(const Beam *b, float t, float out[3]) {   // a shallow arch, highest in the middle
+    float d[3] = {b->to[0] - b->from[0], b->to[1] - b->from[1], b->to[2] - b->from[2]};
+    float len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), lift = ImMin(len * 0.08f, 0.8f) * 4 * t * (1 - t);
+    for (int i = 0; i < 3; i++) out[i] = b->from[i] + d[i] * t;
+    out[1] += lift;
+}
+// The tested places: not at the hand and not at the gripped point, which lie in the figure and in the object themselves.
+static float beam_test_at(int i) { return 0.12f + 0.68f * i / (BEAM_TESTS - 1); }
+static float beam_seen(const Beam *b, float t) {
+    float x = (t - 0.12f) / 0.68f * (BEAM_TESTS - 1);
+    x = ImClamp(x, 0.0f, (float)(BEAM_TESTS - 1));
+    int i = ImMin((int)x, BEAM_TESTS - 2);
+    return b->vis[i] + (b->vis[i + 1] - b->vis[i]) * (x - i);
+}
+static void beams_begin(void) {
+    int on = cfg_bool("TOTK_COOP_ULTRAHAND_BEAM");
+    float dt = ImGui::GetIO().DeltaTime;
+    nbeams = 0;
+    for (int id = 0; id < COOP_PLAYERS; id++) {
+        Beam *b = &beams[id];
+        CoopTag *tag = NULL;
+        float at[3];
+        for (int i = 0; i < ntags; i++) if (tags[i].id == id) tag = &tags[i];
+        b->live = on && coop_uh_grip_of(id, at);
+        if (b->live) {
+            float hand[3];
+            int have = coop_peer_hand(id, hand);
+            if (!have && tag) hand[0] = tag->feet[0], hand[1] = tag->feet[1] + 1.35f, hand[2] = tag->feet[2], have = 1;   // no figure of theirs here
+            float d2 = 0;
+            for (int i = 0; have && i < 3; i++) d2 += (hand[i] - at[i]) * (hand[i] - at[i]);
+            b->live = have && d2 < 60 * 60;   // farther than any hold reaches: one of the two is not where it belongs yet
+            if (b->live) {
+                if (b->shown <= 0) for (int i = 0; i < BEAM_TESTS; i++) b->vis[i] = 0;   // nothing is known yet: it fades in where it is seen
+                memcpy(b->from, hand, sizeof hand), memcpy(b->to, at, sizeof at);
+            }
+        }
+        b->shown = ImClamp(b->shown + (b->live ? dt : -dt) / 0.12f, 0.0f, 1.0f);
+        if (b->shown > 0) nbeams++;
+    }
+}
+static int beams_points(float (*pts)[3]) {
+    int n = 0;
+    for (int id = 0; id < COOP_PLAYERS; id++)
+        for (int i = 0; beams[id].shown > 0 && i < BEAM_TESTS; i++) beam_point(&beams[id], beam_test_at(i), pts[n++]);
+    return n;
+}
+static void beams_tested(const float *vis) {   // softly: a leaf in front does not make it flicker. -1, not known this frame: as before
+    float k = ImMin(1.0f, ImGui::GetIO().DeltaTime / 0.08f);
+    int n = 0;
+    for (int id = 0; id < COOP_PLAYERS; id++)
+        for (int i = 0; beams[id].shown > 0 && i < BEAM_TESTS; i++, n++)
+            if (vis[n] >= 0) beams[id].vis[i] += ((vis[n] > 0 ? 1.0f : 0.0f) - beams[id].vis[i]) * k;
+}
+static void beams_draw(uint32_t width, uint32_t height, float scale) {
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
-    float W = (float)width, H = (float)height;
-    for (int i = 0; i < n; i++) {
-        CoopPeerExtUi ext;
-        if (!coop_player_ext(tags[i].id, &ext) || !ext.uh_key) continue;
-        float obj_p[3], obj_q[4];
-        if (!coop_p2_pose_get(ext.uh_key, obj_p, obj_q, NULL)) continue;
-        float hand[3] = {tags[i].feet[0], tags[i].feet[1] + 1.35f, tags[i].feet[2]};
-        float s0[2], s1[2];
-        if (!gfx_world_to_screen(hand, s0, NULL) || !gfx_world_to_screen(obj_p, s1, NULL)) continue;
-        ImVec2 p0(s0[0] * W, s0[1] * H), p1(s1[0] * W, s1[1] * H);
-        // Layered green Ultrahand glow beam + anchor ring on grabbed build
-        dl->AddLine(p0, p1, IM_COL32(60, 255, 140, 75), 9.0f * scale);
-        dl->AddLine(p0, p1, IM_COL32(130, 255, 175, 195), 3.0f * scale);
-        dl->AddCircleFilled(p0, 5.5f * scale, IM_COL32(120, 255, 170, 210), 12);
-        dl->AddCircle(p1, 14.0f * scale, IM_COL32(80, 255, 145, 200), 20, 2.5f * scale);
-        dl->AddCircleFilled(p1, 5.0f * scale, IM_COL32(160, 255, 195, 220), 12);
+    float W = (float)width, H = (float)height, time = (float)ImGui::GetTime();
+    for (int id = 0; id < COOP_PLAYERS; id++) {
+        const Beam *b = &beams[id];
+        if (b->shown <= 0) continue;
+        ImVec2 was;
+        int had = 0;
+        for (int i = 0; i <= BEAM_SEGS; i++) {
+            float t = (float)i / BEAM_SEGS, p[3], sc[2], dist = 0;
+            beam_point(b, t, p);
+            if (!gfx_world_to_screen(p, sc, &dist)) { had = 0; continue; }
+            ImVec2 now(sc[0] * W, sc[1] * H);
+            float a = b->shown * beam_seen(b, t), near = ImClamp(9.0f / ImMax(dist, 1.0f), 0.25f, 1.6f) * scale;
+            float run = 0.75f + 0.25f * sinf(t * 14 - time * 9);   // light running from the hand to the object
+            if (had && a > 0.02f) {
+                dl->AddLine(was, now, IM_COL32(60, 255, 140, (int)(70 * a)), 11 * near);
+                dl->AddLine(was, now, IM_COL32(130, 255, 175, (int)(205 * a * run)), 3.2f * near);
+            }
+            was = now, had = 1;
+            if (i == 0 && a > 0.02f) dl->AddCircleFilled(now, 5 * near, IM_COL32(120, 255, 170, (int)(200 * a)), 12);
+            if (i == BEAM_SEGS && a > 0.02f) {   // the gripped point
+                float beat = 1 + 0.08f * sinf(time * 5);
+                dl->AddCircleFilled(now, 20 * near * beat, IM_COL32(80, 255, 145, (int)(45 * a)), 24);
+                dl->AddCircle(now, 15 * near * beat, IM_COL32(80, 255, 145, (int)(210 * a)), 24, 2.5f * near);
+                dl->AddCircleFilled(now, 5 * near, IM_COL32(170, 255, 200, (int)(230 * a)), 12);
+            }
+        }
     }
 }
 
@@ -348,8 +407,6 @@ static void coop_countdown_draw(uint32_t width, uint32_t height, float scale, in
 }
 
 // The overlay's frame (ui/menu.cpp menu_overlay_frame, on the present path): the tags, cutscene HUD and respawn fade.
-static CoopTag tags[COOP_PLAYERS];
-static int ntags;
 static float fade;
 static CoopCutsceneHudUi cs_hud;
 static int has_cs_hud;
@@ -361,6 +418,7 @@ static int has_pip;
 
 extern "C" int coop_menu_overlay_begin(void) {
     ntags = coop_player_tags(tags, COOP_PLAYERS);
+    beams_begin();
     fade = coop_fade();
     has_cs_hud = coop_cutscene_hud_state(&cs_hud);
     close_left = coop_menu_countdown(&close_total);
@@ -370,16 +428,19 @@ extern "C" int coop_menu_overlay_begin(void) {
     // Freed some seconds after the last use: more presents than can still be under way
     pip_idle = has_pip ? 0 : pip_idle + 1;
     if (pip_idle == 240 && pip_tex) coop_menu_overlay_down();
-    return ntags || ntalks || has_pip || has_cs_hud || close_left >= 0 || !(fade <= 0);
+    return ntags || ntalks || nbeams || has_pip || has_cs_hud || close_left >= 0 || !(fade <= 0);
 }
 
 extern "C" void coop_menu_overlay_draw(uint32_t width, uint32_t height, float scale, const char **shot) {
-    float vis[2 * COOP_PLAYERS];
-    if (ntags || ntalks) {   // the depth test keeps one list of points a frame: the tags', then the talkers'
-        float pts[2 * COOP_PLAYERS][3];
+    float vis[COOP_PLAYERS * (2 + BEAM_TESTS)];
+    if (ntags || ntalks || nbeams) {   // the depth test keeps one list of points a frame: the tags', the talkers', then the beams'
+        float pts[COOP_PLAYERS * (2 + BEAM_TESTS)][3];
         for (int i = 0; i < ntags; i++) pts[i][0] = tags[i].feet[0], pts[i][1] = tags[i].feet[1] + 1.6f, pts[i][2] = tags[i].feet[2];
         for (int i = 0; i < ntalks; i++) pts[ntags + i][0] = talks[i].at[0], pts[ntags + i][1] = talks[i].at[1] + 1.4f, pts[ntags + i][2] = talks[i].at[2];
-        gfx_occlusion(pts, ntags + ntalks, vis);
+        int n = ntags + ntalks, all = n + beams_points(pts + n);
+        for (int i = 0; i < all; i++) vis[i] = -1;
+        gfx_occlusion(pts, all, vis);
+        beams_tested(vis + n);
     }
     for (int near = 0, done = 0; near < ntalks; near++) {   // the farthest first
         int best = -1;
@@ -388,8 +449,8 @@ extern "C" void coop_menu_overlay_draw(uint32_t width, uint32_t height, float sc
         done |= 1 << best;
         coop_talk_draw(width, height, scale, &talks[best], vis[ntags + best]);
     }
+    if (nbeams) beams_draw(width, height, scale);
     if (ntags) {
-        coop_ultrahand_draw(width, height, scale, tags, ntags);
         coop_tags_draw(width, height, scale, tags, ntags, vis);
         // test switch TOTK_COOP_SHOT=<dir>: the window's picture with the tags, every 600 frames they show
         static int shown;

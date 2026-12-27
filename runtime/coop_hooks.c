@@ -180,7 +180,8 @@ void coop_dev_switched(uint64_t actor, int on, int now, uint8_t m40, uint8_t m9c
 void coop_glue_frames(uint64_t rba, uint64_t rbb, uint64_t frame_a, uint64_t frame_b);
 void coop_glue_unbond(uint64_t joint, int destroy, int how);
 int coop_uh_grab_refused(uint64_t actor);   // coop_hold.inc
-int coop_uh_waits(void);
+int coop_uh_pull(uint64_t hold);
+void coop_peer_world_done(uint64_t model);   // coop_peer.inc
 void coop_glue_destroyed(uint64_t obj);
 int coop_dev_free(uint64_t actor);   // coop_devices2.inc: 1 = a device another player switched on: it runs free here   // coop_glue.inc: PROP-011, 0xa14340's object (acted on only if it is a known glue joint)   // coop_glue.inc: PROP-011, a joint about to be removed   // coop_glue.inc: PROP-011, the finalise's two bodies and B in A   // coop_spawn.inc: TASK-088, an actor made (its creator noted)   // coop.c: TASK-057, an actor's death accepted (our thrown item: its burst)   // coop.c: TASK-057, a seed's light about to be placed          // coop.c: TASK-057, 1 = refuse (another player's item: claimed instead)                  // coop.c: TASK-045, a copy's beam the owner doesn't show
 void coop_pose_override(uint64_t actor, uint64_t m34);
@@ -301,9 +302,11 @@ static void host_world_calc(Cpu *c) {
 // 0x24cc30 <- 0x245030 <- 0xae2f60), not at 0x43642c (never reached for the copy or Link).
 static void host_world_calc2(Cpu *c) {
     game_player_pose_capture(c->x[0]);   // TASK-179
-    coop_peer_world_calc(c->x[0]);
+    uint64_t model = c->x[0];
+    coop_peer_world_calc(model);
     c->pc = GUEST_WORLD_CALC2;
     rt_dispatch(c);
+    coop_peer_world_done(model);
 }
 
 void coop_weapon_thrown(Cpu *c, uint64_t comp);   // coop.c (PROP-010): offer it to the others when Link threw it
@@ -416,7 +419,7 @@ static void host_uh_grab(Cpu *c) {
 // Left out while the hold only waits for its part to come off another player's build (coop_hold.inc): 0x1cf7430 returns early in the same
 // place, having done nothing, when the held body cannot be found (its first cbz x0), and the caller reads nothing from it.
 static void host_uh_pull(Cpu *c) {
-    if (coop_uh_waits()) return;
+    if (coop_uh_pull(c->x[0])) return;
     c->pc = GUEST_UH_PULL;
     rt_dispatch(c);
 }

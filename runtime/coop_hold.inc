@@ -22,6 +22,9 @@ static volatile int g_hold_joined, g_uh_waits, g_uh_refused;   // somebody new; 
 static uint32_t g_hold_left;              // players gone (bit per id), for the game thread (g_lock)
 _Static_assert((int)COOP_PLAYERS <= (int)CB_PLAYERS, "coop_build.h has room for every player");
 
+static struct { uint64_t rb; float p[3]; double at; } g_uh_grip;   // the held body and the gripped point in it (g_lock; coop_uh_pull)
+
+static uint64_t p2_rb(uint64_t a);
 static double p2_wall(void);
 static void p2_out(const char *line, int n);
 static uint64_t p2_key(uint64_t a);
@@ -84,6 +87,7 @@ static void hold_line(const char *line) {
         CbHold was = g_holds[from];
         if (was.kind != CB_NONE && (h.kind == CB_NONE || h.key != was.key)) hold_keeps_locked(was.key, from);
         cb_hold_set(&g_holds[from], h.kind, h.key, h.since, wall);
+        memcpy(g_holds[from].grip, h.grip, sizeof h.grip);
         g_hold_seen[from] = wall;
         plat_mutex_unlock(&g_lock);
         static const char *const kind[] = {"nothing", "Ultrahand", "Autobuild", "Recall", "a steering stick", "Ultrahand, to shake it off,"};
@@ -105,13 +109,55 @@ static void hold_line(const char *line) {
     plat_mutex_unlock(&g_lock);
 }
 
+// Every frame of an Ultrahand hold, from coop_hooks.c host_uh_pull; 1: the pull is left out. hold: main+0x1cf7430's x0. It takes the held
+// body from [hold+8] and multiplies that body's world matrix (rb+0x98) with the translation at [hold+0x28] (x, y, z): the gripped point in
+// the body's own space.
+int coop_uh_pull(uint64_t hold) {
+    if (!g_role) return 0;
+    uint64_t rb = 0;
+    float p[3];
+    if (rd(hold + 8, &rb, 8) && plausible(rb) && rd(hold + 0x28, p, 12) && cb_len(p) < 50) {
+        plat_mutex_lock(&g_lock);
+        g_uh_grip.rb = rb, memcpy(g_uh_grip.p, p, 12), g_uh_grip.at = p2_wall();
+        plat_mutex_unlock(&g_lock);
+    }
+    return g_uh_waits;
+}
+// The gripped point in the space of the part's main body, whose pose goes over the network (the grip may be on a wheel's rim). Else 0 0 0.
+static void hold_grip(uint64_t actor, double wall, float out[3]) {
+    float w[12], m[12], at[3];
+    memset(out, 0, 12);
+    plat_mutex_lock(&g_lock);
+    uint64_t rb = wall - g_uh_grip.at < 0.2 ? g_uh_grip.rb : 0, own = p2_rb(actor);
+    float p[3] = {g_uh_grip.p[0], g_uh_grip.p[1], g_uh_grip.p[2]};
+    plat_mutex_unlock(&g_lock);
+    if (!rb || !own || !rd(rb + 0x98, w, 48) || !rd(own + 0x98, m, 48)) return;
+    for (int i = 0; i < 3; i++) at[i] = w[4 * i] * p[0] + w[4 * i + 1] * p[1] + w[4 * i + 2] * p[2] + w[4 * i + 3] - m[4 * i + 3];
+    if (!(cb_len(at) < 50)) return;
+    for (int i = 0; i < 3; i++) out[i] = m[i] * at[0] + m[4 + i] * at[1] + m[8 + i] * at[2];
+}
+// The overlay (ui/coop_menu.cpp): the world point player id grips now with Ultrahand; 0: they hold nothing of the kind, or it is not here.
+int coop_uh_grip_of(int id, float at[3]) {
+    if (id < 0 || id >= COOP_PLAYERS) return 0;
+    plat_mutex_lock(&g_lock);
+    CbHold h = g_holds[id];
+    plat_mutex_unlock(&g_lock);
+    float p[3], q[4], r[9];
+    if (!(cb_by_hand(h.kind) || h.kind == CB_AUTOBUILD) || p2_wall() - h.heard > CB_HOLD_LOST_S || !coop_p2_pose_get(h.key, p, q, NULL)) return 0;
+    quat_to_rot9(q, r);
+    for (int i = 0; i < 3; i++) at[i] = p[i] + r[3 * i] * h.grip[0] + r[3 * i + 1] * h.grip[1] + r[3 * i + 2] * h.grip[2];
+    return isfinite(at[0] + at[1] + at[2]);
+}
+
 // This game's own hold as the actor walk found it (kind CB_NONE: none), then what it is worth. The game thread, each scan.
 static CbRole hold_mine(Cpu *c, int kind, uint64_t key, uint64_t actor, double wall) {
     static double say_at, clock_at, drop_at;
     static uint64_t drop_key;
     static int ref_was = -1;
     int me = my_id(), changed, expired[COOP_PLAYERS], nx = 0;
-    char line[96];
+    char line[128];
+    float grip[3] = {0, 0, 0};
+    if (kind == CB_ULTRAHAND) hold_grip(actor, wall, grip);
     plat_mutex_lock(&g_lock);
     CbHold *h = &g_holds[me];
     static CbRole role_was = CB_ROLE_NONE;
@@ -123,6 +169,7 @@ static CbRole hold_mine(Cpu *c, int kind, uint64_t key, uint64_t actor, double w
     changed = h->kind != kind || h->key != key;
     if (changed && h->kind != CB_NONE) hold_keeps_locked(h->key, me);
     cb_hold_set(h, kind, key, hold_now(wall), wall);
+    if (kind != CB_NONE) changed |= !cb_len(h->grip) && cb_len(grip) > 0, memcpy(h->grip, grip, sizeof grip);   // known a frame after the hold began
     for (int i = 0; i < COOP_PLAYERS; i++)
         if (i != me) {
             uint64_t k = g_holds[i].key;
@@ -179,4 +226,3 @@ int coop_uh_grab_refused(uint64_t actor) {
     said_at = wall;
     return 1;
 }
-int coop_uh_waits(void) { return g_uh_waits && g_role; }   // coop_hooks.c host_uh_pull

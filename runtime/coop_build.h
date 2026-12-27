@@ -13,7 +13,8 @@
 // Lines, all reliable ("from" is the sender, checked by the relay):
 //   g + <ka> <ia> <kb> <ib> <B in A: 12 floats> <version> <author> <from> <owner>     glued ("owner": who simulates the build at rest)
 //   g - <from> <n> { <ka> <ia> <kb> <ib> <version> <author> } * n                     unglued: everything one shake broke
-//   g h <from> <kind> <key> <since>                                                  this player's hold; kind 0: none
+//   g h <from> <kind> <key> <since> <x> <y> <z>                                      this player's hold; kind 0: none. x y z: the
+//                                                                                    gripped point in the part's own space (metres)
 //   g c <from> <to> <t0> <t1>                                                        clock: t1 = 0 asks, else the answer
 #pragma once
 #include <math.h>
@@ -125,7 +126,7 @@ static inline int cb_just_split(CbTable *t, uint64_t key, double now) {
 
 // ---- holds
 typedef enum { CB_NONE, CB_ULTRAHAND, CB_AUTOBUILD, CB_RECALL, CB_STEER, CB_DETACH, CB_KINDS } CbKind;   // CB_DETACH: Ultrahand on a part of what another holds
-typedef struct { uint64_t key; double since, heard; int kind; } CbHold;   // since: shared clock, 0 not known; heard: local clock
+typedef struct { uint64_t key; double since, heard; int kind; float grip[3]; } CbHold;   // since: shared clock, 0 not known; heard: local clock
 
 // A hold as said (kind CB_NONE: let go). While the same part stays held the way it was, its first time stays.
 static inline void cb_hold_set(CbHold *h, int kind, uint64_t key, double since, double now) {
@@ -359,13 +360,15 @@ static inline int cb_unglue_parse(const char *s, CbBond b[CB_UNGLUE_MAX], int *f
     return cb_read_end(&r) ? n : 0;
 }
 static inline int cb_hold_line(char *out, size_t cap, int from, const CbHold *h) {
-    int n = snprintf(out, cap, "g h %d %d %llx %.3f\n", from, h->kind, (unsigned long long)h->key, h->since);
+    int n = snprintf(out, cap, "g h %d %d %llx %.3f %.2f %.2f %.2f\n", from, h->kind, (unsigned long long)h->key, h->since,
+                     h->grip[0], h->grip[1], h->grip[2]);
     return n > 0 && (size_t)n < cap ? n : 0;
 }
 static inline int cb_hold_parse(const char *s, int *from, CbHold *h) {
     CbRead r = cb_read(s, "g h");
     memset(h, 0, sizeof *h);
     *from = cb_read_int(&r, CB_PLAYERS), h->kind = cb_read_int(&r, CB_KINDS), h->key = cb_read_num(&r, 16), h->since = cb_read_real(&r);
+    for (int i = 0; i < 3; i++) h->grip[i] = (float)cb_read_real(&r), r.bad |= !(fabsf(h->grip[i]) <= CB_REACH_M);
     return cb_read_end(&r) && (h->kind == CB_NONE || (cb_key_ok(h->key) && h->since >= 0));
 }
 static inline int cb_clock_parse(const char *s, int *from, int *to, double *t0, double *t1) {

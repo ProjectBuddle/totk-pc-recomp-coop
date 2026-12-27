@@ -876,7 +876,7 @@ static void build_refused_then_free(void) {
         CHECK(may_in(1, 1, 2) == (cb_by_hand(kind) ? CB_GRAB_DETACH : CB_GRAB_NO));       // another of its build
         CHECK(may_in(1, 1, 3) == CB_GRAB_YES && may_in(0, 0, 1) == CB_GRAB_YES);
         if (kind == CB_ULTRAHAND) { CHECK(cb_hold_line(line, sizeof line, 0, &(CbHold){0}) > 0); everyone(0, line, 11); }   // let go
-        else if (kind == CB_AUTOBUILD) everyone(-1, "g h 0 0 0 0", 11);                       // gone: the relay says it for them
+        else if (kind == CB_AUTOBUILD) everyone(-1, "g h 0 0 0 0 0 0 0", 11);                       // gone: the relay says it for them
         else {                                                                                // silent
             CHECK(!cb_hold_expire(&g_game[1].h[0], 10 + CB_HOLD_LOST_S - 0.1) && may_in(1, 1, 1) == CB_GRAB_NO);
             CHECK(cb_hold_expire(&g_game[1].h[0], 10 + CB_HOLD_LOST_S + 0.1));
@@ -1128,14 +1128,14 @@ static void build_lines(void) {
         "g + 1 0 2 0 2 0 0 1 0 2 0 0 0 0 2 0 5 0 0 0", "g + 1 0 2 0 -1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 0 0 0 0",
         "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 32 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 -1 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 99",
         "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0 7", "g - 0 1", "g - 0 0", "g - 0 -1", "g - 0 33 1 0 2 0 5 0", "g - 0 2 1 0 2 0 5 0",
-        "g - 40 1 1 0 2 0 5 0", "g - 0 1 1 0 2 0 5 0 9", "g - 0 1 1 9 2 0 5 0", "g - 0 99999999999 1 0 2 0 5 0", "g h 0 9 1 5", "g h 0 -1 1 5", "g h 0 1 0 5",
-        "g h 0 1 5 nan", "g - 0 4294967297 1 0 2 0 5 0", "g - 4294967296 1 1 0 2 0 5 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 4294967296 0",
+        "g - 40 1 1 0 2 0 5 0", "g - 0 1 1 0 2 0 5 0 9", "g - 0 1 1 9 2 0 5 0", "g - 0 99999999999 1 0 2 0 5 0", "g h 0 9 1 5 0 0 0", "g h 0 -1 1 5 0 0 0", "g h 0 1 0 5 0 0 0",
+        "g h 0 1 5 nan 0 0 0", "g - 0 4294967297 1 0 2 0 5 0", "g - 4294967296 1 1 0 2 0 5 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 4294967296 0",
         "g + -2 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 -5 0 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 2000000000000 0 0 0",
-        "g + 10000000000000001 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h 0 1 5 10.0 x", "g c 0 1 10.0 0.0 x", "g h 0 0 0 nan", "g c 0 1 -5 0", "g c 0 1 5 -5",
-        "g +1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h0 1 5 5", "g h  0 1 5 5", "g h 0 1 0x5 5", "g h 0 1 5 5\ng l 0", "g h 0 1 5 -3", "g h 32 1 5 5", "g h", "g c 0 1 nan 0", "g c 0 77 1 0", "g", "g ", "g x", "g +", "g - ", "h h 0 0 0 0"};
+        "g + 10000000000000001 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h 0 1 5 10.0 0 0 0 x", "g h 0 1 5 10.0", "g h 0 1 5 10.0 0 nan 0", "g h 0 1 5 10.0 0 900 0", "g c 0 1 10.0 0.0 x", "g h 0 0 0 nan 0 0 0", "g c 0 1 -5 0", "g c 0 1 5 -5",
+        "g +1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h0 1 5 5", "g h  0 1 5 5 0 0 0", "g h 0 1 0x5 5 0 0 0", "g h 0 1 5 5 0 0 0\ng l 0", "g h 0 1 5 -3 0 0 0", "g h 32 1 5 5 0 0 0", "g h", "g c 0 1 nan 0", "g c 0 77 1 0", "g", "g ", "g x", "g +", "g - ", "h h 0 0 0 0"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if (cb_line_from(bad[i]) >= 0) g_fails++, printf("taken: %s\n", bad[i]);
     CHECK(cb_line_from("g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0") == 0 && cb_line_from("g - 1 1 1 0 2 0 5 0\n") == 1);
-    CHECK(cb_line_from("g h 3 0 0 0") == 3 && cb_line_from("g h 3 1 5 12.5") == 3 && cb_line_from("g c 2 0 12.5 0") == 2);
+    CHECK(cb_line_from("g h 3 0 0 0 0 0 0") == 3 && cb_line_from("g h 3 1 5 12.5 0.5 -1 0") == 3 && cb_line_from("g c 2 0 12.5 0") == 2);
 }
 
 // A build of five parts, moved and turned by its owner at 60 poses a second; the copy is driven 0.1 s behind at another frame rate.

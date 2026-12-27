@@ -23,7 +23,7 @@
 #include "vk_exec.h"
 #include "platform/platform.h"
 
-enum { OCCL_POINTS = 32, OCCL_SLOTS = 4, REG_MAX = 1 << 20 };
+enum { OCCL_POINTS = 48, OCCL_SLOTS = 4, REG_MAX = 1 << 20 };
 
 typedef struct {
     VkBuffer buf;
