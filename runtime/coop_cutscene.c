@@ -582,6 +582,19 @@ int coop_cutscene_peer_in_event(int id) {
     return in;
 }
 
+// Is each of these other players (bits) in the shared scene this player is in, or watching the same video? No others: 0.
+int coop_cutscene_all_in(uint32_t others) {
+    if (!others || !cutscene_sync_enabled()) return 0;
+    int all = 1;
+    plat_mutex_lock(&g_cs_lock);
+    for (int i = 0; i < COOP_PLAYERS && all; i++)
+        if (others >> i & 1)
+            all = (g_local_in_event && g_local_shared && g_peers[i].in_event && g_peers[i].shared && g_peers[i].hash == g_local_hash) ||
+                  (g_vid.on && g_peer_vid[i].on && g_peer_vid[i].hash == g_vid.hash);
+    plat_mutex_unlock(&g_cs_lock);
+    return all;
+}
+
 int coop_cutscene_pending_or_active(void) {
     if (!cutscene_sync_enabled()) return 0;
     plat_mutex_lock(&g_cs_lock);

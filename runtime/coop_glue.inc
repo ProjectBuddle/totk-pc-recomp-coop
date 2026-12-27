@@ -691,7 +691,6 @@ static void glue_place(Cpu *c, const uint64_t *piece, int n, const float now[12]
         if (isfinite(pos[0] + pos[1] + pos[2])) actor_set_transform(c, piece[i], pos, rot);
     }
 }
-static int g_glue_others;   // somebody else is in the session now (glue_again_tick; the game thread)
 static int glue_make(Cpu *c, int i, uint64_t a, uint64_t b, double wall) {   // 1: the joint is there
     CbBond *bond = &g_cb.b[i];
     GlueHere *h = &g_here[i];
@@ -729,7 +728,7 @@ static int glue_make(Cpu *c, int i, uint64_t a, uint64_t b, double wall) {   // 
         plat_mutex_lock(&g_lock);
         int moved = p2_following(bond->ka) || p2_following(bond->kb) || hold_mover(bond->ka, wall) >= 0 || hold_mover(bond->kb, wall) >= 0;
         plat_mutex_unlock(&g_lock);
-        if (moved || !g_glue_others) h->apart_since = wall;   // (alone, nobody can say whether they have it)
+        if (moved || !coop_time_others()) h->apart_since = wall;   // (alone, nobody can say whether they have it)
         if (wall - h->apart_since > GLUE_APART_S && wall - h->heard_at > GLUE_QUIET_S + g_cb.n / CB_AGAIN_PER_S) {
             rt_log("coop: glue: %s + %s: back in their own places (%.1f m apart) and nobody has them glued: the bond is over", na, nb, m);
             h->gone_at = wall, h->gone_how = 1;   // glue_gone_tick tells the others
@@ -824,12 +823,11 @@ static void glue_say_pose(uint64_t key, double wall) {
 }
 static void glue_again_tick(Cpu *c, double wall) {
     static double room, last;
-    static int next;
-    int joined = __atomic_exchange_n(&g_hold_joined, 0, __ATOMIC_ACQ_REL), others = 0;
+    static int next, others_were;
+    int joined = __atomic_exchange_n(&g_hold_joined, 0, __ATOMIC_ACQ_REL), others = coop_time_others();
     room += (wall - last) * CB_AGAIN_PER_S, last = wall;
     if (room > CB_AGAIN_PER_S) room = CB_AGAIN_PER_S;
     plat_mutex_lock(&g_lock);
-    for (int i = 0; i < COOP_PLAYERS; i++) others |= i != my_id() && g_hold_seen[i] > 0 && wall - g_hold_seen[i] < 15;
     for (int i = 0; i < g_cb.n; i++) {   // it changed hands (a hold on it ended): the new owner has a whole round's time to say it, then the others
         GlueHere *h = &g_here[i];
         if (g_cb.b[i].owner == h->owner) continue;
@@ -837,8 +835,8 @@ static void glue_again_tick(Cpu *c, double wall) {
         double at = h->owner == my_id() ? wall + CB_AGAIN_S : glue_say_after(wall);
         if (h->owner == my_id() ? h->say_at > at : h->say_at < at) h->say_at = at;
     }
-    if (others && !g_glue_others) joined = 1;
-    g_glue_others = others;
+    if (others && !others_were) joined = 1;
+    others_were = others;
     for (int i = 0; joined && i < g_cb.n; i++) {   // somebody new: the owner or who holds it at once, the others if they do not
         GlueHere *h = &g_here[i];
         h->heard_at = wall;                        // (and time for all of them to say what they have)

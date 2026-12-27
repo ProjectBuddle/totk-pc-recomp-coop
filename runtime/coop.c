@@ -7501,8 +7501,20 @@ void coop_tick(Cpu *c) {
     coop_tick_body(c);
     if (g_role && RT_V143) st_frame(plat_now_ns() - t0);
 }
+// Who else is here, for this game's slow motion and pauses (coop_time.c). First in the frame, and also with no session (nobody).
+static void others_tick(void) {
+    uint32_t others = 0;
+    if (g_role && RT_V143) {
+        plat_mutex_lock(&g_lock);
+        others = others_here(p2_wall());
+        plat_mutex_unlock(&g_lock);
+    }
+    coop_time_people(__builtin_popcount(others), others && coop_cutscene_all_in(others));
+}
 static void coop_tick_body(Cpu *c) {
+    others_tick();
     if (!g_role || !RT_V143) return;
+    coop_pause_watch();
     double t = now_s();
     coop_player_present();
     game_player_pose_note();   // TASK-179: where Link's model is, for the world-calc hooks' pose capture

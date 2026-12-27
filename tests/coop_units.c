@@ -15,6 +15,7 @@
 #include "coop_rules.h"
 #include "coop_shots.h"
 #include "coop_talk.h"
+#include "coop_time.h"
 #include "input_map.h"
 #include "webm.h"
 
@@ -1284,6 +1285,74 @@ static void build_drive_holds_together(void) {
     CHECK(fabsf(v[0] - CB_PULL_MPS) < 0.01f && cb_len(w) < 1e-4f);
 }
 
+// ---- Slow motion in a session (runtime/coop_time.h)
+// The game's table for the rows the rules decide on (1.4.3); 1 where a cell is not set
+static const float kWorldRate[CT_CAUSES] = {.1f, .1f, .05f, .05f, .05f, .05f, .05f, .1f, .05f, .2f, .5f, .05f, .05f, .05f, .1f, .1f, .1f};
+static const float kLinkRate[CT_CAUSES] = {.1f, .1f, 1, 1, .1f, 1, 1, .1f, .05f, .2f, .5f, .05f, .05f, .05f, .1f, .1f, .1f};
+static CtCause time_cause(int k) {
+    return (CtCause){k, {[CT_WORLD] = kWorldRate[k], [CT_LINK] = kLinkRate[k], [CT_CAMERA] = .05f, [CT_DEATH] = .35f, [CT_POUCH] = .1f, [CT_CLOTH] = .1f}};
+}
+static void time_each_cause(void) {
+    for (int k = 0; k < CT_CAUSES; k++) {
+        CtCause on = time_cause(k);
+        int event = k >= CT_EVENT1 && k <= CT_EVENT4, hit = k == CT_HITSTOP || k == CT_GUARD || k == CT_SHATTERED, why = -2;
+        CHECK(strcmp(ct_name(k), "none") != 0);
+        // alone in a session: the game's own
+        for (int s = 0; s < CT_SLOTS; s++) CHECK(ct_target(&on, 1, s, 0, 0, NULL) == on.rate[s]);
+        CHECK(ct_target(&on, 1, CT_WORLD, 0, 0, &why) == kWorldRate[k] && why == k);
+        // with others the world, and the time a beaten enemy takes to go, never slow
+        for (int others = 1; others < 4; others++) {
+            CHECK(ct_target(&on, 1, CT_WORLD, others, 0, &why) == 1 && why == -1);
+            CHECK(ct_target(&on, 1, CT_DEATH, others, 0, NULL) == 1);
+            CHECK(ct_target(&on, 1, CT_LINK, others, 0, NULL) == (hit ? kLinkRate[k] : 1));   // only the short stop of a hit is left on Link
+            CHECK(ct_target(&on, 1, CT_CAMERA, others, 0, NULL) == on.rate[CT_CAMERA]);       // his own picture
+            CHECK(ct_target(&on, 1, CT_CLOTH, others, 0, NULL) == on.rate[CT_CLOTH]);
+        }
+        // everybody in one scene: an event's slow motion goes on, a player's own does not
+        CHECK(ct_target(&on, 1, CT_WORLD, 2, 1, NULL) == (event ? kWorldRate[k] : 1));
+        CHECK(ct_target(&on, 1, CT_LINK, 2, 1, NULL) == (event || hit ? kLinkRate[k] : 1));
+    }
+    CHECK(ct_target(NULL, 0, CT_WORLD, 0, 0, NULL) == 1);
+    CHECK(!ct_world_may_slow(CT_CAUSES, 1, 1) && ct_world_may_slow(CT_CAUSES, 0, 0));   // a cause this list does not know
+    CHECK(!strcmp(ct_name(-1), "none") && !strcmp(ct_name(CT_CAUSES), "none"));
+}
+static void time_two_causes(void) {
+    CtCause on[2] = {time_cause(CT_EVENT4), time_cause(CT_BOW)};   // 0.5 everybody shares, 0.05 of this player alone
+    int why = -2;
+    CHECK(ct_target(on, 2, CT_WORLD, 0, 0, &why) == .05f && why == CT_BOW);
+    CHECK(ct_target(on, 2, CT_WORLD, 1, 1, &why) == .5f && why == CT_EVENT4);   // the shared one alone, in either order
+    CtCause swapped[2] = {on[1], on[0]};
+    CHECK(ct_target(swapped, 2, CT_WORLD, 1, 1, &why) == .5f && why == CT_EVENT4);
+    CHECK(ct_target(on, 2, CT_WORLD, 1, 0, &why) == 1 && why == -1);
+    CtCause zero = time_cause(CT_BOW);   // the game leaves out what is not above 0
+    zero.rate[CT_WORLD] = 0;
+    CHECK(ct_target(&zero, 1, CT_WORLD, 0, 0, NULL) == 1);
+}
+// A bow in mid-air while somebody joins and leaves: the world goes back to 1 and slows again, by the game's own easing, never stuck
+static void time_join_and_leave(void) {
+    CtCause on = time_cause(CT_BOW);
+    float world = 1, would = 1;
+    int back = 0;
+    for (int f = 0; f < 120; f++) {
+        int others = f >= 30 && f < 90, n = f >= 10 && f < 110;
+        float was = world;
+        world = ct_ease(world, ct_target(&on, n, CT_WORLD, others, 0, NULL), 1);
+        would = ct_ease(would, ct_target(&on, n, CT_WORLD, 0, 0, NULL), 1);
+        if (f >= 10 && f < 30) CHECK(world == .05f);
+        if (f >= 30 && f < 90) {
+            CHECK(world >= was && world <= 1);
+            if (world == 1 && !back) back = f;
+        }
+        if (f >= 90 && f < 110) CHECK(world == .05f);
+        CHECK(f < 10 || f >= 110 || would == .05f);   // what Link's own state goes by does not change with who is here
+    }
+    CHECK(back > 30 && back < 40);
+    CHECK(world == 1 && would == 1);
+    world = ct_ease(.5f, NAN, 1);   // no target: nothing to do
+    CHECK(world == .5f);
+    CHECK(ct_ease(.001f, 1, .5f) > .0109f);   // at least 0.01 a frame, at any frame rate
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"build_grab_same_part", build_grab_same_part}, {"build_one_sender", build_one_sender},
     {"build_refused_then_free", build_refused_then_free}, {"build_detach_grab", build_detach_grab},
@@ -1294,6 +1363,7 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"build_clock_outlives_its_first", build_clock_outlives_its_first}, {"build_who_looks_after", build_who_looks_after},
     {"build_versions_sane", build_versions_sane}, {"build_pose_sender", build_pose_sender},
     {"build_lines", build_lines}, {"build_drive_holds_together", build_drive_holds_together},
+    {"time_each_cause", time_each_cause}, {"time_two_causes", time_two_causes}, {"time_join_and_leave", time_join_and_leave},
     {"webm_frames", webm_frames}, {"webm_seeks", webm_seeks}, {"webm_cut_short", webm_cut_short}, {"webm_bad_sizes", webm_bad_sizes},
     {"pip_comes_and_goes", pip_comes_and_goes}, {"pip_grows", pip_grows}, {"pip_keeps_up", pip_keeps_up}, {"pip_small_picture", pip_small_picture},
     {"talk_text", talk_text}, {"talk_tags", talk_tags}, {"talk_lines", talk_lines}, {"talk_bad_lines", talk_bad_lines}, {"talk_when", talk_when},

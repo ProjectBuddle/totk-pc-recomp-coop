@@ -111,6 +111,8 @@ site coop    main 1a57178 97fffc7a 9482218e   # bl 0x1a56360 (the hit record fil
 site coop    main 1b769bc 9400087d 947da381   # bl 0x1b78bb0(eu) in Link's bow shot 0x1b76274 (after a shot was made: its bookkeeping, writes GameData 0x90b81999) -> page+0x7c0 (coop_hooks.c host_after_shot: TASK-134, skipped for a figure's shot)
 site coop    main 2791910 94000174 944d3778   # bl 0x2791ee0 = SelectorPouchPlayer's pouch change check + re-equip of its own actor (execute 0x27918e0) -> bl page+0x6f0 (coop_hooks.c host_pouch_player_sync: TASK-131, skipped for another player's figure, whose gear comes from that player)
 site coop    main 3d4484 d63f0100 94dc2c23   # blr x8 (the create job 0x3d4210's virtual +0x58 = 0x62e910: an actor made, x2+0x70 its creator) -> page+0x510 (coop_hooks.c host_actor_created: TASK-088, things made during play paired or copied)
+# One player's slow motion never slows the world for the others (runtime/coop_time.c)
+site coop    main 3e685c 9400005d 94dbe401   # bl 0x3e69d0 (the slow motion's targets, once a frame in the time step 0x3e67f0) -> page+0x860 (coop_hooks.c host_step_rates)
 
 # The drop spawner hook (runtime/coop_drops.c, TASK-150: moved out of the qol set, which the public add-on does not carry):
 # the host calls the spawner itself, then shares the ores a deposit or boulder dropped (TASK-137); Saito QoL, when built in,

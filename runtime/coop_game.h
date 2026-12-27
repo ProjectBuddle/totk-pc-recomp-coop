@@ -8,6 +8,11 @@
 #include "host.h"
 
 // ---- co-op menus (coop_pause.c): with TOTK_COOP set, menus don't pause the world
+// One player's slow motion and time stops (coop_time.c, coop_time.h)
+void coop_time_people(int others, int shared);   // coop.c, once a frame: how many others are here, and whether all of them are in this player's scene
+int coop_time_others(void);                      // any thread: that number
+void coop_pause_watch(void);                     // coop_pause.c, once a frame (game thread): a log line when a pause that stops the world begins or ends
+int coop_cutscene_all_in(uint32_t others);       // coop_cutscene.c: every one of these players (bits) is in the shared scene or video this player is in
 int coop_pause_wanted(void);                               // TOTK_COOP set and TOTK_COOP_MENU_PAUSE not 1
 int coop_pause_build(const void *in, size_t n, const void *zsdic, size_t zsdic_n, void **out, size_t *out_n);
                                                            // Pack/Bootup.Nin_NX_NVN.pack.zs with the menu pause cells

@@ -7,6 +7,7 @@
 
 #include "host.h"
 #include "coop_game.h"
+#include "coop_time.h"
 #include "coop_weather.h"
 
 #if __has_include("patches.h")
@@ -46,6 +47,8 @@
 #define HOST_TRAVELERS (RT_PATCH_PAGE + 0x820)   // main+0x894020 `ldr x8, [x0, #0x78]` in the traveler manager update 0x893ff0 (TASK-180)
 #define HOST_DRAGONS (RT_PATCH_PAGE + 0x830)     // main+0x5eaaf8 `ldrb w8, [x0, #0x41]` in the dragon manager update 0x5eaad0 (TASK-180)
 #define HOST_MAPDOTS_FRAME (RT_PATCH_PAGE + 0x630)   // main+0x731244 `ldr x9, [x0, #0x1010]` in the marker update 0x731220: the dots placed (TASK-114)
+#define HOST_STEP_RATES (RT_PATCH_PAGE + 0x860)   // main+0x3e685c `bl 0x3e69d0` in the frame's time step 0x3e67f0: the slow motion's targets
+#define GUEST_STEP_RATES 0x70003e69d0ull
 #define HOST_SET_TIME (RT_PATCH_PAGE + 0x640)   // main+0x21cd7a0 `b 0xb6bff8` (setTime from an event's EventTrigger_SetTime): a rest (TASK-117)
 #define GUEST_SET_TIME 0x7000b6bff8ull
 #define HOST_CLOCK_UPDATE (RT_PATCH_PAGE + 0x650)   // main+0x68ac90 `bl 0x68c098` in the WorldMgr update 0x68a970: the clock update (TASK-117)
@@ -1018,7 +1021,20 @@ static void host_death_gear_drop(Cpu *c) {
     rt_call(c, GUEST_GEAR_DROP_REQUEST, 6, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4], c->x[5]);
 }
 
+// main+0x3e685c `bl 0x3e69d0(M, T)`, once a frame for the whole game: x0 the step rate manager, x1 the time object (coop_time.c). The
+// original first, then what co-op makes of its targets. The causes are read before it, as it takes this frame off their time.
+int coop_time_causes(uint64_t m, CtCause on[CT_CAUSES]);   // coop_time.c
+void coop_time_targets(uint64_t t, const CtCause *on, int n);
+static void host_step_rates(Cpu *c) {
+    uint64_t m = c->x[0], t = c->x[1];
+    CtCause on[CT_CAUSES];
+    int n = coop_time_causes(m, on);
+    rt_call(c, GUEST_STEP_RATES, 2, m, t);
+    coop_time_targets(t, on, n);
+}
+
 __attribute__((constructor)) static void coop_hooks_register(void) {
+    rt_register_host(HOST_STEP_RATES, host_step_rates);
     rt_register_host(HOST_GAME_OVER, host_game_over);
     rt_register_host(HOST_AI_STEP, host_ai_step);
     rt_register_host(HOST_ITEM_PICKUP_CHECKED, host_item_pickup_checked);

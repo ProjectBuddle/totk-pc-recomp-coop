@@ -19,6 +19,7 @@
 #include <zstd.h>
 
 #include "cfg.h"
+#include "coop_game.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
@@ -310,6 +311,47 @@ static int pm_row_bit(uint64_t pm, uint32_t hash) {
         if (h == hash) return pm_read(bits + slot, &b, 1) && b <= PM_MAX_BIT ? b : -1;
     }
     return -1;
+}
+
+// ---- Which pauses stop the world (coop.c, once a frame on the game thread): a log line when one begins and when it ends. A type stops
+// it when its row mask, as the game loaded it (kCells' rows cleared), still has one of these rows.
+void coop_pause_watch(void) {
+    static const char *const kTypes[] = {"PreGamePause", "GamePause", "PostGamePause", "GamePauseWithoutEvent", "ReverseRecorderPause", "AutoBuilderPause",
+        "GameOverPause", "EventPlayMovie", "EventSetupOrRestore", "EventBancChangePause", "LoadingPause", "SystemPauseWhileLoading", "SceneTransition",
+        "SceneBeginning", "UpdateBancResource", "UpdateResourcePause", "ResetGimmick", "ResetGimmickFromScript", "ClickPause", "DebugPause"};
+    static const char *const kRows[] = {"Custom_PhysicsUpdateWorld", "Custom_WorldMgr", "Custom_ActorCalc", "Custom_ActorCalcExceptPlayer",
+        "Custom_ActorCalcExceptAutoBuilderActor", "Custom_ActorCalcExceptFarDelete", "Custom_ActorCalcDrawExceptPouchActor", "Actor"};
+    static uint32_t world[(PM_MAX_BIT + 1) / 32], hashes[sizeof kTypes / sizeof *kTypes];
+    static uint64_t since[PM_MAX_TYPES], seen_pm;
+    static int rows;
+    uint64_t pm = 0, types = 0;
+    uint32_t ntypes = 0;
+    if (!pm_read(MAIN_BASE + PM_SLOT, &pm, 8) || !pm || !pm_read(pm + PM_NTYPES, &ntypes, 4) || !pm_read(pm + PM_TYPES, &types, 8) ||
+        !ntypes || ntypes > PM_MAX_TYPES || !types)
+        return;
+    if (pm != seen_pm) seen_pm = pm, rows = 0, memset(since, 0, sizeof since), memset(world, 0, sizeof world);
+    if (!rows) {
+        for (size_t i = 0; i < sizeof kRows / sizeof *kRows; i++) {
+            int b = pm_row_bit(pm, game_flag_hash(kRows[i]));
+            if (b >= 0) world[b / 32] |= 1u << (b % 32), rows++;
+        }
+        for (size_t i = 0; i < sizeof kTypes / sizeof *kTypes; i++) hashes[i] = game_flag_hash(kTypes[i]);
+        if (!rows) return;
+    }
+    uint64_t now = plat_now_ms();
+    for (uint32_t k = 0; k < ntypes; k++) {
+        uint32_t e[PT_BYTES / 4];
+        if (!pm_read(types + (uint64_t)k * PT_BYTES, e, sizeof e)) return;
+        int on = 0;
+        for (size_t w = 0; w < sizeof world / sizeof *world; w++) on |= (e[PT_MASK / 4 + w] & world[w]) != 0;
+        on = on && e[PT_COUNT / 4];
+        if (on == (since[k] != 0)) continue;
+        const char *name = "?";
+        for (size_t i = 0; i < sizeof kTypes / sizeof *kTypes; i++) if (hashes[i] == e[PT_HASH / 4]) name = kTypes[i];
+        if (on) rt_log("coop: time: %s (%08x) stops the world (others here: %d)", name, e[PT_HASH / 4], coop_time_others());
+        else rt_log("coop: time: %s (%08x) over after %.2f s (others here: %d)", name, e[PT_HASH / 4], (double)(now - since[k]) / 1000.0, coop_time_others());
+        since[k] = on ? now : 0;
+    }
 }
 
 // 1: Link's controller row is paused now, and only by menu pause types

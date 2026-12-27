@@ -42,6 +42,13 @@ static PlatMutex g_session_gate = PLAT_MUTEX_INIT;   // held while p2_tick and g
 static struct { int to; double t0; } g_hold_asked = {-1, 0};   // our last question for the shared time (g_lock)
 
 static int hold_seen(int id, double wall) { return g_hold_seen[id] > 0 && wall - g_hold_seen[id] < 15; }   // under g_lock
+// Who else is in the session now, as bits. The one test of that, for the glue and for coop_time.h's rules. Under g_lock. The holds' lines
+// say it (they carry the shared clock); a game that sends none (TOTK_COOP_P2=0 with TOTK_COOP_GLUE=0) is known by the map it names.
+static uint32_t others_here(double wall) {
+    uint32_t set = 0;
+    for (int i = 0; i < COOP_PLAYERS; i++) if (i != my_id() && (hold_seen(i, wall) || peer_map_locked(i, now_s())[0])) set |= 1u << i;
+    return set;
+}
 static int hold_lowest(double wall) {   // under g_lock: the lowest id here
     for (int i = 0; i < my_id(); i++) if (hold_seen(i, wall)) return i;
     return my_id();
@@ -97,6 +104,7 @@ static void hold_reset(int id) {
     plat_mutex_lock(&g_session_gate);
     plat_mutex_lock(&g_lock);
     memset(g_holds, 0, sizeof g_holds), memset(g_hold_seen, 0, sizeof g_hold_seen), memset(g_hold_build, 0, sizeof g_hold_build);
+    memset(g_peer_map, 0, sizeof g_peer_map);
     memset(&g_hold_clock, 0, sizeof g_hold_clock), g_hold_asked.to = -1, p2_senders_gone_locked(~0u);   // (what they moved falls and rests here)
     __atomic_store_n(&g_uh_waits, 0, __ATOMIC_RELEASE);
     g_np2_out = 0, g_np2_ends = 0, g_nglue_in = 0, g_session++;   // (what was said under the ids of the session before is nobody's word now)
@@ -119,7 +127,7 @@ static void hold_line(const char *line) {
         plat_mutex_lock(&g_lock);
         int kind = g_holds[from].kind;
         memset(&g_holds[from], 0, sizeof g_holds[from]);
-        g_hold_seen[from] = 0, g_hold_build[from] = 0;
+        g_hold_seen[from] = 0, g_hold_build[from] = 0, g_peer_map[from].map[0] = 0;
         p2_senders_gone_locked(1u << from);   // (the next player with this id has another clock)
         plat_mutex_unlock(&g_lock);
         rt_log("coop: hold: player %d left%s", from, kind ? ": what they held is free" : "");
