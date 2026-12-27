@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
 # Install TotK Recomp Multiplayer on Linux (MIT).
-# Usage: ./install.sh [path/to/TotK-Setup-0.5.3-x86_64-pgo.AppImage] [--cli] [--install DIR] [--remove]
+# Usage: ./install.sh [path/to/TotK-Setup-0.6.0-rc2-x86_64-pgo.AppImage] [--cli] [--install DIR] [--remove]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -13,7 +13,7 @@ fi
 find_appimage() {
     for dir in "$here" "$HOME/Downloads" "$HOME/Applications" "$HOME"; do
         [ -d "$dir" ] || continue
-        for f in "$dir"/TotK-Setup-0.5.3-*.AppImage "$dir"/TotK-Setup-*.AppImage; do
+        for f in "$dir"/TotK-Setup-0.6.0-rc2-*.AppImage "$dir"/TotK-Setup-*.AppImage; do
             if [ -f "$f" ]; then
                 printf '%s\n' "$f"
                 return 0
@@ -38,9 +38,9 @@ if [ -z "$upstream" ]; then
         appimage=$(find_appimage || true)
     fi
     if [ -z "$appimage" ]; then
-        echo "TotK-Setup-0.5.3 AppImage not found." >&2
-        echo "Download TotK-Setup-0.5.3-x86_64-pgo.AppImage from valentderah/totk-pc-recomp v0.5.3 and run:" >&2
-        echo "  ./install.sh /path/to/TotK-Setup-0.5.3-x86_64-pgo.AppImage" >&2
+        echo "TotK-Setup-0.6.0-rc2 AppImage not found." >&2
+        echo "Download TotK-Setup-0.6.0-rc2-x86_64-pgo.AppImage from valentderah/totk-pc-recomp v0.6.0-rc2 and run:" >&2
+        echo "  ./install.sh /path/to/TotK-Setup-0.6.0-rc2-x86_64-pgo.AppImage" >&2
         exit 1
     fi
     appimage=$(cd "$(dirname "$appimage")" && pwd)/$(basename "$appimage")

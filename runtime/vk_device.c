@@ -9,7 +9,9 @@
 #include "cfg.h"
 #include "host.h"
 #include "memx.h"
+#include "nvn_api.h"
 #include "vk.h"
+#include "vk_present_features.h"
 #include "platform/platform.h"
 #include "vk_dlaa.h"
 #include "vk_fg.h"
@@ -142,8 +144,27 @@ void vk_validation_summary(char out[64], long errors) {
     else snprintf(out, 64, "%ld validation errors", errors);
 }
 
+// vkBasalt can abort during first swapchain creation on Steam Deck / Linux when loaded globally through
+// ENABLE_VKBASALT=1 or an implicit layer config. The game has its own sharpening and anti-aliasing, so disable it for
+// this process unless TOTK_VKBASALT=1 keeps it (adapted from xc2-recomp runtime/vk_device.c vkbasalt_off, MIT).
+static void vkbasalt_off(void) {
+#ifndef _WIN32
+    char v[16];
+    if (plat_getenv("DISABLE_VKBASALT", v, sizeof v)) return;
+    const char *keep = cfg_get("TOTK_VKBASALT");
+    if (keep && *keep && strcmp(keep, "0")) {
+        rt_log("vk: vkBasalt layer kept (TOTK_VKBASALT=%s)", keep);
+        return;
+    }
+    plat_setenv("DISABLE_VKBASALT", "1");
+    if (plat_getenv("ENABLE_VKBASALT", v, sizeof v))
+        rt_log("vk: vkBasalt layer off for the game (ENABLE_VKBASALT is set; TOTK_VKBASALT=1 keeps it)");
+#endif
+}
+
 static int create_instance(void) {
     mesa_cache_beside_exe();
+    vkbasalt_off();
     const char *ext[32];
     uint32_t n_ext = (uint32_t)gfx_window_vk_extensions(ext, 7);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
@@ -273,6 +294,7 @@ static int pick_device(void) {
     VkQueueFamilyProperties *qp = calloc(nq ? nq : 1, sizeof *qp);
     vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, qp);
     g_vk.gfx_family = find_gfx_family(g_vk.phys, qp, nq);
+    g_vk.has_sparse_queue = (qp[g_vk.gfx_family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
     g_vk.xfer_family = g_vk.gfx_family;
     for (uint32_t i = 0; i < nq; i++)   // a family that does transfer only (async DMA engine)
         if ((qp[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qp[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
@@ -453,13 +475,10 @@ static int create_device(void) {
         if (!vk_caps_gpl(&c->gpl, &gp)) { *gpl_link = NULL; n_ext -= 2; }
     }
     const VkPhysicalDeviceFeatures *h = &c->f2.features;
-    const char *miss = NULL;
+    const char *miss = vk_missing_present_feature(&c->f13);
     if (!c->f12.timelineSemaphore) miss = "timelineSemaphore";
-    else if (!c->f13.dynamicRendering) miss = "dynamicRendering";
-    else if (!c->f13.synchronization2) miss = "synchronization2";
     else if (!h->shaderStorageImageWriteWithoutFormat) miss = "shaderStorageImageWriteWithoutFormat";
     else if (!c->clip.depthClipControl) miss = "depthClipControl";
-    else if (!h->shaderInt64) miss = "shaderInt64";
     else if (!h->samplerAnisotropy) miss = "samplerAnisotropy";
     else if (!h->independentBlend) miss = "independentBlend";
     else if (!h->geometryShader) miss = "geometryShader";
@@ -482,6 +501,11 @@ static int create_device(void) {
     // Vulkan 1.3 requires the feature, and the chain goes to vkCreateDevice as the driver filled it, so it is enabled
     // wherever reported; vk_pipeline.c spirv_demote emits OpDemoteToHelperInvocation only when it is.
     vk_caps.demote = c->f13.shaderDemoteToHelperInvocation;
+    vk_caps.sparse_buf = g_vk.has_sparse_queue && c->f2.features.sparseBinding && c->f2.features.sparseResidencyBuffer;
+    rt_log("vk: sparse buffer mirrors: %s (queue %d, binding %d, residency %d)",
+           vk_caps.sparse_buf ? "available" : "unavailable", g_vk.has_sparse_queue,
+           (int)c->f2.features.sparseBinding, (int)c->f2.features.sparseResidencyBuffer);
+    vk_mem_sparse_configure();
     rt_log("vk: GPU address map for device faults: %s",
            has_abr && c->abr.reportAddressBinding ? "on (VK_EXT_device_address_binding_report, TOTK_ADDR_REPORT=1)"
            : !ab_want ? "off (TOTK_ADDR_REPORT=1 turns it on; it slows recording on some drivers)"
@@ -516,6 +540,17 @@ static int create_device(void) {
                          : want_restart ? "pass restart + full barrier (TOTK_FEEDBACK=restart)"
                          : !layout_ok ? "pass restart + full barrier (missing extension/feature)"
                          : "pass restart + full barrier (default on Intel GPUs)";
+        // fb_model projects the bound vertex range and counts out-of-range fetches as the origin, which only
+        // robustBufferAccess2 guarantees, and it reads only mirrored imports (vk_memory.c vk_mem_geometry_source).
+        const char *fb_mode = cfg_get("TOTK_FEEDBACK_BOUNDS");
+        int bounds = fb_mode && !strcmp(fb_mode, "check") ? VK_BOUNDS_CHECK :
+                     fb_mode && !strcmp(fb_mode, "force") ? VK_BOUNDS_FORCE : rt_knob("FEEDBACK_BOUNDS", "1");
+        g_vk.feedback_bounds = g_vk.feedback == VK_FEEDBACK_LAYOUT && g_vk.has_robustness2 && c->rob2.robustBufferAccess2 &&
+                               vk_mirror_on && g_vk.has_external_memory_host && !vk_mem_shadow_on() &&
+                               !vk_caps.qualcomm_win ? bounds : 0;
+        if (bounds) rt_log("vk: bounded feedback barriers (TOTK_FEEDBACK_BOUNDS) %s",
+                           !g_vk.feedback_bounds ? "unavailable" : bounds == VK_BOUNDS_CHECK ? "check" :
+                           bounds == VK_BOUNDS_FORCE ? "forced" : bounds == 2 ? "adaptive in B blocks" : "adaptive");
         rt_log("vk: feedback loops: %s (attachmentFeedbackLoopLayout %d, dynamicRenderingLocalRead %d)",
                mode, has_fbl && c->fbl.attachmentFeedbackLoopLayout, has_lr && c->lr.dynamicRenderingLocalRead);
     }
@@ -577,6 +612,9 @@ static int create_device(void) {
     // after 10 minutes in the field one 256 MiB block held 53 MiB of them, and the headroom thread kept half a block of
     // each device-local type ahead (128 MiB each). Larger buffers than half a block get memory of their own.
     g_vk.vma_block = (VkDeviceSize)cfg_int("TOTK_VMA_BLOCK_MIB") << 20;
+    // Integrated GPUs share system memory: 64 MiB blocks (and the spare headroom block per type) avoid reserving over
+    // a gigabyte of unused memory compared to VMA's 256 MiB default (adapted from xc2-recomp runtime/vk_device.c, MIT).
+    if (!g_vk.vma_block && g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) g_vk.vma_block = 64ull << 20;
     if (!g_vk.vma_block) g_vk.vma_block = 256ull << 20;   // VMA_DEFAULT_LARGE_HEAP_BLOCK_SIZE
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.device, .instance = g_vk.instance,
                                  .vulkanApiVersion = VK_API_VERSION_1_3, .preferredLargeHeapBlockSize = g_vk.vma_block,
@@ -609,7 +647,9 @@ static void destroy_all(void) {
     if (g_vk.device) vk_deswz_release();
     if (g_vk.device) vk_crumbs_release();
     if (g_vk.device) vk_exec_null_attach_release();
+    if (g_vk.device) vk_fbs_release();
     if (g_vk.timeline) vkDestroySemaphore(g_vk.device, g_vk.timeline, NULL);
+    vk_mem_sparse_release();
     vk_headroom_stop();
     if (g_vk.vma) vmaDestroyAllocator(g_vk.vma);
     if (g_vk.device) vkDestroyDevice(g_vk.device, NULL);

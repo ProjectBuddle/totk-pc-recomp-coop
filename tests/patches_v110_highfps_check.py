@@ -97,11 +97,13 @@ static int plat_mem_commit(uint64_t a, size_t n) { return a==(uintptr_t)test_pag
 static void rt_fatal(const char *s, ...) { (void)s; abort(); }
 static void rt_log(const char *s, ...) { (void)s; }
 '''
-    macro = '#define RT_PATCH_COUNT %d' % len(table.sets) + NL
+    sets = [*table.sets, ('cheat_0', 'TOTK_CHEAT_0', 1)]   # a cheat set: off until cheats_init, whatever is saved
+    macro = '#define RT_PATCH_COUNT %d' % len(sets) + NL
     macro += '#define RT_PATCH_PAGE ((uintptr_t)test_page)' + NL
-    macro += '#define RT_PATCH_SETS(X) ' + ' '.join('X(%d,%s,"%s",%d)' % (i, *s) for i, s in enumerate(table.sets)) + NL
+    macro += '#define RT_PATCH_SETS(X) ' + ' '.join('X(%d,%s,"%s",%d)' % (i, *s) for i, s in enumerate(sets)) + NL
     frame_pre = '''static _Atomic uint64_t *step_word;
 static _Atomic uint32_t *step_interval;
+static _Atomic uint64_t *cloth_word;
 static double step_now;
 #define STEP_FIRST_S (1.0/60.0)
 static void frame_limit_live(void) {}
@@ -113,6 +115,7 @@ static void frame_limit_live(void) {}
   rt_patches_init(); frame_step_init();
   assert(rt_patch_enabled(rt_patch_set("climb"))==((real_on!=0)&&(climb_on!=0)));
   assert(rt_patch_enabled(rt_patch_set("gears"))==(high_on!=0));
+  assert(!rt_patch_enabled(rt_patch_set("cheat_0")));
   assert((step_word!=NULL)==(real_on!=0));
   if (real_on==0) for (size_t j=0;j<sizeof test_page;j++) assert(test_page[j]==0x5a);
   else { float v; memcpy(&v,test_page,4); assert(v==0.5f); }
@@ -122,7 +125,8 @@ static void frame_limit_live(void) {}
 }
 '''
     c = work / 'gating.c'
-    c.write_text(pre + patch_api + macro + source + frame_pre + extract_function(frame, 'step_store') + NL +
+    c.write_text(pre + patch_api + macro + source + frame_pre + extract_function(frame, 'cloth_store') + NL +
+                 extract_function(frame, 'step_store') + NL +
                  extract_function(frame, 'frame_step_init') + NL + main, encoding='utf-8')
     exe = work / ('gating.exe' if os.name == 'nt' else 'gating')
     subprocess.run([compiler(), '-std=gnu11', '-O1', '-UNDEBUG', str(c), '-o', str(exe)], check=True)

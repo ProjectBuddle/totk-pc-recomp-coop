@@ -134,8 +134,8 @@ bind_Y = pad:north, key:mouse_l
 ## Free camera
 
 On game 1.4.3, a chosen gamepad combo or a key steps the free camera through three stages: move, lock, and off again.
-It is off by default: turn on *Free camera* on the Controls tab (`freecam_patch = 1`) and restart. Then pick the
-combo or the key, neither set by default, with `freecam_pad` and `freecam_key` in `totk.ini` or on the Controls tab
+It is off by default: turn on *Free camera* on the Game tab (`freecam_patch = 1`) and restart. Then pick the
+combo or the key, neither set by default, with `freecam_pad` and `freecam_key` in `totk.ini` or on the Game tab
 (for example ZL+ZR+L3, LT+RT+L3 on an Xbox pad, and F2; `none` turns one off). An input script can press the combo as a
 gamepad would; the keys bound to its buttons do not. While the free camera moves, the world goes on but the game gets
 no input, so Link stands where he was.
@@ -167,7 +167,7 @@ frame updates, the free camera drives the two that share the player camera's eye
 
 ## Mouse camera
 
-`mouse_mode = direct` (the default) turns the camera by the raw mouse motion on games 1.1.0, 1.2.1 and 1.4.3, through hooks in the game's camera code (`runtime/mouse_direct.c`, the `mouse_direct` sites of `recomp/patches-v110.txt`, `recomp/patches-v121.txt` and `recomp/patches-v143.txt`). None of them changes a step of the gamepad alone. The free-orbit camera receives raw-count
+`mouse_mode = direct` (the default) turns the camera by the raw mouse motion on games 1.1.0, 1.1.1, 1.2.1 and 1.4.3, through hooks in the game's camera code (`runtime/mouse_direct.c`, the `mouse_direct` sites of `recomp/patches-v110.txt`, `recomp/patches-v121.txt` and `recomp/patches-v143.txt`). None of them changes a step of the gamepad alone. The free-orbit camera receives raw-count
 angular increments at its final spherical-angle output: 0.08 degrees per count on both axes at sensitivity 1 (about
 14.3 cm a turn at 800 DPI), with no time multiplier, curve or carry into later frames. The controller's persistent pitch/yaw move with
 the output. Mouse input is removed from its stick path first, so the camera's later vertical signed-square curve and
@@ -234,7 +234,10 @@ strip on screen (L soothes the horse, turns menu tabs) leaves the mouse on the c
 (`menu_cursor = 0`) the screens are not read and the buttons alone decide.
 The horizontal quick lists (D-pad up/left/right: materials, shields and weapons) use separate 32 ms right-stick steps,
 with at least 32 ms of neutral between them. At sensitivity 1, 32 horizontal counts request a step; a large flick
-cannot queue continued scrolling after the mouse stops. Vertical movement is ignored in these lists. Switching or
+cannot queue continued scrolling after the mouse stops. Vertical movement is ignored in these lists by default; turning
+on `mouse_strip_vertical = 1` (*Vertical mouse in quick lists* on the Controls tab, live) enables the same discrete
+up/down right-stick steps for 2D quick-select mods such as Material Columns, picking only the dominant axis per step
+and clearing the orthogonal remainder so slight diagonal motion does not jump across axes. Switching or
 releasing a selector resets its cursor/step state without sending the last movement to the camera. Selector input is
 not consumed by the direct camera or Ultrahand hooks. The scroll wheel steps these lists too: each notch is one step,
 away from you to the left, towards you to the right.
@@ -250,7 +253,7 @@ work too.
 A step of the gamepad alone, with no mouse motion and no pitch the mouse holds, reaches the camera exactly as without
 the hooks.
 The mapping below is still used when the camera-input hook is unavailable or the game disables camera input.
-On 1.1.0 and 1.2.1 `mouse_aim_scale` has no effect (the bow-in-hand state is not read there).
+On 1.1.0, 1.1.1 and 1.2.1 `mouse_aim_scale` has no effect (the bow-in-hand state is not read there).
 
 In stick-emulation mode, mouse motion (raw input) becomes right-stick deflection. Each presented frame takes the counts moved since the last frame, divides by the frame time and sets the deflection to `counts per second * TOTK_MOUSE_SENS / 3000` of full, held for that frame, so the turn rate does not depend on the frame rate. This is not mouselook: the game's stick curve and dead zone still apply, so very slow movements do nothing and a fast flick saturates. The mouse deflection competes with the gamepad and arrow keys by the larger-deflection rule.
 
@@ -289,11 +292,13 @@ unless launched with `--profile`, `TOTK_PROFILE_DIR` or `--seconds`. A custom fo
 
 ## Quick save
 
-With `quicksave = 1` (off by default; the *Quick save and load* row of the Controls tab, live), on game 1.4.3, one key saves the game at once and another loads that save: F6 and F7 by default, the keys Half-Life has for them. No menu shows on the screen (`runtime/quicksave.c`). It is for the keyboard and the mouse only (a gamepad has no quick save button yet) and for game 1.4.3 only (the addresses below are 1.4.3's; on 1.2.1 the setting does nothing).
+With `quicksave = 1` (off by default; the *Quick save and load* row of the Game tab, live), on game 1.4.3, one key saves the game at once and another loads that save: F6 and F7 by default, the keys Half-Life has for them. No menu shows on the screen (`runtime/quicksave.c`). It is for the keyboard and the mouse only (a gamepad has no quick save button yet) and for game 1.4.3 only (the addresses below are 1.4.3's; on 1.2.1 the setting does nothing).
 
 Quick save asks the game for one of its own autosaves, the way its event graphs do: it calls the AutoSaveMgr's request with the kind the sequence node `OneShotAutoSaveMgrRequestAutoSave` uses, after the game's own check whether it would autosave now. That check also holds autosaves back for some ten minutes after the game's last one; quick save, being the player's own, skips that wait (it sets the AutoSaveMgr's timer to 0, and puts it back when the game says no for another reason), as Save in the System tab does. The game then saves as it does after a shrine or a story event, its autosave icon included, into one of its autosave slots: the oldest autosave is replaced, as by any autosave of the game. The commit of that save names the slot folder it wrote (`fs_save_commits` in `runtime/fs_host.c`), and quick save keeps a copy of it: `<profile>/quicksave/slot`, with the slot's name in `<profile>/quicksave/slot.txt`. *Game saved* shows at the top of the picture for a few seconds (`menu_toast`, `runtime/ui/menu.cpp`). The game can take the request and still hold the autosave back (seen once in a fight in the Depths); when no save commit comes within 5 s, quick save takes its request back, so the game does not save some time later on its own, and says it is not possible right now. The game's manual save is not touched.
 
 Quick load has no request in play to start from: the game starts a load only from its own load list (System tab) or its Game Over screen, and loads the slot that screen names. So quick load goes through the load list as a player with a controller would, but out of sight. *Loading the quick save* shows at the top of the picture, and from the next frames on the window keeps that picture (`gfx_present_hold` in `runtime/gfx_present.c`, as while the window is minimized) while quick load presses Plus, R until the System tab shows, Load, A on the list's first save and Load on the confirmation. From that confirmation on, every read the game makes of a file in a slot folder (`save:/slot_NN/<file>`) opens the quick save's file instead (`fs_save_read_from` in `runtime/fs_host.c`; the log names each one, `fs: quick load: ... read from ...`), so the game loads the quick save whichever slot the list offered first, and no slot of the save is written for it. The redirect ends with the load: once the game has read the quick save's files, its loading fade has closed and the HUD has been back for half a second (`quickload: slot reads go to the save again`); at once when a menu with the focus box opens, so a Load right after it lists and loads the slots as they are. The picture comes back with the game's loading fade, about 5 s after the key. When a step finds a screen it does not expect, or none within its time, the log names the step, B is pressed until no menu has the focus box, the picture comes back and the line says *Quick load failed*. The quick save stays in the profile, so F7 loads the same state again until F6 makes a new one.
+
+While a quick save or quick load is in progress, extra presses of either key are ignored. Wait for *Game saved* before pressing F7. After a quick load, wait until the HUD has been back for half a second before saving again.
 
 Both start only in play: a save loaded, the HUD (`PlayerStatus_00`) open, no menu with the focus box, no dialogue box and no loading fade. Anywhere else, and wherever the game itself would not autosave (a cutscene, an event, a fight), nothing happens but a line at the top of the picture (*Quick save is not possible right now*), and the log says why (`quicksave: not now: ...`). Without a quick save F7 says so. Quick save's calls into the game run on the game thread in its pad read, between two of its own calls; while quick load runs the game gets only its presses, not the player's input. While the setting is on its two keys reach no binding; with it off nothing changes and nothing is logged.
 
@@ -348,7 +353,10 @@ Steam overlay and Steam's menus (the Quick Access menu and the Steam menu in Ste
 they are open, and the presses meant for them must not reach the game too (#1462). Steam sets `SteamGameId` for its
 own games and for non-Steam shortcuts; the log then says `input: the gamepad pauses while the window has no focus`.
 `pad_background = 1` keeps the gamepad playing behind other windows under Steam too, `0` pauses it everywhere
-(`runtime/input.c`, `start`; read at start). On Windows the game window is not SDL's, and the gamepad always plays.
+(`runtime/input.c`, `sdl_start`; read at start). On Windows the game window is not SDL's, so there `auto` and `1` keep
+the gamepad playing, and with `0` the port itself clears buttons, triggers and sticks and stops feeding the gyro while
+another program's window is in front (`pad_main`); the game's own text entry window keeps the gamepad. The gamepad stays
+connected and rumble goes on. A button or trigger held when the game is back in front does nothing until it is released.
 
 ## Scripted input
 

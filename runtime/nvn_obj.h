@@ -157,7 +157,8 @@ typedef struct { int32_t stage, first, n, pad_; uint64_t src; uint64_t h[32]; } 
 typedef struct { int32_t face, value_mask, mask, ref, which; } p_stencil;  // which: 0 value mask 1 write mask 2 reference value
 typedef struct { float factor, units, clamp; } p_poly_offset;
 typedef struct { int32_t prim, first, count, base_instance, instances; } p_draw;   // TOTK: instances 0 = one instance (DrawArrays)
-typedef struct { int32_t prim, itype, count, base_vertex, base_instance, instances; uint64_t ibuf; } p_draw_idx;
+// grass_fade: base_instance is a fade word of host.h grass_fade_word, not the game's
+typedef struct { int16_t prim, grass_fade; int32_t itype, count, base_vertex, base_instance, instances; uint64_t ibuf; } p_draw_idx;
 typedef struct { int32_t x, y, z; uint64_t caller; } p_dispatch;   // caller: return address of the game call site (to locate the dispatcher)
 // OP_VIEW_MARK: kind 1 begin / 2 end of a game render stage, site = guest call site, arg = its first argument
 typedef struct { int32_t kind, pad; uint64_t site, arg; float view[96]; } p_view_mark;   // view: kind 3 only, the last 8 versions of the main camera, newest first (the game runs ahead of the recording)

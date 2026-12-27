@@ -122,6 +122,7 @@ static const char *const known[] = {
     "CUBEMAP_DIV",
     "DEMOTE",
     "DESC_TEMPLATE",
+    "DESTRUCT_GUARD",
     "DESWIZZLE",
     "DEVICE_PROFILE",
     "DIALOGUE_CLICK",
@@ -148,15 +149,21 @@ static const char *const known[] = {
     "DRAWPLAN_CHECK",
     "DRAW_DISTANCE",
     "DRAW_MEMO",
+    "DRAW_RUNS",
     "DUMP",
     "DUMP_BUF",
     "DUMP_DIR",
     "DUMP_LOG",
     "DYNAMIC_RES",
     "DYN_DELTA",
+    "ELIDE_TEX_ISNAN",
     "EXEFS",
     "EXIT_BUTTONS",
     "FEEDBACK",
+    "FEEDBACK_BOUNDS",
+    "FEEDBACK_DEPTH_FIRST",
+    "FEEDBACK_NARROW",
+    "FEEDBACK_SPLIT",
     "FG_ASYNC_FLIP",
     "FG_DEBUG",
     "FG_OBJECTS",
@@ -187,10 +194,14 @@ static const char *const known[] = {
     "FREECAM_PATCH",
     "FREEZE_IDLE",
     "FREE_CORES",
+    "FSR3_CHAR_MASK",
     "FSR3_DEBUG",
+    "FSR3_SKIP_SPD_CLEAR",
     "FSR3_VIEW",
     "FSR4_DEBUG",
+    "FSR_R11G11B10",
     "FSR_SHARPNESS",
+    "FS_ELIDE",
     "FULLSCREEN",
     "FXAA",
     "GAMEPLAY_DISTANCE_SENSITIVITY",
@@ -208,9 +219,11 @@ static const char *const known[] = {
     "GAMEPLAY_WEAPON_WHEEL",
     "GPL",
     "GPL_DRAW_BUILD",
+    "GPL_PUSH",
     "GPU",
     "GPU_INDEX",
     "GPU_NAME",
+    "GRASS_FADE",
     "GRASS_RANGE",
     "GYRO_AUTO_BIAS",
     "GYRO_BIAS_PAD",
@@ -244,6 +257,7 @@ static const char *const known[] = {
     "LOCALE",
     "LOD_GUARD",
     "LOD_STEADY",
+    "LOOP_CHECKPOINT",
     "LSTICK_DEADZONE",
     "MAP_CLICK",
     "MAP_VIEW_PATCH",
@@ -262,6 +276,9 @@ static const char *const known[] = {
     "MINIMAL_LAYOUT",
     "MIRROR_GAP",
     "MIRROR_LAZY",
+    "MIRROR_RETRY_PACE",
+    "MIRROR_SPARSE",
+    "MIRROR_STG_POOL",
     "MODS_DIR",
     "MODS_DISABLED",
     "MODS_NO_CODE",
@@ -276,6 +293,7 @@ static const char *const known[] = {
     "MOUSE_DIRECT_PATCH",
     "MOUSE_MODE",
     "MOUSE_SENS",
+    "MOUSE_STRIP_VERTICAL",
     "MOVIE_ASPECT",
     "MOVIE_HOST",
     "MOVIE_PACE",
@@ -287,9 +305,12 @@ static const char *const known[] = {
     "MVOBJ_EXEC",
     "MVOBJ_NOC4",
     "MVOBJ_ONLY",
+    "MVOBJ_SURFACE",
     "MVOBJ_TIMES",
     "MVPREV_CHECK",
     "MVPREV_GROW",
+    "MVPREV_ID",
+    "MVPREV_ID_LOG",
     "MVPREV_SKIP",
     "MVPREV_TRUST",
     "MV_CHECK",
@@ -314,6 +335,7 @@ static const char *const known[] = {
     "PERF_SLOW_MS",
     "PIPELINE_CACHE",
     "PIPE_CACHE_LOCK",
+    "PIPE_FAST_ONLY",
     "PIPE_ICON_WAIT",
     "PIPE_KEEP",
     "PIPE_MEMO",
@@ -322,10 +344,12 @@ static const char *const known[] = {
     "PIPE_SKIP",
     "PIPE_SYNC",
     "PIPE_WAIT",
+    "PIPE_WAYS",
     "PLUGIN_TICK_OFFSET",
     "PLUGIN_TRACE",
     "POINTER_IMAGE",
     "POOL_FINI_MARKER",
+    "PRESENT_LOCK_SPLIT",
     "PRESENT_READY",
     "PREWARM_XLATE",
     "PROBE_MOVIE",
@@ -380,7 +404,9 @@ static const char *const known[] = {
     "REPLAY_STATE_CHECK",
     "REPLAY_WORKERS",
     "REPORT_GUARD",
+    "RESHADE_DEPTH",
     "RESOLVE_CHECK",
+    "RESTART_ACCESS",
     "RESTART_WAIT",
     "RESTBL_CACHE",
     "ROMFS",
@@ -391,6 +417,7 @@ static const char *const known[] = {
     "ROMFS_PROOF_DIR",
     "ROMFS_VERIFY",
     "RSTICK_DEADZONE",
+    "RT_FMT_LIST",
     "RUMBLE",
     "RUMBLE_CURVE",
     "RUMBLE_STRENGTH",
@@ -422,6 +449,8 @@ static const char *const known[] = {
     "SPLIT_ALT_US",
     "SPLIT_DRAWS",
     "SPLIT_US",
+    "SPLIT_VISIBILITY",
+    "STARTUP_MONITOR",
     "STICK_DEADZONE",
     "STICK_SENS",
     "SWKBD_ANSWER",
@@ -445,14 +474,18 @@ static const char *const known[] = {
     "TOGGLE_ZL",
     "TRACE",
     "TXD_TRANSPOSE",
+    "UBO_LEAN",
     "UBO_SNAPSHOT",
     "UB_OVERLAY",
     "UB_OVERLAY_OUT",
     "UB_REUSE",
     "UPSCALER",
+    "UPSCALER_FXAA",
     "USNAP_FAST",
+    "USNAP_WORKER",
     "VB_USED",
     "VERT_PLUS",
+    "VKBASALT",
     "VK_DYN_A2C",
     "VK_DYN_VERTEX",
     "VK_FILL_LIMIT_MIB",
@@ -583,6 +616,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"LIGHTNING_FIX", "frame rate"},
     {"HORSE_SPUR_CHIME_FIX", "frame rate"},
     {"FULLSCREEN", "display"},
+    {"STARTUP_MONITOR", "display"},
     {"WINDOW_SIZE", "display"},
     {"PERF_OVERLAY", "display"},
     {"VK_PRESENT", "display"},
@@ -614,6 +648,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"SCENE_UPSCALER", "display"},
     {"DLAA", "display"},
     {"DLSS", "display"},
+    {"FSR3_CHAR_MASK", "display"},
     {"FSR_SHARPNESS", "display"},
     {"DLSS_PRESET", "display"},
     {"DLSS_CHAR_MASK", "display"},
@@ -622,6 +657,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"DLAA_EFFECTS_AFTER", "display"},
     {"REFLEX", "display"},
     {"FXAA", "display"},
+    {"UPSCALER_FXAA", "display"},
     {"DEVICE_PROFILE", "display"},
     {"ASSUME_FOCUS", "display"},
     {"COOP_CHARACTER", "game modifications"},
@@ -730,8 +766,10 @@ static const struct { const char *key, *section; } sections[] = {
     {"SHADOW_SCALE", "display"},
     {"SHADOW_RANGE", "display"},
     {"SHADOW_CASCADE_BLEND", "display"},
+    {"GRASS_FADE", "display"},
     {"GRASS_RANGE", "display"},
     {"CONTACT_SHADOWS", "display"},
+    {"RESHADE_DEPTH", "display"},
     {"PCSS", "display"},
     {"MODS_DIR", "mods"},
     {"MODS_ORDER", "mods"},
@@ -739,6 +777,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"MODS_NO_CODE", "mods"},
     {"MODS_REBUILD", "mods"},
     {"MODS_WITHOUT_CODE", "mods"},
+    {"RESTBL_CACHE", "mods"},
     {"TEX_HEAP_EXTRA_MB", "mods"},
     {"MENU_LANG", "language"},
     {"MENU_FONT_FONTCONFIG", "language"},
@@ -750,6 +789,8 @@ static const struct { const char *key, *section; } sections[] = {
     {"VOLUME_VOICE", "audio"},
     {"AUDIO_CHANNELS", "audio"},
     {"AUDIO_DEVICE", "audio"},
+    {"AUDIO_PREFILL_MS", "audio"},
+    {"PCORE", "performance"},
     {"MOTION", "input"},
     {"FRAME_GYRO", "input"},
     {"MOTION_MOUSE", "input"},
@@ -782,6 +823,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"MOUSE_MODE", "input"},
     {"MOUSE_SENS", "input"},
     {"MOUSE_AIM_SCALE", "input"},
+    {"MOUSE_STRIP_VERTICAL", "input"},
     {"WALK_KEY", "input"},
     {"TOGGLE_ZL", "input"},
     {"WALK_SCALE", "input"},
@@ -816,6 +858,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"BIND_SHAKE", "input"},
     {"ASYNC_PREEMPT", "performance"},
     {"HOST_CHECKPOINT", "performance"},
+    {"LOOP_CHECKPOINT", "performance"},
     {"REPLAY_ASYNC", "performance"},
     {"REPLAY_WORKERS", "performance"},
     {"FREE_CORES", "performance"},
@@ -824,15 +867,22 @@ static const struct { const char *key, *section; } sections[] = {
     {"PIPE_SKIP", "performance"},
     {"PIPE_ICON_WAIT", "performance"},
     {"BARRIER_MERGE", "performance"},
+    {"FEEDBACK_BOUNDS", "performance"},
+    {"FEEDBACK_DEPTH_FIRST", "performance"},
+    {"FEEDBACK_NARROW", "performance"},
+    {"FEEDBACK_SPLIT", "performance"},
     {"LIB_PREBUILD", "performance"},
     {"LIB_PREBUILD_THREADS", "performance"},
     {"PIPE_PREBUILD", "performance"},
+    {"PIPE_FAST_ONLY", "performance"},
     {"PREWARM_XLATE", "performance"},
     {"GPL", "performance"},
+    {"GPL_PUSH", "performance"},
     {"ASTC", "performance"},
     {"MEMORY", "performance"},
     {"MIRROR_LAZY", "performance"},
     {"CUBEMAP_DIV", "performance"},
+    {"ELIDE_TEX_ISNAN", "performance"},
     {"TEX_ALIAS", "performance"},
     {"TEX_VRAM_PRESSURE", "performance"},
     {"TEX_RELEASED_MIB", "performance"},
@@ -851,9 +901,14 @@ static const struct { const char *key, *section; } sections[] = {
     {"MEMX", "performance"},
     {"BIND_INC", "performance"},
     {"BIND_FAST", "performance"},
+    {"UBO_LEAN", "performance"},
     {"DRAW_MEMO", "performance"},
+    {"DRAW_RUNS", "performance"},
     {"USNAP_FAST", "performance"},
+    {"USNAP_WORKER", "performance"},
+    {"RESTART_ACCESS", "performance"},
     {"PIPE_KEEP", "performance"},
+    {"PIPE_WAYS", "performance"},
     {"PROG_TRIM", "performance"},
     {"REC_COPY", "performance"},
     {"TEX_MEMO", "performance"},
@@ -865,6 +920,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"PUSH_SKIP", "performance"},
     {"SPLIT_DRAWS", "performance"},
     {"SPLIT_US", "performance"},
+    {"SPLIT_VISIBILITY", "performance"},
     {"VK_VALIDATION", "performance"},
     {"VK_DYN_VERTEX", "performance"},
     {"VK_DYN_A2C", "performance"},
@@ -873,6 +929,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"ABILITY_GUARD", "performance"},
     {"REPORT_GUARD", "performance"},
     {"AUTOBUILD_GUARD", "performance"},
+    {"DESTRUCT_GUARD", "performance"},
     {"TRACE", "diagnostics"},
     {"FLIGHT", "diagnostics"},
     {"PASS_CRUMBS", "diagnostics"},
@@ -909,6 +966,7 @@ static const struct { const char *key, *section; } sections[] = {
 static const CfgMeta metas[] = {
     // Screen
     {"FULLSCREEN", "0", "0|1", LIVE},
+    {"STARTUP_MONITOR", "0", NULL, RESTART},
     {"WINDOW_SIZE", "1920x1080", NULL, LIVE},
     {"VK_PRESENT", "mailbox", "mailbox|fifo|immediate", LIVE},
     {"GPU_INDEX", "", NULL, RESTART},
@@ -923,14 +981,16 @@ static const CfgMeta metas[] = {
     {"SCENE_UPSCALER", "off", "off|dlss|fsr3|fsr4|xess", RESTART},
     {"DLAA", "0", "0|1", RESTART},
     {"DLSS", "dlaa", "dlaa|quality|balanced|performance|ultra_performance", LIVE},
+    {"FSR3_CHAR_MASK", "0", "0..100", LIVE},
     {"FSR_SHARPNESS", "80", "0..100", LIVE},   // vk_dlaa.c fsr_evaluate
-    {"DLSS_PRESET", "default", "default|k|j", LIVE},
+    {"DLSS_PRESET", "default", "default|k|j|m|l", LIVE},
     {"DLSS_FIXED_EXPOSURE", "0", "0|1", LIVE},
     {"DLSS_LOD_BIAS", "-1", "-1..0", LIVE},   // vk_dlaa.c dlss_mode
     {"DLAA_EFFECTS_AFTER", "0", "0|1", LIVE},
     {"DLSS_CHAR_MASK", "65", "0|35|65|100", LIVE},
     {"REFLEX", "off", "off|auto|on|boost", RESTART},
     {"FXAA", "1", "0|1", LIVE},
+    {"UPSCALER_FXAA", "0", "0|1", LIVE},   // vk_dlaa.c scene_fxaa_copy
     {"LOD_STEADY", "0", "0|1", RESTART},   // sets steady
     {"ASPECT", "fit", "fit|stretch", LIVE},
     {"MOVIE_ASPECT", "keep", "keep|stretch", LIVE},
@@ -954,8 +1014,10 @@ static const CfgMeta metas[] = {
     {"SHADOW_SCALE", "1", "1..4", RESTART},
     {"SHADOW_RANGE", "100", "50..400", RESTART},
     {"SHADOW_CASCADE_BLEND", "0", "0|1", RESTART},
+    {"GRASS_FADE", "0", "0|1", LIVE},   // frame_rate.c grass_fade_live
     {"GRASS_RANGE", "100", "50..400", RESTART},
     {"CONTACT_SHADOWS", "0", "0..100", RESTART},
+    {"RESHADE_DEPTH", "0", "0|1", RESTART},   // vk_reshade.c, reshade_link.cpp
     {"PCSS", "0", "0..200", RESTART},
     // Game
     {"FPS_LIMIT", "60", "30|40|45|60|72|80|90|120|144|display", LIVE},
@@ -967,6 +1029,10 @@ static const CfgMeta metas[] = {
     {"CLOTH_REALTIME", "1", "0|1", RESTART},
     {"MODS_REBUILD", "auto", "auto|off", RESTART},
     {"MODS_WITHOUT_CODE", "0", "0|1", RESTART},   // 1: a mod is used without the code module it cannot run (mods.c)
+    {"RESTBL_CACHE", "0", "0|1", RESTART},   // romfs.c: reuse merged resource size table across starts
+    {"TEX_HEAP_EXTRA_MB", "0", NULL, RESTART},
+    {"AUDIO_PREFILL_MS", "20", NULL, RESTART},
+    {"PCORE", "1", "0|1", RESTART},
     {"AI_TURN_FIX", "1", "0|1", RESTART},   // romfs.c: 1.2.1 Colgera turn rate
     {"HIGHFPS_FIX", "1", "0|1", RESTART},
     {"CLIMB_FIX", "1", "0|1", RESTART},
@@ -1056,6 +1122,7 @@ static const CfgMeta metas[] = {
     {"MOUSE_MODE", "direct", "stick|direct", LIVE},
     {"MOUSE_SENS", "1", "0..10", LIVE},
     {"MOUSE_AIM_SCALE", "1", "0.1..3", LIVE},
+    {"MOUSE_STRIP_VERTICAL", "0", "0|1", LIVE},   // input.c: vertical mouse steps in D-pad quick lists (2D strip mods)
     {"MENU_CURSOR", "1", "0|1", LIVE},
     {"MAP_CLICK", "0", "0|1", LIVE},   // input.c: the left mouse button is A on the Purah Pad's map
     {"DIALOGUE_CLICK", "0", "0|1", LIVE},   // menu_cursor.c: in a dialogue box left click is B, right click A
@@ -1100,6 +1167,7 @@ static const CfgMeta metas[] = {
     // Advanced: scheduling
     {"ASYNC_PREEMPT", "1", "0|1|2", RESTART},
     {"HOST_CHECKPOINT", "1", "0|1", RESTART},
+    {"LOOP_CHECKPOINT", "1", "0|1", RESTART},
     {"REPLAY_ASYNC", "0", "0|1", RESTART},
     {"REPLAY_WORKERS", "0", "0..16", RESTART},
     {"REPLAY_CHUNKS", "0", "0..64", RESTART},
@@ -1120,17 +1188,24 @@ static const CfgMeta metas[] = {
     {"PIPE_SKIP", "fullscreen", "strict|any|fullscreen", RESTART},
     {"PIPE_ICON_WAIT", "1", "0|1", RESTART},
     {"BARRIER_MERGE", "1", "0|1", RESTART},
+    {"FEEDBACK_BOUNDS", "1", "0|1|force|check|ab", RESTART},
+    {"FEEDBACK_DEPTH_FIRST", "1", "0|1|ab", RESTART},
+    {"FEEDBACK_NARROW", "1", "0|1|ab", RESTART},
+    {"FEEDBACK_SPLIT", "1", "0|1|ab", RESTART},
     {"LIB_PREBUILD", "1", "0|1", RESTART},
     {"LIB_PREBUILD_THREADS", "", "1..64", RESTART},
     {"PIPE_PREBUILD", "1", "0|1", RESTART},
+    {"PIPE_FAST_ONLY", "0", "0|1", RESTART},
     {"PREWARM_XLATE", "", "1..64", RESTART},
     {"GPL", "1", "0|1", RESTART},
+    {"GPL_PUSH", "1", "0|1", RESTART},
     // textures and memory
     {"ASTC", "auto", "auto|gpu|native|cpu", RESTART},
     {"MEMORY", "auto", "auto|import|mirror|verify", RESTART},
     // vk_memory.c lazy granules: 1 copies only the 64 KiB granules of a mirror the replay uses; count and poison test it
     {"MIRROR_LAZY", "0", "0|1|count|poison", RESTART},
     {"CUBEMAP_DIV", "0", "0|1|ab", RESTART},   // frame_rate.c: throttle 1.4.3 cubemap/IBL probe updates to 30 Hz
+    {"ELIDE_TEX_ISNAN", "0", "0|1", RESTART},   // vk_pipeline.c spirv_elide_tex_isnan
     {"TEX_ALIAS", "1", "0|1", RESTART},
     {"TEX_VRAM_PRESSURE", "90", "0..100", RESTART},
     {"TEX_RELEASED_MIB", "256", "0..65536", RESTART},
@@ -1146,6 +1221,7 @@ static const CfgMeta metas[] = {
     {"ABILITY_GUARD", "1", "0|1", RESTART},
     {"REPORT_GUARD", "1", "0|1", RESTART},
     {"AUTOBUILD_GUARD", "1", "0|1", RESTART},
+    {"DESTRUCT_GUARD", "1", "0|1", RESTART},
     // render fixes
     {"LOD_GUARD", "1", "0|1", RESTART},
     {"FIX_C0", "1", "0|1", RESTART},
@@ -1158,9 +1234,14 @@ static const CfgMeta metas[] = {
     // The group switches (GROUPS below): a member read takes its group's row when the group is unset (cfg_get)
     {"BIND_INC", "1", "0|1|check|ab", RESTART},
     {"BIND_FAST", "1", "0|1|check|ab", RESTART},
+    {"UBO_LEAN", "1", "0|1|check|ab", RESTART},
     {"DRAW_MEMO", "1", "0|1|check|ab", RESTART},
+    {"DRAW_RUNS", "1", "0|1|ab", RESTART},
     {"USNAP_FAST", "1", "0|1|check|ab", RESTART},
+    {"USNAP_WORKER", "0", "0|1|ab", RESTART},
+    {"RESTART_ACCESS", "1", "0|1|ab", RESTART},   // vk_exec.c: Intel GPUs on the feedback restart path only
     {"PIPE_KEEP", "1", "0|1|check|ab", RESTART},
+    {"PIPE_WAYS", "1", "0|1|ab", RESTART},
     {"PROG_TRIM", "1", "0|1|check|ab", RESTART},
     {"REC_COPY", "1", "0|1|check|ab", RESTART},
     {"TEX_MEMO", "1", "0|1", RESTART},
@@ -1170,6 +1251,7 @@ static const CfgMeta metas[] = {
     {"PUSH_SKIP", "1", "0|1", RESTART},
     {"SPLIT_DRAWS", "64", "0..1000", RESTART},
     {"SPLIT_US", "1000", "0..20000", RESTART},
+    {"SPLIT_VISIBILITY", "1", "0|1|ab", RESTART},
     // Vulkan
     {"VK_VALIDATION", "0", "0|1", RESTART},
     {"VK_DYN_VERTEX", "", "0|1", RESTART},
@@ -1251,6 +1333,16 @@ static void migrate(void) {
            prompts ? prompts->value : "xbox");
 }
 
+// The setup accepts CR, LF and CRLF. Use the same boundaries when reading settings and editing the file.
+static size_t line_size(const char *s, size_t n, size_t *body) {
+    size_t i = 0;
+    while (i < n && s[i] != '\r' && s[i] != '\n') i++;
+    *body = i;
+    if (i < n && s[i] == '\r') i++;
+    if (i < n && s[i] == '\n') i++;
+    return i;
+}
+
 int cfg_load(const char *path) {
     clear();
     uint64_t size = 0;
@@ -1258,9 +1350,10 @@ int cfg_load(const char *path) {
     if (!data) return 0;
     char *p = (char *)data;
     if (size >= 3 && !memcmp(p, "\xEF\xBB\xBF", 3)) p += 3;   // editors add a BOM
-    for (int line = 1; *p; line++) {
-        char *eol = strchr(p, '\n');
-        if (eol) *eol = 0;
+    const char *end = (char *)data + size;
+    for (int line = 1; p < end && *p; line++) {
+        size_t body, span = line_size(p, (size_t)(end - p), &body);
+        p[body] = 0;
         char *s = trim(p);
         char *eq = strchr(s, '=');
         if (*s && *s != '#' && *s != ';' && *s != '[') {
@@ -1270,8 +1363,7 @@ int cfg_load(const char *path) {
                 add(trim(s), trim(eq + 1), line);
             }
         }
-        if (!eol) break;
-        p = eol + 1;
+        p += span;
     }
     free(data);
     migrate();
@@ -1622,6 +1714,27 @@ const char *cfg_value(const char *name) {
     return m->def;
 }
 
+// Check both components before narrowing. Scanning straight into a 32-bit integer can turn a huge
+// dimension into a valid preset, and accepting a prefix lets the menu and the renderer disagree.
+static int parse_display_size(const char *text, int window, unsigned out[2]) {
+    char *end;
+    long w = strtol(text, &end, 10);
+    if (end == text || *end != 'x' || w < (window ? 640 : 1280) || w > 7680) return 0;
+    const char *height = end + 1;
+    long h = strtol(height, &end, 10);
+    if (end == height || *end || h < (window ? 360 : 720) || h > 4320) return 0;
+    out[0] = (unsigned)w;
+    out[1] = (unsigned)h;
+    return 1;
+}
+
+int cfg_display_size(const char *name, unsigned out[2]) {
+    int window = !strcmp(name, "TOTK_WINDOW_SIZE");
+    if (parse_display_size(cfg_value(name), window, out)) return 1;
+    parse_display_size(cfg_meta(name)->def, window, out);
+    return 0;
+}
+
 // The row's default as a number, for a set value that does not parse.
 static double default_number(const char *name) {
     return strtod(cfg_meta(name)->def, NULL);
@@ -1648,20 +1761,19 @@ int cfg_perf_overlay_pad_enabled(void) {
 }
 
 // ---- cfg_save: the file as lines, each with its line ending
-typedef struct { const char *s; size_t n; } Line;   // n includes the '\n' (and '\r') when present
+typedef struct { const char *s; size_t n, body; } Line;   // n includes the line ending, body excludes it
 
 static int line_count(const char *p, size_t size) {
     int n = 0;
-    for (size_t i = 0; i < size; i++) n += p[i] == '\n';
-    return n + 1;
+    for (size_t at = 0, body; at < size; n++) at += line_size(p + at, size - at, &body);
+    return n;
 }
 
 // The line's text without its ending, BOM and surrounding blanks, into out.
 static void line_text(const Line *l, int first, char *out, size_t cap) {
-    size_t n = l->n;
+    size_t n = l->body;
     const char *s = l->s;
     if (first && n >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) s += 3, n -= 3;
-    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
     if (n >= cap) n = cap - 1;
     memcpy(out, s, n);
     out[n] = 0;
@@ -1762,15 +1874,15 @@ int cfg_save_to(const char *path) {
     int *replace = malloc(sizeof(int) * ((size_t)nl + 1)), *after_key = malloc(sizeof(int) * (size_t)(n + 1));
     char *drop = calloc((size_t)nl + 1, 1);   // lines of a reset key
     if (!lines || !replace || !after_key || !drop) rt_fatal("cfg: out of memory writing totk.ini");
-    for (int i = 0, at = 0; i < nl; i++) {
-        size_t start = (size_t)at;
-        while ((uint64_t)at < size && text[at] != '\n') at++;
-        if ((uint64_t)at < size) at++;
-        lines[i] = (Line){text + start, (size_t)at - start};
+    size_t at = 0;
+    const char *eol = "\n";   // new lines follow the first ending; existing lines retain their own
+    for (int i = 0; i < nl; i++) {
+        size_t body, span = line_size(text + at, size - at, &body);
+        lines[i] = (Line){text + at, span, body};
+        if (i == 0 && span > body) eol = span - body == 2 ? "\r\n" : text[body] == '\r' ? "\r" : "\n";
+        at += span;
         replace[i] = -1;
     }
-    if (nl && !lines[nl - 1].n) nl--;   // the text ended with a newline: no last empty line
-    const char *eol = data && strstr(text, "\r\n") ? "\r\n" : "\n";
     char t[1024], k[128], sec[128];
     for (int e = 0; e < n; e++) {
         after_key[e] = -2;   // -2 clean, -1 append in a new section at the end, >= 0 insert after that line
@@ -1807,7 +1919,8 @@ int cfg_save_to(const char *path) {
     Out o = {0};
     for (int i = 0; i < nl; i++) {
         if (drop[i]) {
-            // the line leaves the file; keys inserted after it still need a line ending before them
+            // A reset removes the key, not the file's UTF-8 marker.
+            if (i == 0 && size >= 3 && !memcmp(text, "\xEF\xBB\xBF", 3)) put(&o, text, 3);
         } else if (replace[i] >= 0) {
             // keep the line's indentation and key spelling, put the new value after " = "
             const char *s = lines[i].s;
@@ -1819,14 +1932,13 @@ int cfg_save_to(const char *path) {
             put(&o, s, kn);
             puts_(&o, " = ");
             puts_(&o, entries[replace[i]].value);
-            int had_eol = len && s[len - 1] == '\n';
-            if (had_eol) puts_(&o, eol);
+            put(&o, lines[i].s + lines[i].body, lines[i].n - lines[i].body);
         } else {
             put(&o, lines[i].s, lines[i].n);
         }
         for (int e = 0; e < n; e++)
             if (after_key[e] == i) {
-                if (o.n && o.buf[o.n - 1] != '\n') puts_(&o, eol);
+                if (o.n && o.buf[o.n - 1] != '\n' && o.buf[o.n - 1] != '\r') puts_(&o, eol);
                 put_entry(&o, &entries[e], eol);
             }
     }
@@ -1834,7 +1946,7 @@ int cfg_save_to(const char *path) {
     for (int e = 0; e < n; e++) {
         if (after_key[e] != -1) continue;
         const char *want = section_of(entries[e].key);
-        if (o.n && o.buf[o.n - 1] != '\n') puts_(&o, eol);
+        if (o.n && o.buf[o.n - 1] != '\n' && o.buf[o.n - 1] != '\r') puts_(&o, eol);
         if (want) {
             if (o.n) puts_(&o, eol);
             puts_(&o, "[");

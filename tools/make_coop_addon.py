@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build Windows and Linux add-on + standalone server releases for TotK Recomp Multiplayer (v2.1.0-rc2 on v0.5.4).
+"""Build Windows and Linux add-on + standalone server releases for TotK Recomp Multiplayer (v2.2.0-rc1 on v0.6.0-rc2).
 
 Usage:
-    python3 tools/make_coop_addon.py --os linux --upstream-setup /path/to/unpacked-TotK-Setup-0.5.4 \
+    python3 tools/make_coop_addon.py --os linux --upstream-setup /path/to/unpacked-TotK-Setup-0.6.0-rc2 \
         --out build/coop-release [--sniper-sysroot /path/to/sniper-sysroot] [--astcenc PATH] [--verify]
-    python  tools/make_coop_addon.py --os windows --upstream-setup C:\\path\\to\\TotK-Setup-0.5.4 \
+    python  tools/make_coop_addon.py --os windows --upstream-setup C:\\path\\to\\TotK-Setup-0.6.0-rc2 \
         --out build/coop-release [--astcenc PATH] [--verify]
 
 No Nintendo game files, keys, or saves are read or packaged.
@@ -30,10 +30,10 @@ import addon_install  # noqa: E402
 import lines as code_lines  # noqa: E402
 import modules  # noqa: E402
 
-UPSTREAM_TAG = 'v0.5.4'
-UPSTREAM_URL = 'https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.5.4'
-DEFAULT_UPSTREAM_VERSION = '0.5.4+b0bafd03'
-DEFAULT_VERSION = '2.1.0-rc2-v0.5.4'
+UPSTREAM_TAG = 'v0.6.0-rc2'
+UPSTREAM_URL = 'https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.6.0-rc2'
+DEFAULT_UPSTREAM_VERSION = '0.6.0-rc2+233ecfc3'
+DEFAULT_VERSION = '2.2.0-rc1-v0.6.0-rc2'
 CORE_LEVEL = 9
 
 # Repo paths that belong to repo-only tooling/tests and do not go into the player add-on payload.
@@ -399,7 +399,7 @@ def main():
     ap.add_argument('--os', dest='target_os', choices=('linux', 'windows'),
                     default='windows' if os.name == 'nt' else 'linux')
     ap.add_argument('--upstream-setup', type=Path, required=True,
-                    help='unpacked official TotK-Setup-0.5.3 folder')
+                    help='unpacked official TotK-Setup-0.6.0-rc2 folder')
     ap.add_argument('--sniper-sysroot', type=Path,
                     help='optional full Steam Runtime 3 sniper sysroot (Linux) to auto-capture missing build-deps headers')
     ap.add_argument('--astcenc', type=Path, help='optional astcenc / astcenc.exe binary to bundle')
@@ -473,7 +473,7 @@ def main():
         elif owner == 'coop':
             copy_file(p, p_mod / rel)
 
-    # 4. Populate non-runtime changed/added files vs v0.5.3
+    # 4. Populate non-runtime changed/added files vs v0.6.0-rc2
     for rel in git_changed_since_upstream():
         if rel.startswith('runtime/') or rel in SKIP_FILES or any(rel.startswith(px) for px in SKIP_PREFIXES):
             continue

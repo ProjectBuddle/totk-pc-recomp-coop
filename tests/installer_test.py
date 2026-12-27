@@ -351,6 +351,17 @@ class RenamedVersionTest(unittest.TestCase):
         self.assertEqual(self.ctx.state['version'], '1.4.3')
         self.assertEqual(self.ctx.state['steps']['extract']['key'], 'recorded by 0.2.8')
 
+    def test_real_1_1_1_keeps_its_name(self):
+        """An install whose main is not the 1.1.0 one is the real 1.1.1 update (0x30000)."""
+        (self.ctx.dest / 'exefs').mkdir()
+        (self.ctx.dest / 'exefs' / 'main').write_bytes(b'not the 1.1.0 main')
+        steps.migrate_state(self.ctx)
+        self.assertEqual(steps.game_version(self.ctx), '1.1.1')
+        self.assertEqual(steps.version_tag(steps.game_version(self.ctx)), 'v111')
+        self.assertEqual(steps.expected_update(self.ctx)['version'], 0x30000)
+        self.assertTrue(self.ctx.layout.patches(steps.game_version(self.ctx)).is_file())
+        self.assertEqual(self.ctx.state['steps']['extract']['key'], 'recorded by 0.2.8')
+
 
 class ExtractCacheTest(unittest.TestCase):
     """An extraction copied to another OS stays (#1625): the key ignores CRLF in the expected file, and a RomFS whose
@@ -845,6 +856,63 @@ class IniTest(unittest.TestCase):
         out = ini.set_language(self.EXAMPLE, 'zh-CN')
         self.assertEqual(ini.get_language(out), 'zh-Hans')
         self.assertEqual(ini.get_language(ini.set_language(out, 'zh-TW')), 'zh-Hant')
+
+    def test_language_edits_keep_line_endings_and_bom(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            for ending in (b'\n', b'\r\n', b'\r'):
+                with self.subTest(ending=ending):
+                    original = b'\xef\xbb\xbflang = ja' + ending + b'# keep\r\nvolume = 30\n; no newline'
+                    path.write_bytes(original)
+                    ini.write(folder, 'de')
+                    self.assertEqual(path.read_bytes(), original.replace(b'ja', b'de'))
+                    ini.write(folder, 'auto')
+                    self.assertEqual(path.read_bytes(), original.replace(b'lang = ja' + ending, b''))
+
+    def test_language_insertions_and_unterminated_lines(self):
+        self.assertEqual(ini.set_language('[language]\r\n# lang = ja\rvolume = 25', 'de'),
+                         '[language]\r\nlang = de\rvolume = 25')
+        self.assertEqual(ini.set_language('volume = 25\r\n[language]', 'de'),
+                         'volume = 25\r\n[language]\r\nlang = de\r\n')
+        self.assertEqual(ini.set_language('volume = 25\rmotion = 0', 'de'),
+                         'volume = 25\rmotion = 0\r\r[language]\rlang = de\r')
+        self.assertEqual(ini.set_language('lang = ja', 'de'), 'lang = de')
+        self.assertEqual(ini.set_language('lang = ja\r\nTOTK_LANG = de\r# keep', 'auto'), '# keep')
+
+    def test_unchanged_language_does_not_replace_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            original = b'\xef\xbb\xbf[language]\r\nTOTK_LANG = "ja"\r\n# keep'
+            path.write_bytes(original)
+            with mock.patch.object(ini.os, 'replace') as replace:
+                ini.write(folder, 'ja')
+                replace.assert_not_called()
+            self.assertEqual(path.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file permissions')
+    def test_language_write_keeps_existing_permissions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            path.write_bytes(b'lang = ja\n')
+            path.chmod(0o640)
+            ini.write(folder, 'de')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+    def test_language_update_preserves_unrelated_temp_and_cleans_up_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'totk.ini'
+            other = path.with_name('totk.ini.tmp')
+            path.write_bytes(b'lang = ja\n')
+            other.write_bytes(b'other work')
+            with mock.patch.object(ini.os, 'replace', side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    ini.write(folder, 'fr')
+            self.assertEqual(path.read_bytes(), b'lang = ja\n')
+            self.assertEqual(other.read_bytes(), b'other work')
+            self.assertEqual(set(path.parent.iterdir()), {path, other})
+            ini.write(folder, 'fr')
+            self.assertEqual(other.read_bytes(), b'other work')
+            self.assertEqual(path.read_bytes(), b'lang = fr\n')
 
     def test_write_keeps_user_lines(self):
         with tempfile.TemporaryDirectory() as d:

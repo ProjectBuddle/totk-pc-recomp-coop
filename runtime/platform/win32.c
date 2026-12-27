@@ -346,7 +346,7 @@ uint32_t plat_cpu_usable(void) {
 // mask, except that processors the system reserves for itself are left out instead of failing. Nothing is selected
 // on a CPU with one efficiency class, or when the affinity already leaves only P-cores or only E-cores. LAS Recomp
 // does the same for its game, render and vsync threads (runtime/platform/windows.c plat_thread_perf_core).
-// Nothing is selected either below PC_MIN_CORES physical P-cores (an i5-1235U or Core 3 100U has 2): the five bound
+// Nothing is selected either below PC_MIN_CORES physical P-cores (an i5-1235U or Core 3 100U has 2): the six bound
 // threads (perf_core_thread) and a spinning recorder would crowd two cores and their hyperthreads while the E-cores
 // stay idle, which can be slower than letting the scheduler place them.
 #define PC_MIN_CORES 4
@@ -607,6 +607,29 @@ void plat_file_mkdir_p(const char *path) {
         }
     }
     CreateDirectoryW(tmp, NULL);
+}
+
+PlatProfileLock *plat_profile_lock(const char *dir, int *busy) {
+    *busy = 0;
+    if (!dir || !*dir) return NULL;
+    char path[WPATH];
+    wchar_t w[WPATH];
+    int n = snprintf(path, sizeof path, "%s/.totk.lock", dir);
+    if (n < 0 || n >= (int)sizeof path || !widen(path, w, WPATH)) return NULL;
+    plat_file_mkdir_p(dir);
+    HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    // Near INT64_MAX, beyond both EOF and the ranges of ordinary buffered reads of this empty file, so copying or
+    // hashing a live profile still works. No delete sharing:
+    // every contender must open this same file, including through a directory junction or an alternate path spelling.
+    OVERLAPPED at = {.Offset = 0xfffffffeu, .OffsetHigh = 0x7fffffffu};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
+        *busy = GetLastError() == ERROR_LOCK_VIOLATION;
+        CloseHandle(h);
+        return NULL;
+    }
+    return (PlatProfileLock *)h;
 }
 
 uint8_t *plat_file_read(const char *path, uint64_t *size) {
@@ -1110,6 +1133,10 @@ void plat_exit(int code) {
 #endif
     fflush(stdout);
     fflush(stderr);
+    // Gameplay exits with worker threads still running. ExitProcess stops them before sending DLL_PROCESS_DETACH;
+    // the validation layer can then wait forever for a lock a stopped thread held. The immediate-exit path has
+    // already flushed the game's state. Skip DLL detach when that layer is loaded, preserving the caller's status.
+    if (GetModuleHandleW(L"VkLayer_khronos_validation.dll")) TerminateProcess(GetCurrentProcess(), (UINT)code);
     ExitProcess((UINT)code);
 }
 
@@ -1708,6 +1735,16 @@ int plat_open_folder(const char *path) {
     return 1;
 }
 
+int plat_open_url(const char *url) {
+    if (!url || strncmp(url, "https://", 8) != 0) return 0;
+    wchar_t *w = malloc(WPATH * sizeof *w);
+    if (!w || !widen(url, w, WPATH)) return free(w), 0;
+    HANDLE t = CreateThread(NULL, 0, open_folder_main, w, 0, NULL);
+    if (!t) return free(w), 0;
+    CloseHandle(t);
+    return 1;
+}
+
 // ---- dynamic libraries
 
 void *plat_lib_open(const char *name) {
@@ -1718,6 +1755,28 @@ void *plat_lib_open(const char *name) {
 }
 
 void *plat_lib_sym(void *lib, const char *name) { return lib ? (void *)GetProcAddress((HMODULE)lib, name) : NULL; }
+
+// Prefetches the executable's mapped code pages in 8 MiB pieces on a low-priority thread so cold SSD page faults
+// do not stall early world loads (adapted from mkw-recomp 36d84c4, MIT).
+#define READ_AHEAD_PIECE (8u << 20)
+typedef BOOL (WINAPI *PrefetchVmFn)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+static void code_read_ahead_main(void *arg) {
+    (void)arg;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    PrefetchVmFn pf = k32 ? (PrefetchVmFn)(void *)GetProcAddress(k32, "PrefetchVirtualMemory") : NULL;
+    if (!pf) return;
+    MODULEINFO mi;
+    if (!GetModuleInformation(GetCurrentProcess(), GetModuleHandleW(NULL), &mi, sizeof mi) || !mi.SizeOfImage) return;
+    plat_thread_priority(PLAT_PRIO_BELOW_NORMAL);
+    const uint8_t *base = (const uint8_t *)mi.lpBaseOfDll;
+    size_t size = mi.SizeOfImage;
+    for (size_t at = 0; at < size; at += READ_AHEAD_PIECE) {
+        WIN32_MEMORY_RANGE_ENTRY r = {(void *)(base + at),
+                                      size - at < READ_AHEAD_PIECE ? size - at : READ_AHEAD_PIECE};
+        pf(GetCurrentProcess(), 1, &r, 0);
+    }
+}
+void plat_code_read_ahead(void) { plat_thread_spawn(code_read_ahead_main, NULL, "read ahead", 0); }
 
 void plat_lib_error(char *out, size_t cap) { snprintf(out, cap, "error %lu", GetLastError()); }
 
