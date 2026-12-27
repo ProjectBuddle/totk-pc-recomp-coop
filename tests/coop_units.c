@@ -1156,6 +1156,15 @@ static void build_who_may_end(void) {   // cb_may_end(cur, silent, mover, mine, 
     CbHold h[CB_PLAYERS] = {[1] = {.kind = CB_ULTRAHAND, .key = 1, .since = 10}, [2] = {.kind = CB_DETACH, .key = 2, .since = 5}};
     CHECK(cb_first(h, 1u << 1 | 1u << 2) == 1 && !cb_may_end(-1, 0, cb_first(h, 1u << 1 | 1u << 2), 1, 1, 2));   // they only shake at a part of what is in this hand
 }
+static void build_new_id(void) {   // a player comes back under another id
+    static CbTable t;
+    memset(&t, 0, sizeof t), t.n = 3;
+    t.b[0].owner = 1, t.b[1].owner = 2, t.b[2].owner = 0;
+    cb_new_id(&t, 1, 2);
+    CHECK(t.b[0].owner == 2 && t.b[1].owner == 1 && t.b[2].owner == 0);   // ours stay ours, the old player 2's do not become ours
+    cb_new_id(&t, 2, 2), cb_new_id(&t, -1, 0);   // the same id again; no session before
+    CHECK(t.b[0].owner == 2 && t.b[1].owner == 1 && t.b[2].owner == 0);
+}
 static void build_pose_sender(void) {
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 1 1 2.5 -0.1 4.2 0.0 1.5 0.0 12.1000") == 1);
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 4\n") == 4 && cb_pose_from("y e a001 7 3") == 3);
@@ -1296,7 +1305,7 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"gear_placed_is_everyones", gear_placed_is_everyones}, {"gear_not_a_world_thing", gear_not_a_world_thing},
     {"gear_swapped_pieces_go", gear_swapped_pieces_go},
     {"idle_full_menu", idle_full_menu}, {"idle_input_restarts", idle_input_restarts}, {"idle_menu_button", idle_menu_button},
-    {"build_who_may_end", build_who_may_end}, {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
+    {"build_who_may_end", build_who_may_end}, {"build_new_id", build_new_id}, {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
 };
 
 int main(int argc, char **argv) {

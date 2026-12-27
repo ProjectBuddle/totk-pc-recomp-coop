@@ -107,10 +107,13 @@ static void hold_reset(int id) {
     plat_mutex_unlock(&g_lock);
 }
 
-static void hold_new_id(void) {   // the game thread, before it looks at the bonds
-    plat_mutex_lock(&g_lock);
-    for (int i = 0; g_hold_was_id >= 0 && i < g_cb.n; i++) if (g_cb.b[i].owner == g_hold_was_id) g_cb.b[i].owner = g_my_id;
+static void hold_new_id_locked(void) {   // the game thread, before it looks at the bonds
+    cb_new_id(&g_cb, g_hold_was_id, g_my_id);
     g_hold_was_id = -1;
+}
+static void hold_new_id(void) {
+    plat_mutex_lock(&g_lock);
+    hold_new_id_locked();
     plat_mutex_unlock(&g_lock);
 }
 

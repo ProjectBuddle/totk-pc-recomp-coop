@@ -169,6 +169,13 @@ static inline uint32_t cb_holders(CbTable *t, const CbHold h[CB_PLAYERS], uint64
     for (int i = 0; i < CB_PLAYERS; i++) if (h[i].kind != CB_NONE && cb_joined(t, h[i].key, key)) set |= 1u << i;
     return set;
 }
+// This game's player was id was and is id now since a new session: the bonds it looked after stay its own. What an earlier player with its
+// new id looked after does not become its own by that: those get the id that is free now, and whoever has the build says so, or takes it over
+// when nobody does.
+static inline void cb_new_id(CbTable *t, int was, int now) {
+    for (int i = 0; was >= 0 && was != now && i < t->n; i++)
+        t->b[i].owner = t->b[i].owner == was ? now : t->b[i].owner == now ? was : t->b[i].owner;
+}
 
 typedef enum { CB_GRAB_NO, CB_GRAB_YES, CB_GRAB_DETACH } CbGrab;
 // May player me take hold of key with Ultrahand, when these others hold something of its build?
