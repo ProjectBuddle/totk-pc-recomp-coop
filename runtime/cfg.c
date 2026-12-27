@@ -115,6 +115,7 @@ static const char *const known[] = {
     "COOP_DIALOGUE_SYNC",
     "COOP_MENU_TIMEOUT",
     "COOP_ULTRAHAND_BEAM",
+    "COOP_WORLD_TIME",
     "CORE_DIAG",
     "CRIT",
     "CRIT_OUT",
@@ -632,6 +633,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"COOP_DIALOGUE_SYNC", "game modifications"},
     {"COOP_BATTERY_MODE", "game modifications"},
     {"COOP_ULTRAHAND_BEAM", "game modifications"},
+    {"COOP_WORLD_TIME", "game modifications"},
     {"QOL_LOOT_ENEMIES", "game modifications"},
     {"QOL_LOOT_OBJECTS", "game modifications"},
     {"QOL_ENEMY_DROPS", "game modifications"},
@@ -985,6 +987,7 @@ static const CfgMeta metas[] = {
     {"COOP_DIALOGUE_SYNC", "1", "0|1", LIVE},         // coop_dialogue.c: characters' talk with a player shown to the others near
     {"COOP_BATTERY_MODE", "player", "player|shared", LIVE},     // coop_peer.inc: per-player vs shared party Zonai battery pool
     {"COOP_ULTRAHAND_BEAM", "1", "0|1", LIVE},        // ui/coop_menu.cpp: draw remote players' Ultrahand tether beam
+    {"COOP_WORLD_TIME", "1", "0|1", RESTART},         // coop_time.c, coop_pause.c: one player's slow motion and time stops leave the world alone
     // Saito QoL drops (runtime/qol.c, local build): read at every drop
     {"QOL_LOOT_ENEMIES", "0", "0|1", LIVE}, {"QOL_LOOT_OBJECTS", "0", "0|1", LIVE},
     {"QOL_ENEMY_DROPS", "1", "1..5", LIVE}, {"QOL_ORE_DROPS", "1", "1..5", LIVE}, {"QOL_CONTAINER_DROPS", "1", "1..5", LIVE},

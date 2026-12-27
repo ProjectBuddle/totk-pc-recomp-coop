@@ -29,9 +29,25 @@ void coop_time_people(int others, int shared) {
 }
 int coop_time_others(void) { return __atomic_load_n(&g_others, __ATOMIC_RELAXED); }
 
+// TOTK_COOP_WORLD_TIME=0: every player's slow motion and time stops as the game has them (for comparisons). Read once.
+int coop_time_on(void) {
+    static int32_t on = -1;
+    int32_t v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = cfg_get("TOTK_COOP_WORLD_TIME");
+        __atomic_store_n(&on, v = !(e && *e == '0'), __ATOMIC_RELAXED);
+        rt_log("coop: time: one player's slow motion %s", v ? "leaves the world alone while others are here" : "slows this game's world (TOTK_COOP_WORLD_TIME=0)");
+    }
+    return v;
+}
+
 // Guest memory is the host's own, as everywhere in the co-op code
 static uint32_t u32_of(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
 static float f32_of(uint64_t a) { float v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
+static void f32_to(uint64_t a, float v) {
+    mem_thaw(a, 4);   // the runtime write-protects quiet regions (host.h)
+    memcpy((void *)(uintptr_t)a, &v, 4);
+}
 
 // Which causes are asked for, before main+0x3e69d0 counts their time down. Returns their number.
 int coop_time_causes(uint64_t m, CtCause on[CT_CAUSES]) {
@@ -67,10 +83,31 @@ static void log_rate(float rate, int cause, int others) {
         from = 0;
     }
 }
+// And two for each slow motion the world was kept out of.
+static void log_kept(int kept, float rate, int cause, int others) {
+    static uint64_t from;
+    static int why;
+    if (kept && !from) {
+        from = plat_now_ms(), why = cause;
+        rt_log("coop: time: %s (%.2f) leaves the world at normal speed (others here: %d)", ct_name(cause), rate, others);
+    } else if (!kept && from) {
+        rt_log("coop: time: %s over after %.2f s (others here: %d)", ct_name(why), (double)(plat_now_ms() - from) / 1000.0, others);
+        from = 0;
+    }
+}
 
-// After main+0x3e69d0: the targets are written, the rates not eased yet.
+// After main+0x3e69d0: the targets are written, the rates not eased yet. With others here the world's, Link's and the beaten enemies' targets
+// are worked out again from the causes that count now. The causes stay asked for: Link's own state and the flurry rush live by them.
+// Somebody joining or leaving in the middle changes the targets alone, and the game's easing does the rest.
 void coop_time_targets(uint64_t t, const CtCause *on, int n) {
-    int others = coop_time_others(), cause = -1;
-    float target = ct_target(on, n, CT_WORLD, 0, 0, &cause);
-    log_rate(target < 1 ? target : f32_of(t + 0xb0) * f32_of(t + 0x130), cause, others);
+    int others = coop_time_others(), shared = __atomic_load_n(&g_shared, __ATOMIC_RELAXED), cause = -1, game_cause = -1;
+    int act = others > 0 && coop_time_on();
+    float game = ct_target(on, n, CT_WORLD, 0, 0, &game_cause), world = act ? ct_target(on, n, CT_WORLD, others, shared, &cause) : game;
+    if (act && n > 0) {
+        f32_to(t + 0xb4, world);
+        f32_to(t + 0xb4 + 8 * CT_LINK, ct_target(on, n, CT_LINK, others, shared, NULL));
+        f32_to(t + 0xb4 + 8 * CT_DEATH, ct_target(on, n, CT_DEATH, others, shared, NULL));
+    }
+    log_rate(world < 1 ? world : f32_of(t + 0xb0) * f32_of(t + 0x130), act ? cause : game_cause, others);
+    log_kept(game < world, game, game_cause, others);
 }
