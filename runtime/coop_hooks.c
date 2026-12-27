@@ -171,7 +171,7 @@ void coop_item_died(uint64_t life, int reason);
 void coop_actor_created(uint64_t actor, uint64_t init, int ok);
 void coop_dev_group(uint64_t build, uint64_t flags);
 void coop_dev_msg(uint64_t actor, uint32_t type, uint32_t sender);   // coop_devices2.inc: the game switched a device (any thread)
-void coop_glue_made(uint64_t joint);
+void coop_glue_made(uint64_t joint, int generic);
 void coop_ground_tick(Cpu *c, uint64_t banc);   // coop_ground.inc: the ground around every other player   // coop_glue.inc: PROP-011, a joint the player's glue made
 uint64_t coop_link_actor(void);   // coop.c
 int coop_world_role(void);        // coop.c: TASK-133, 1 = this game is the world reference, 2 = it follows one, 0 = neither
@@ -781,8 +781,9 @@ static void host_icon_stamp(Cpu *c) {
 static void host_quest_step_event(Cpu *c) { quest_step(c, 1); }
 static void host_quest_step_logic(Cpu *c) { quest_step(c, 0); }
 static void host_glue_made(Cpu *c) {
+    int generic = c->x[30] == 0x7001c05ce8ull;   // main+0x1c05ce4 in the bond call 0x1c05a98: the mod's own, or not the player's glue
     uint64_t j = rt_call(c, GUEST_JOINT_CREATE, 2, c->x[0], c->x[1]);
-    coop_glue_made(j);
+    coop_glue_made(j, generic);
     c->x[0] = j;
 }
 // main+0x4702c8 `bl 0x1916830(world, desc)` in the receiver update 0x46fe60: Autobuild's queued bond (Fable autobuild-re, checked

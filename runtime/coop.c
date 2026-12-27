@@ -5835,7 +5835,7 @@ static int death_is_break(int reason) {
     }
 }
 // From coop_item_died (the hook's thread: the game's), any reason.
-static uint64_t p2_key(uint64_t a);   // coop_phys2.inc: the placement hash, or the spawn registry's key of a thing made during play
+static uint64_t p2_key_any(uint64_t a);   // coop_phys2.inc (any thread): the placement hash, or the spawn registry's key of a thing made during play
 static int sp_known(uint64_t key);
 static uint64_t sp_actor(uint64_t key);
 static int p2_enabled(void);
@@ -5849,7 +5849,7 @@ static void break_noted(uint64_t actor, uint64_t life, int reason) {
     // the game keeps, so no played-out check.
     uint64_t ph = placement_hash(actor), comps = 0, bsa = 0, ic = 0;
     int runtime = 0;
-    if (!ph) ph = p2_key(actor), runtime = 1;
+    if (!ph) ph = p2_key_any(actor), runtime = 1;
     if (!ph || !rd(actor + 0x228, &comps, 8) || !comps) return;
     if (rd(comps + 0x158, &bsa, 8) && bsa) return;          // an AI (enemy, NPC, animal): their deaths are TASK-030's
     if (rd(comps + ITEM_COMP_AT, &ic, 8) && ic) return;      // a pick-up-able item
@@ -5911,7 +5911,7 @@ static int ore_out_locked(uint64_t ph, const char *item, int n) {   // under g_l
 void coop_ore_dropped(uint64_t dropper, const char *item, int n) {   // the drop spawner's call (a deposit's break)
     if (!g_role || !breaks_on() || n < 1 || !item || strncmp(item, "Item_Ore_", 9)) return;
     uint64_t ph = placement_hash(dropper);
-    if (!ph) ph = p2_key(dropper);
+    if (!ph) ph = p2_key_any(dropper);
     plat_mutex_lock(&g_lock);
     int theirs = ph && brecv_has(ph), sent = !theirs && ore_out_locked(ph, item, n);
     plat_mutex_unlock(&g_lock);
@@ -8938,7 +8938,8 @@ static void guest_line(char *line) {
         }
         if (id >= 1 && id < COOP_PLAYERS) {
             rt_log("coop: this game is player %d", id);
-            g_my_id = id, g_have_id = 1;
+            if (g_have_id && id == g_my_id) {}   // said again
+            else hold_reset(id);   // (sets the id: what the old session knew of ids and clocks goes with it)
             coop_player_connected();   // name and armor again, under this id
             coop_dialogue_reset();
             coop_cutscene_reset();     // and a cutscene running here, to this session's players
@@ -9175,13 +9176,16 @@ static void net_thread(void *arg) {
             memmove(buf, s, have);
             if (have == sizeof buf - 1) have = 0;   // a line too long: drop it
         }
+        plat_mutex_lock(&g_lock);   // TASK-117: were we the reference? (the id is still the session's)
+        int was_ref = g_have_id && g_ref_id == g_my_id;
+        plat_mutex_unlock(&g_lock);
         g_joined = 0;
+        hold_reset(-1);      // nobody holds anything any more, and what they moved falls here
         g_net_players = 0;   // TASK-142
         coop_dialogue_reset();
         coop_cutscene_reset();   // alone now: no votes to wait for
         coop_sock_close(fd);
         plat_mutex_lock(&g_lock);   // TASK-117: no reference until the next session's "c" line
-        int was_ref = g_have_id && g_ref_id == g_my_id;
         g_ref_id = -1, g_rest_hold = -1, g_rest_req.on = 0;
         plat_mutex_unlock(&g_lock);
         if (was_ref) coop_weather_role(0), coop_progress_ref(0);

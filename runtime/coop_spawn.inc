@@ -34,7 +34,7 @@ typedef struct {
     char name[48];
     double born, said;
 } SpThing;
-static SpThing g_sp[SP_MAX];   // the game thread only
+static SpThing g_sp[SP_MAX];   // the game thread alone changes it, under g_lock (sp_add, sp_drop, sp_here); other threads read it under g_lock (p2_key_any)
 static int g_nsp;
 // The creator's type at the create job (init+0x78 = CreateArg+0x80, its static RuntimeTypeInfo; Fable coop/re/fable-088-origin):
 // the pouch's for a Zonai device out of the pouch (0x20c0f54 -> main+0x3a81668, set at 0x20b2ed0), Autobuild's for its parts
@@ -185,6 +185,23 @@ void coop_actor_created(uint64_t actor, uint64_t init, int ok) {
     plat_mutex_unlock(&g_lock);
 }
 
+static SpThing *sp_add(const SpThing *t) {
+    plat_mutex_lock(&g_lock);
+    SpThing *s = &g_sp[g_nsp++];
+    *s = *t;
+    plat_mutex_unlock(&g_lock);
+    return s;
+}
+static void sp_drop(SpThing *s) {
+    plat_mutex_lock(&g_lock);
+    *s = g_sp[--g_nsp];
+    plat_mutex_unlock(&g_lock);
+}
+static void sp_here(SpThing *s, uint64_t a) {   // the copy asked for has its actor now
+    plat_mutex_lock(&g_lock);
+    s->a = a;
+    plat_mutex_unlock(&g_lock);
+}
 static SpThing *sp_by_key(uint64_t key) {
     for (int i = 0; i < g_nsp; i++) if (g_sp[i].key == key) return &g_sp[i];
     return NULL;
@@ -279,7 +296,7 @@ static void sp_seen(uint64_t a, const char *name) {
     for (int i = 0; i < g_nsp; i++)
         if (g_sp[i].rec == rec) {
             if (!g_sp[i].a && g_sp[i].kind == SP_COPY && !strcmp(name, g_sp[i].name)) {   // our copy is there now: its record says so
-                g_sp[i].a = a;
+                sp_here(&g_sp[i], a);
                 rt_log("coop: spawns: copy of %s (key %016llx, player %d's) is here: actor %#llx", name, (unsigned long long)g_sp[i].key,
                        g_sp[i].author, (unsigned long long)a);
             }
@@ -332,8 +349,7 @@ static void sp_seen(uint64_t a, const char *name) {
         }
     }
     uint64_t creator = note.creator, tag = note.tag, ckey = note.ckey;
-    SpThing *s = &g_sp[g_nsp];
-    memset(s, 0, sizeof *s);
+    SpThing made = {0}, *s = &made;
     snprintf(s->name, sizeof s->name, "%s", name);
     s->a = a, s->rec = rec, s->born = p2_wall();
     if (creator && creator != player_actor() && tag != SP_TAG_POUCH && tag != SP_TAG_AUTOBUILD) {
@@ -355,15 +371,15 @@ static void sp_seen(uint64_t a, const char *name) {
         int ord = 0;
         for (int i = 0; i < g_nsp; i++) if (g_sp[i].kind == SP_PAIRED && g_sp[i].base == s->base) ord++;
         s->key = sp_mix(s->base, (uint64_t)ord + 1), s->kind = SP_PAIRED, s->author = -1;
-        g_nsp++;
+        sp_add(s);
         rt_log("coop: spawns: %s made by %s (key %016llx) here: paired with the same in the other games (#%d)", name, cn,
                (unsigned long long)s->key, ord);
         return;
     }
     s->kind = SP_OURS, s->author = my_id();
     s->key = 0xa000000000000000ull | (uint64_t)(my_id() & 0xff) << 48 | (uint64_t)g_sp_session << 32 | ++g_sp_serial;
-    g_nsp++;
     s->said = p2_wall();
+    s = sp_add(s);
     sp_line_out(s);
     float p[3] = {0, 0, 0};
     rd(a + POS_AT, p, 12);
@@ -488,7 +504,7 @@ static void sp_tick(Cpu *c, double wall) {
             if (s && s->kind == SP_COPY) {
                 if (s->a && sp_actor(s->key)) actor_delete(c, s->a);
                 rt_log("coop: spawns: %s (key %016llx) gone in player %d's game: our copy deleted", s->name, (unsigned long long)s->key, s->author);
-                *s = g_sp[--g_nsp];
+                sp_drop(s);
             }
             continue;
         }
@@ -510,10 +526,11 @@ static void sp_tick(Cpu *c, double wall) {
         quat_to_rot9(in[i].q, r);
         uint64_t rec = sp_create(c, in[i].name, in[i].p, r);
         if (!rec) continue;
-        s = &g_sp[g_nsp++];
-        memset(s, 0, sizeof *s);
+        SpThing copy = {0};
+        s = &copy;
         s->key = in[i].key, s->rec = rec, s->kind = SP_COPY, s->author = in[i].author, s->born = wall;
         snprintf(s->name, sizeof s->name, "%s", in[i].name);
+        sp_add(s);
         rt_log("coop: spawns: player %d's %s (key %016llx) made here at %.1f %.1f %.1f (record %#llx)", s->author, s->name,
                (unsigned long long)s->key, in[i].p[0], in[i].p[1], in[i].p[2], (unsigned long long)rec);
     }
@@ -522,7 +539,7 @@ static void sp_tick(Cpu *c, double wall) {
         if (!s->a) {
             if (s->kind == SP_COPY && wall - s->born > 10) {   // asked for, never came (refused later by the game)
                 rt_log("coop: spawns: copy of %s (key %016llx) never appeared here", s->name, (unsigned long long)s->key);
-                *s = g_sp[--g_nsp], i--;
+                sp_drop(s), i--;
             }
             continue;
         }
@@ -543,7 +560,7 @@ static void sp_tick(Cpu *c, double wall) {
             if (s->kind == SP_COPY) g_sp_gone[g_sp_gone_next].key = s->key, g_sp_gone[g_sp_gone_next].at = wall, g_sp_gone_next = (g_sp_gone_next + 1) % 32;
             rt_log("coop: spawns: %s (key %016llx, %s) gone here%s", s->name, (unsigned long long)s->key,
                    s->kind == SP_OURS ? "ours" : s->kind == SP_COPY ? "a copy" : "paired", s->kind == SP_OURS ? ": the others delete their copy" : "");
-            *s = g_sp[--g_nsp], i--;
+            sp_drop(s), i--;
             continue;
         }
         if (s->kind == SP_OURS && wall - s->said >= SP_ANNOUNCE_S) s->said = wall, sp_line_out(s);   // a player who joins or comes near
@@ -579,10 +596,10 @@ static void sp_fallback(Cpu *c, uint64_t key, const float p[3], const float q[4]
     quat_to_rot9(q, r);
     uint64_t rec = sp_create(c, name, p, r);
     if (!rec) return;
-    SpThing *s = &g_sp[g_nsp++];
-    memset(s, 0, sizeof *s);
+    SpThing copy = {0}, *s = &copy;
     s->key = key, s->rec = rec, s->kind = SP_COPY, s->author = author, s->born = wall;
     snprintf(s->name, sizeof s->name, "%s", name);
+    sp_add(s);
     rt_log("coop: spawns: fallback: player %d moves %s (key %016llx), which is not in this game: made here at %.1f %.1f %.1f", author, name,
            (unsigned long long)key, p[0], p[1], p[2]);
 }

@@ -795,7 +795,7 @@ static void hear(int me, const char *line, double now) {   // as coop_glue.inc t
     int from = -1, n;
     if (line[2] == '+' && cb_glue_parse(line, b, &from) && from != me) cb_put(&g_game[me].t, b, now, NULL);
     else if (line[2] == '-' && (n = cb_unglue_parse(line, b, &from)) && from != me) for (int i = 0; i < n; i++) cb_put(&g_game[me].t, &b[i], now, NULL);
-    else if (line[2] == 'h' && cb_hold_parse(line, &from, &h) && from != me) cb_hold_set(&g_game[me].h[from], h.kind, h.key, h.since, now);
+    else if (line[2] == 'h' && cb_hold_parse(line, &from, &h) && from != me) cb_hold_heard(&g_game[me].h[from], &h, now);
 }
 static CbBond changed(int me, uint64_t ka, uint64_t kb, int on, double now) {   // glued or unglued in game me
     CbBond b = {.ka = ka, .kb = kb, .author = me, .owner = me, .on = on, .ver = cb_next_ver(cb_find(&g_game[me].t, ka, 0, kb, 0), 1000)};
@@ -1109,6 +1109,49 @@ static void build_clock(void) {
     cb_clock_answer(&c, 1, 30, NAN, 30.1), cb_clock_answer(&c, 1, 40, 5, 30);
     CHECK(c.off < 6);
 }
+// Players come and go, also with the lowest id: the shared time runs on, so a hold that was first stays first.
+static void build_clock_outlives_its_first(void) {
+    CbClock c[3] = {0};
+    double ahead[3] = {0, 500, -300};   // what each player's own clock shows more than player 0's
+#define ASK(who, whom, t) cb_clock_answer(&c[who], whom, (t) + ahead[who], cb_clock_now(&c[whom], (t) + 0.01 + ahead[whom]), (t) + 0.02 + ahead[who])
+    cb_clock_start(&c[1], 1, 0, 1, 1000 + ahead[1]);
+    CHECK(!c[1].have);                                      // somebody may be there who has it
+    cb_clock_start(&c[1], 1, 0, 1, 1002.5 + ahead[1]);
+    CHECK(c[1].have);
+    cb_clock_start(&c[2], 2, 0, 0, 1010 + ahead[2]), cb_clock_start(&c[2], 2, 0, 0, 1020 + ahead[2]);
+    CHECK(!c[2].have && cb_clock_now(&c[2], 5) == 0);       // not the lowest: it has to be told
+    CHECK(ASK(2, 1, 1020) == 0 && c[2].have);
+    double held = cb_clock_now(&c[2], 1030 + ahead[2]);     // player 2 takes hold; then player 1 leaves and somebody joins as player 0
+    memset(&c[1], 0, sizeof c[1]);
+    cb_clock_start(&c[0], 0, 0, 1, 1031);
+    CHECK(!c[0].have && fabs(ASK(0, 2, 1031)) < 1e-9 && c[0].have);
+    CHECK(fabs(ASK(2, 0, 1040)) < 0.01);                    // now compared with player 0: the same time
+    CHECK(cb_clock_now(&c[0], 1041) > held + 10.5 && cb_clock_now(&c[0], 1041) < held + 11.5);
+    // two sessions' clocks met after all: the hold moves with the time it was measured in, and by a little noise it does not
+    CbHold h = {.kind = CB_ULTRAHAND, .key = 7, .since = 20};
+    CHECK(!cb_hold_shift(&h, 0.01) && h.since == 20 && cb_hold_shift(&h, 480) && h.since == 500 && cb_hold_shift(&h, -900) && h.since > 0);
+#undef ASK
+}
+static void build_who_looks_after(void) {
+    CHECK(cb_owner_said(0, 2, 1, 1) == 2 && cb_owner_said(1, 2, 1, 0) == 2);   // the owner left; ours walked out of reach
+    CHECK(cb_owner_said(1, 2, 1, 1) == 1 && cb_owner_said(2, 1, 2, 1) == 1);   // two at once: the lower id in both games
+}
+static void build_versions_sane(void) {
+    uint64_t now = 1798000000;
+    CHECK(cb_ver_ok(now, now) && cb_ver_ok(now + 86400, now) && cb_ver_ok(now, 0) && !cb_ver_ok(CB_VER_MAX - 1, now));
+    CHECK(cb_ver_ok(now + CB_VER_AHEAD, now) && !cb_ver_ok(now + CB_VER_AHEAD + 1, now) && cb_ver_ok(now + CB_VER_AHEAD + 1, now + 1));   // the pair is free again a second later
+    games_new();   // "glued" of a version said to be removed: we know better, and say so
+    CbBond b = {.ka = 1, .kb = 2, .ver = 7}, *e;
+    memcpy(b.t, kFrame, sizeof b.t);
+    cb_put(&g_game[0].t, &b, 1, NULL), b.on = 1;
+    CHECK(cb_put(&g_game[0].t, &b, 2, &e) == CB_STALE && !e->on);
+}
+static void build_pose_sender(void) {
+    CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 1 1 2.5 -0.1 4.2 0.0 1.5 0.0 12.1000") == 1);
+    CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 4\n") == 4 && cb_pose_from("y e a001 7 3") == 3);
+    CHECK(cb_pose_from("y a001 12 1 2 3 0 0 0 1 0") < 0 && cb_pose_from("y a001 12 1 2 3 0 0 0 1 0 -1") < 0 && cb_pose_from("y e a001 7") < 0);
+    CHECK(cb_pose_from("y  a001 12 1 2 3 0 0 0 1 0 1") < 0 && cb_pose_from("y a001 12 1 2 3 0 0 0 1 0 99") < 0 && cb_pose_from("y") < 0 && cb_pose_from("g a b") < 0);
+}
 static void build_lines(void) {
     char line[4000];
     int from;
@@ -1132,7 +1175,7 @@ static void build_lines(void) {
         "g h 0 1 5 nan 0 0 0", "g - 0 4294967297 1 0 2 0 5 0", "g - 4294967296 1 1 0 2 0 5 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 4294967296 0",
         "g + -2 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 -5 0 0 0", "g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 2000000000000 0 0 0",
         "g + 10000000000000001 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h 0 1 5 10.0 0 0 0 x", "g h 0 1 5 10.0", "g h 0 1 5 10.0 0 nan 0", "g h 0 1 5 10.0 0 900 0", "g c 0 1 10.0 0.0 x", "g h 0 0 0 nan 0 0 0", "g c 0 1 -5 0", "g c 0 1 5 -5",
-        "g +1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h0 1 5 5", "g h  0 1 5 5 0 0 0", "g h 0 1 0x5 5 0 0 0", "g h 0 1 5 5 0 0 0\ng l 0", "g h 0 1 5 -3 0 0 0", "g h 32 1 5 5 0 0 0", "g h", "g c 0 1 nan 0", "g c 0 77 1 0", "g", "g ", "g x", "g +", "g - ", "h h 0 0 0 0"};
+        "g +1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0", "g h0 1 5 5", "g h  0 1 5 5 0 0 0", "g h 0 1 0x5 5 0 0 0", "g h 0 1 5 5 0 0 0\ng l 0", "g h 0 1 5 -3 0 0 0", "g h 32 1 5 5 0 0 0", "g h", "g c 0 1 nan 0", "g c 0 77 1 0", "g c 0 1 1e300 0", "g c 0 1 5 1e300", "g h 0 1 5 1e300 0 0 0", "g", "g ", "g x", "g +", "g - ", "h h 0 0 0 0"};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) if (cb_line_from(bad[i]) >= 0) g_fails++, printf("taken: %s\n", bad[i]);
     CHECK(cb_line_from("g + 1 0 2 0 1 0 0 1 0 1 0 0 0 0 1 0 5 0 0 0") == 0 && cb_line_from("g - 1 1 1 0 2 0 5 0\n") == 1);
     CHECK(cb_line_from("g h 3 0 0 0 0 0 0") == 3 && cb_line_from("g h 3 1 5 12.5 0.5 -1 0") == 3 && cb_line_from("g c 2 0 12.5 0") == 2);
@@ -1228,6 +1271,8 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"build_versions_end", build_versions_end}, {"build_same_bonds_everywhere", build_same_bonds_everywhere},
     {"build_stale_glue", build_stale_glue}, {"build_table_full", build_table_full}, {"build_glue_retries", build_glue_retries},
     {"build_unload_is_no_unglue", build_unload_is_no_unglue}, {"build_late_joiner", build_late_joiner}, {"build_clock", build_clock},
+    {"build_clock_outlives_its_first", build_clock_outlives_its_first}, {"build_who_looks_after", build_who_looks_after},
+    {"build_versions_sane", build_versions_sane}, {"build_pose_sender", build_pose_sender},
     {"build_lines", build_lines}, {"build_drive_holds_together", build_drive_holds_together},
     {"webm_frames", webm_frames}, {"webm_seeks", webm_seeks}, {"webm_cut_short", webm_cut_short}, {"webm_bad_sizes", webm_bad_sizes},
     {"pip_comes_and_goes", pip_comes_and_goes}, {"pip_grows", pip_grows}, {"pip_keeps_up", pip_keeps_up}, {"pip_small_picture", pip_small_picture},

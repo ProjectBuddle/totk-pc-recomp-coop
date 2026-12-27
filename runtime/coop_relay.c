@@ -969,7 +969,8 @@ static void conn_main(void *arg) {
             } else if (g_cache_on && !strcmp(s, "G!")) {   // TASK-118: the first player's snapshot is whole
                 cache_seeded(c);
             } else if (*s == 'D' && dead_line_shrine(s)) {   // TASK-157: an older game's D for a shrine enemy: dropped (no cache: a hosting game)
-            } else if (*s == 'g' && cb_line_from(s) != c->id) {   // glue, holds, clocks: whole, sensible, and its own (coop_build.h)
+            } else if ((*s == 'g' && cb_line_from(s) != c->id) || (*s == 'y' && cb_pose_from(s) != c->id)) {
+                // glue, holds, clocks: whole, sensible, and its own; poses and ends: its own (coop_build.h)
                 static int said;
                 if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 10) event("coop: player %d: a build line that makes no sense dropped", c->id);
             } else if (*s && strchr(ROUTED, *s) && len + 2 < LINE_MAX_) {
@@ -1031,15 +1032,16 @@ static void conn_main(void *arg) {
         char e[64];   // (what it held is free: "g l")
         relay_broadcast(e, (size_t)snprintf(e, sizeof e, "e t %d 0\nd e %d\ng l %d\n", cid, cid, cid), cid);
     }
+    int alive = -1;
+    for (int i = 0; i < g_max; i++) alive += conn_live(&g_conn[i]);   // the others: this one is still counted
+    if (g_h.left) g_h.left(cid, alive);   // before the id can be given to a new player: its first lines would be taken for the old one's last
     coop_mutex_lock(&c->lk);
     __atomic_store_n(&c->live, 0, __ATOMIC_RELEASE);
     coop_mutex_unlock(&c->lk);
-    int alive = relay_count();
     event("coop: player %d gone (%d left; %u sends dropped)", cid, alive, dropped_n);
     if (was_ref && now_ref >= 0) event("coop: player %d is the world reference now (player %d, the reference, left)", now_ref, cid);
     else if (was_ref) event("coop: no world reference (player %d, the reference, left; nobody else here)", cid);
     if (proto_ok) announce_ref(-1);   // everyone: the reference (perhaps a new one; the new one sends its whole weather on it)
-    if (g_h.left) g_h.left(cid, alive);
 }
 
 // A new player's socket (TCP_NODELAY already set by relay_serve): a free id and a thread, or "X full" and closed.

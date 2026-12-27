@@ -258,11 +258,13 @@ class CoopProtocolTest(unittest.TestCase):
 
         # lines that name another player or make no sense go nowhere, and cost nobody the connection
         for bad in ('g h 2 1 a001 12.500 0 0 0', 'g - a001 b002 1', 'g l 2', 'g - 1 99 1 0 2 0 5 0', 'g h 1 1 a001 nan 0 0 0',
-                    glue_line.replace('0.50000', 'nan'), glue_line[:-3] + '2 1'):
+                    glue_line.replace('0.50000', 'nan'), glue_line[:-3] + '2 1',
+                    'g c 1 2 1e300 0', 'g h 1 1 a001 1e300 0 0 0', phys_line.replace(' 0 1 1 ', ' 0 2 1 '), 'y e a001 7 2'):
             c1.send(bad)
         unglue_line = 'g - 1 2 a001 0 b002 1 1700000001 1 b002 0 c003 0 1700000001 1'
         c1.send(unglue_line)
         c2.wait_for(lambda l: l == unglue_line)
+        self.assertEqual([l for l in c2.lines if l.startswith('y ')], [phys_line])
         self.assertEqual([l for l in c2.lines if l.startswith('g ')], [glue_line, 'g h 1 1 a001 12.500 0.25 -1.00 0.00', unglue_line])
 
         # a player who leaves: what they held is free

@@ -60,6 +60,11 @@ static inline CbBond *cb_find(CbTable *t, uint64_t ka, int ia, uint64_t kb, int 
 // said before (epoch: seconds since 1970). Games whose clocks differ still agree: the higher number wins everywhere.
 // A line may glue with a version below CB_VER_MAX and unglue with one up to it: whatever anybody glued can be unglued.
 #define CB_VER_MAX (1ull << 40)
+// Another game's version may be this far ahead of our clock (a clock set wrong). Without a limit one line with the highest version would
+// keep that pair from ever being glued again.
+#define CB_VER_AHEAD (10ull * 366 * 86400)
+#define CB_VER_FLOOR 1767225600ull   // 2026-01-01: a clock that lost its battery does not make everybody else's versions wrong
+static inline int cb_ver_ok(uint64_t ver, uint64_t epoch) { return ver <= (epoch > CB_VER_FLOOR ? epoch : CB_VER_FLOOR) + CB_VER_AHEAD; }
 static inline uint64_t cb_next_ver(const CbBond *old, uint64_t epoch) { return old && old->ver >= epoch ? old->ver + 1 : epoch; }
 
 typedef enum { CB_FULL = -1, CB_STALE, CB_SAME, CB_NEWS } CbPut;
@@ -69,8 +74,8 @@ static inline CbPut cb_put(CbTable *t, const CbBond *in, double now, CbBond **ou
     if (out) *out = b;
     if (b) {
         if (b->ver == in->ver && b->author == in->author) {
-            if (b->on == in->on) b->owner = in->owner;   // (the last word on who looks after it: the player who let go of it)
-            if (b->on <= in->on) return CB_SAME;
+            if (b->on == in->on) { b->owner = in->owner; return CB_SAME; }   // (who looks after it may have changed: cb_owner_said)
+            if (!b->on) return CB_STALE;   // of one version, "removed" is the last word
         } else if (!cb_newer(in->ver, in->author, b->ver, b->author)) return CB_STALE;
     } else if (t->n < CB_BONDS) b = &t->b[t->n++];
     else {   // full: the bond removed longest ago makes room
@@ -134,6 +139,11 @@ static inline void cb_hold_set(CbHold *h, int kind, uint64_t key, double since, 
     if (h->kind != kind || h->key != key || h->since == 0) h->since = since;
     h->kind = kind, h->key = key, h->heard = now;
 }
+// Another player's hold as their line says it. Since when is their own word each time: their clock may have been set right meanwhile.
+static inline void cb_hold_heard(CbHold *h, const CbHold *in, double now) {
+    if (in->kind == CB_NONE) { memset(h, 0, sizeof *h); return; }
+    *h = *in, h->heard = now;
+}
 static inline int cb_by_hand(int kind) { return kind == CB_ULTRAHAND || kind == CB_DETACH; }
 static inline int cb_hold_expire(CbHold *h, double now) {   // 1: it ended just now
     if (h->kind == CB_NONE || now - h->heard <= CB_HOLD_LOST_S) return 0;
@@ -184,6 +194,10 @@ static inline CbRole cb_role(const CbHold h[CB_PLAYERS], uint32_t joined, int me
 }
 // Who simulates a piece: the player whose hold moves it, else who broke it off or glued it last.
 static inline int cb_owner(const CbHold h[CB_PLAYERS], uint32_t joined, int last) { return joined ? cb_first(h, joined) : last; }
+// A bond is said again by another game with player said as the one who looks after the build at rest; here it was player was. Theirs
+// counts (this game may have missed the change), except where this game does look after it (mine) and has the lower id: two took over
+// at once, and the other hears it from us.
+static inline int cb_owner_said(int was, int said, int me, int mine) { return mine && was == me && me < said ? me : said; }
 
 // ---- whose pose lines to follow for one thing
 // cur: the player followed now (-1 none), silent: s since their last line, cur_held/held: they say they hold it; mover: the player
@@ -197,13 +211,33 @@ static inline int cb_follow(int cur, double silent, int cur_held, int id, int he
     return id < cur;
 }
 
-// ---- one clock for all: the lowest id's. off: add to the local clock.
-typedef struct { double off, rtt, at; int ref; int have; } CbClock;
-static inline void cb_clock_answer(CbClock *c, int ref, double t0, double t1, double now) {   // asked at t0, their clock said t1
-    double rtt = now - t0;
-    if (!(rtt >= 0 && rtt < 5) || !isfinite(t1)) return;
+// ---- one clock for all. off: add to the local clock.
+// The first game of a session starts it; every other takes it over from one that has it, and keeps it when that one leaves. The lowest
+// id that has it is the one the others compare with (their clocks drift). A player who joins with the lowest id has none yet and does
+// not answer: nobody's times change when players come and go.
+#define CB_CLOCK_WAIT_S 2.0    // nobody answered for this long: there is no clock yet, the lowest id starts it
+#define CB_TIME_MAX 1e12       // no time on a line is later than this (s)
+typedef struct { double off, rtt, at, from; int ref, have; } CbClock;   // from: since when it has been asked for
+static inline double cb_clock_now(const CbClock *c, double now) { return c->have ? now + c->off : 0; }   // 0: not known yet
+static inline void cb_clock_start(CbClock *c, int me, int host, int lowest, double now) {
+    if (c->have) return;
+    if (!c->from) c->from = now;
+    if (host || (lowest && now - c->from >= CB_CLOCK_WAIT_S)) c->have = 1, c->off = c->rtt = 0, c->at = now, c->ref = me;
+}
+// Asked at t0, their clock said t1. Returns how far the shared time jumped here (cb_hold_shift).
+static inline double cb_clock_answer(CbClock *c, int ref, double t0, double t1, double now) {
+    double rtt = now - t0, was = c->off;
+    int had = c->have;
+    if (!(rtt >= 0 && rtt < 5) || !isfinite(t1)) return 0;
     if (!c->have || c->ref != ref || rtt <= c->rtt * 1.2 || now - c->at > 60)   // the quickest answers are the truest
         c->off = t1 + rtt / 2 - now, c->rtt = rtt, c->at = now, c->ref = ref, c->have = 1;
+    return had ? c->off - was : 0;
+}
+// The shared time was set right by more than the clocks' noise: this game's own hold began at the same moment on the new time. 1: say it.
+static inline int cb_hold_shift(CbHold *h, double jump) {
+    if (h->kind == CB_NONE || h->since <= 0 || fabs(jump) <= CB_TIE_S) return 0;
+    h->since = h->since + jump > 0.001 ? h->since + jump : 0.001;
+    return 1;
 }
 
 // ---- making the joints
@@ -369,12 +403,30 @@ static inline int cb_hold_parse(const char *s, int *from, CbHold *h) {
     memset(h, 0, sizeof *h);
     *from = cb_read_int(&r, CB_PLAYERS), h->kind = cb_read_int(&r, CB_KINDS), h->key = cb_read_num(&r, 16), h->since = cb_read_real(&r);
     for (int i = 0; i < 3; i++) h->grip[i] = (float)cb_read_real(&r), r.bad |= !(fabsf(h->grip[i]) <= CB_REACH_M);
-    return cb_read_end(&r) && (h->kind == CB_NONE || (cb_key_ok(h->key) && h->since >= 0));
+    return cb_read_end(&r) && (h->kind == CB_NONE || (cb_key_ok(h->key) && h->since >= 0 && h->since < CB_TIME_MAX));
+}
+static inline int cb_clock_line(char *out, size_t cap, int from, int to, double t0, double t1) {
+    int n = snprintf(out, cap, "g c %d %d %.4f %.4f\n", from, to, t0, t1);
+    return n > 0 && (size_t)n < cap ? n : 0;
 }
 static inline int cb_clock_parse(const char *s, int *from, int *to, double *t0, double *t1) {
     CbRead r = cb_read(s, "g c");
     *from = cb_read_int(&r, CB_PLAYERS), *to = cb_read_int(&r, CB_PLAYERS), *t0 = cb_read_real(&r), *t1 = cb_read_real(&r);
-    return cb_read_end(&r) && *t0 >= 0 && *t1 >= 0;
+    return cb_read_end(&r) && *t0 >= 0 && *t0 < CB_TIME_MAX && *t1 >= 0 && *t1 < CB_TIME_MAX;
+}
+// Who a pose line ("y <key> <time> <3> <4> <rest> <id> ...") or an end line ("y e <key> <reason> <id>") says it is from, -1: no such line
+static inline int cb_pose_from(const char *s) {
+    int skip = s[0] == 'y' && s[1] == ' ' ? (s[2] == 'e' && s[3] == ' ' ? 3 : 10) : -1;
+    if (skip < 0) return -1;
+    s += 2;
+    for (int i = 0; i < skip; i++) {
+        if (*s == ' ' || !*s) return -1;
+        while (*s && *s != ' ') s++;
+        if (*s++ != ' ') return -1;
+    }
+    int id = 0, n = 0;
+    for (; *s >= '0' && *s <= '9' && n < 3; s++, n++) id = id * 10 + (*s - '0');
+    return n && (!*s || *s == ' ' || *s == '\n') && cb_id_ok(id) ? id : -1;
 }
 // Who a "g" line says it is from, -1: not one of ours (the relay drops a line that names another player)
 static inline int cb_line_from(const char *s) {

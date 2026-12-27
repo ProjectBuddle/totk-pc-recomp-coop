@@ -76,6 +76,7 @@ typedef struct { uint32_t nb; uint8_t data[PEER_BONES_MAX * 0x60]; } PeerPoseBuf
 static PeerPoseBuf g_pa_pose[PEER_N][3];
 static uint32_t g_pa_cur[PEER_N];
 static uint64_t g_pa_m[PEER_N];          // the actor's body model the hook looks for (0 none)
+static int g_pa_hand_bone[PEER_N];       // the bone of its right hand (coop_peer_world_done), set before g_pa_m
 
 // The equip wrapper (armour, base layers, arm; see peer_equip_tick) for one slot by actor name and ColorVariation hash (0xffffffff = default).
 static int peer_equip_one(Cpu *c, uint64_t eu, int slot, const char *name, uint32_t variant) {
@@ -139,6 +140,10 @@ static void peer_pose_publish(int k, uint64_t model, float skel[127][7]) {
     }
     g_pa_pose[k][nxt].nb = nb;
     __atomic_store_n(&g_pa_cur[k], nxt, __ATOMIC_RELEASE);
+    static int palm = -1, wrist = -1;   // the knuckle in the middle of the palm; the wrist when the character has none
+    for (int i = 0; wrist < 0 && i < 127; i++) if (!strcmp(kLinkBones[i], "Finger_C_1_R")) palm = i;
+    for (int i = 0; wrist < 0 && i < 127; i++) if (!strcmp(kLinkBones[i], "Wrist_R")) wrist = i;
+    __atomic_store_n(&g_pa_hand_bone[k], palm >= 0 && p->map[palm] > 0 ? p->map[palm] : wrist >= 0 && p->map[wrist] > 0 ? p->map[wrist] : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_pa_m[k], model, __ATOMIC_RELEASE);
 }
 
@@ -797,24 +802,24 @@ static void peer_world_players(uint64_t model) {
 
 // The right hand of each remote player's figure in the world, for the Ultrahand beam: read right after its world matrices are made (job
 // threads; one writer per figure). The matrices: main+0x28408a0 (nn::g3d's skeleton calc) reads locals at [skel+0x18] (0x60 a bone) and
-// writes worlds at [skel+0x20], 0x40 a bone: three axis columns and the translation at +0x30, the parent's already multiplied in.
+// writes worlds at [skel+0x20], 0x40 a bone: three axis columns and the translation at +0x30, the parent's already multiplied in. Far from
+// the world's middle the update takes a grid point off the root first (main+0x24cc30: bit 7 of [unit+0x2fc] asks for it, bit 8 says it was
+// done, the point is at [unit+0x2e0]); every reader adds it again, as main+0x24cc30 itself does for a model attached to a bone.
 static struct { uint32_t seq; float at[3]; uint64_t ms; } g_pa_hand[PEER_N];
 void coop_peer_world_done(uint64_t model) {
-    static int bone_i = -1, wrist_i = -1;
     for (int k = 0; k < PEER_N; k++) {
         if (!model || __atomic_load_n(&g_pa_m[k], __ATOMIC_ACQUIRE) != model) continue;
-        if (wrist_i < 0)
-            for (int i = 0; i < 127; i++) {   // the knuckle in the middle of the palm; the wrist when the character has none
-                if (!strcmp(kLinkBones[i], "Finger_C_1_R")) bone_i = i;
-                if (!strcmp(kLinkBones[i], "Wrist_R")) wrist_i = i;
-            }
-        if (bone_i < 0 || wrist_i < 0) return;
-        int j = g_pa[k].map[bone_i] > 0 ? g_pa[k].map[bone_i] : g_pa[k].map[wrist_i];
+        int j = __atomic_load_n(&g_pa_hand_bone[k], __ATOMIC_ACQUIRE);
         uint64_t a = 0, sk = 0, res = 0, worlds = 0;
-        uint16_t nb = 0;
-        float at[3];
+        uint16_t nb = 0, fl = 0;
+        float at[3], grid[3];
         if (!pose_locals(model, &a) || !rd64(a + 0x110, &sk) || !rd64(sk, &res) || !rd(res + 0x38, &nb, 2) || j < 1 || j >= nb ||
-            !rd64(sk + 0x20, &worlds) || !plausible(worlds) || !rd(worlds + (uint64_t)j * 0x40 + 0x30, at, 12) || !isfinite(at[0] + at[1] + at[2])) return;
+            !rd64(sk + 0x20, &worlds) || !plausible(worlds) || !rd(worlds + (uint64_t)j * 0x40 + 0x30, at, 12) || !rd(a + 0x2fc, &fl, 2)) return;
+        if (fl & 0x100) {
+            if (!rd(a + 0x2e0, grid, 12)) return;
+            for (int i = 0; i < 3; i++) at[i] += grid[i];
+        }
+        if (!isfinite(at[0] + at[1] + at[2])) return;
         __atomic_fetch_add(&g_pa_hand[k].seq, 1, __ATOMIC_ACQ_REL);
         for (int i = 0; i < 3; i++) __atomic_store(&g_pa_hand[k].at[i], &at[i], __ATOMIC_RELAXED);
         __atomic_store_n(&g_pa_hand[k].ms, plat_now_ms(), __ATOMIC_RELAXED);
