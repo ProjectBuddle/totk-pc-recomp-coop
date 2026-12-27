@@ -40,6 +40,7 @@ static const char *const coop_en[UI_TEXT_COUNT] = {
     [UI_COOP_VIDEO_ANYONE] = "press + to skip it for everyone",
     [UI_COOP_SCENE_REMOTE] = "Player %d is in a story cutscene",
     [UI_COOP_WATCHING] = "Watching cutscene",
+    [UI_COOP_HELD] = "Another player is holding that",
     [UI_COOP_TALKING] = "talking...",
     [UI_CHAR_RESTART] = "Your character changes when you restart the game",
 };
@@ -68,6 +69,7 @@ static const char *const coop_ru[UI_TEXT_COUNT] = {
     [UI_COOP_VIDEO_ANYONE] = "нажмите +, чтобы пропустить для всех",
     [UI_COOP_SCENE_REMOTE] = "Игрок %d смотрит сюжетную сцену",
     [UI_COOP_WATCHING] = "Смотрит ролик",
+    [UI_COOP_HELD] = "Этот предмет держит другой игрок",
     [UI_COOP_TALKING] = "разговаривает...",
     [UI_CHAR_RESTART] = "Персонаж сменится после перезапуска игры",
 };
@@ -96,6 +98,7 @@ static const char *const coop_zh_hans[UI_TEXT_COUNT] = {
     [UI_COOP_VIDEO_ANYONE] = "按 + 为所有人跳过",
     [UI_COOP_SCENE_REMOTE] = "玩家 %d 正在观看剧情动画",
     [UI_COOP_WATCHING] = "正在观看过场动画",
+    [UI_COOP_HELD] = "其他玩家正拿着它",
     [UI_COOP_TALKING] = "正在交谈……",
     [UI_CHAR_RESTART] = "重新启动游戏后更换角色",
 };
@@ -124,6 +127,7 @@ static const char *const coop_pt_br[UI_TEXT_COUNT] = {
     [UI_COOP_VIDEO_ANYONE] = "aperte + para pular para todos",
     [UI_COOP_SCENE_REMOTE] = "O jogador %d está em uma cena da história",
     [UI_COOP_WATCHING] = "Vendo uma cena",
+    [UI_COOP_HELD] = "Outro jogador está segurando isso",
     [UI_COOP_TALKING] = "conversando...",
     [UI_CHAR_RESTART] = "Seu personagem muda quando você reiniciar o jogo",
 };

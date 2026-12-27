@@ -107,6 +107,10 @@
 #define GUEST_DEV_SWITCH 0x70009fb82cull
 #define HOST_GLUE_FRAMES (RT_PATCH_PAGE + 0x590)   // main+0x1d67750 `bl 0x299daec(rel, rbA, rbB, frameA, frameB)` in the finalise (PROP-011)
 #define GUEST_GLUE_REL 0x700299daecull
+#define HOST_UH_GRAB (RT_PATCH_PAGE + 0x840)   // main+0x1c0c224 `bl 0x9fb7fc`: may this part be taken by an Ultrahand (coop_hold.inc)
+#define HOST_UH_PULL (RT_PATCH_PAGE + 0x850)   // main+0x1d548a8 `bl 0x1cf7430`: the hold's pull on the held body
+#define GUEST_UH_MAY_NOT 0x70009fb7fcull
+#define GUEST_UH_PULL 0x7001cf7430ull
 #define HOST_GLUE_UNBOND (RT_PATCH_PAGE + 0x5a0)   // the 6 calls of main+0x1cf54d4(actor+0x378, joint, destroy, soft): one joint removed (PROP-011)
 #define GUEST_JOINT_REMOVE 0x7001cf54d4ull
 #define HOST_GEAR_USER (RT_PATCH_PAGE + 0x5c0)   // main+0x4a3598 `str w8, [x19, #0x44]` in the Zonai gear update: who pays its energy (devices2)
@@ -174,7 +178,9 @@ int coop_world_role(void);        // coop.c: TASK-133, 1 = this game is the worl
 const char *char_model_drawn(void);   // char_model.c: the character this session draws as the player ("" Link)
 void coop_dev_switched(uint64_t actor, int on, int now, uint8_t m40, uint8_t m9c, uint8_t g8d);   // coop_devices2.inc: a device switched (any cause)
 void coop_glue_frames(uint64_t rba, uint64_t rbb, uint64_t frame_a, uint64_t frame_b);
-void coop_glue_unbond(uint64_t joint, int destroy);
+void coop_glue_unbond(uint64_t joint, int destroy, int how);
+int coop_uh_grab_refused(uint64_t actor);   // coop_hold.inc
+int coop_uh_waits(void);
 void coop_glue_destroyed(uint64_t obj);
 int coop_dev_free(uint64_t actor);   // coop_devices2.inc: 1 = a device another player switched on: it runs free here   // coop_glue.inc: PROP-011, 0xa14340's object (acted on only if it is a known glue joint)   // coop_glue.inc: PROP-011, a joint about to be removed   // coop_glue.inc: PROP-011, the finalise's two bodies and B in A   // coop_spawn.inc: TASK-088, an actor made (its creator noted)   // coop.c: TASK-057, an actor's death accepted (our thrown item: its burst)   // coop.c: TASK-057, a seed's light about to be placed          // coop.c: TASK-057, 1 = refuse (another player's item: claimed instead)                  // coop.c: TASK-045, a copy's beam the owner doesn't show
 void coop_pose_override(uint64_t actor, uint64_t m34);
@@ -382,8 +388,10 @@ static void host_glue_frames(Cpu *c) {
 }
 // The 6 calls of main+0x1cf54d4(x0 = actor+0x378, x1 = joint, w2 = destroy, w3 = soft too): noted (the joint's bodies, before it goes),
 // then the call as it was (a tail call: x30 is the site + 4).
+// Three of them are the receiver's own (main+0x1c0aefc for the shake's message 0x2051000a, and 0x1c0b7c8): how = 1, meant whatever w2 says.
 static void host_glue_unbond(Cpu *c) {
-    coop_glue_unbond(c->x[1], (int)(c->x[2] & 1));
+    uint64_t site = c->x[30] - 4 - 0x7000000000ull;
+    coop_glue_unbond(c->x[1], (int)(c->x[2] & 1), site == 0x1c0b00c || site == 0x1c0b31c || site == 0x1c0b808);
     c->pc = GUEST_JOINT_REMOVE;
     rt_dispatch(c);
 }
@@ -392,6 +400,25 @@ static void host_glue_unbond(Cpu *c) {
 static void host_glue_destroyed(Cpu *c) {
     c->x[20] = c->x[0];
     coop_glue_destroyed(c->x[0]);
+}
+// main+0x1c0c224 `bl 0x9fb7fc(receiver, 1, 0)` in the receiver's message handler 0x1c0bf20, case 0x20510003 (a player's Ultrahand asks for
+// this part; x19 = the receiver, its actor at [x19+0x18]): bit 0 of the answer set = not to be taken, and the handler sends the player
+// the game's refusal (0x20510006, at 0x1c0c3b0); clear = taken (0x1c0b83c, answer ..04). The game's own check, then co-op's: a part another
+// player has is refused the same way (coop_hold.inc).
+static void host_uh_grab(Cpu *c) {
+    uint64_t receiver = c->x[19];
+    uint64_t no = rt_call(c, GUEST_UH_MAY_NOT, 3, c->x[0], c->x[1], c->x[2]);
+    uint64_t actor = receiver ? *(volatile uint64_t *)(uintptr_t)(receiver + 0x18) : 0;
+    if (!(no & 1) && actor && coop_uh_grab_refused(actor)) no = 1;
+    c->x[0] = no;
+}
+// main+0x1d548a8 `bl 0x1cf7430(hold, ...)`, its only call: once a frame, the forces that pull the held body to where the player holds it.
+// Left out while the hold only waits for its part to come off another player's build (coop_hold.inc): 0x1cf7430 returns early in the same
+// place, having done nothing, when the held body cannot be found (its first cbz x0), and the caller reads nothing from it.
+static void host_uh_pull(Cpu *c) {
+    if (coop_uh_waits()) return;
+    c->pc = GUEST_UH_PULL;
+    rt_dispatch(c);
 }
 // The Zonai gear update 0x4a3500 (Fable coop/re/fable-battery): w0 = the effective energy user this frame, stored at [x19+0x28]
 // (1 = the player: the drain at 0x9fa064 / 0x9fb760 runs; 2 = another, free; 3 = none), x19 = the gear, its actor [x19+0x18]; both
@@ -1031,6 +1058,8 @@ __attribute__((constructor)) static void coop_hooks_register(void) {
     rt_register_host(HOST_GLUE_FRAMES, host_glue_frames);
     rt_register_host(HOST_GLUE_UNBOND, host_glue_unbond);
     rt_register_host(HOST_GLUE_DESTROYED, host_glue_destroyed);
+    rt_register_host(HOST_UH_GRAB, host_uh_grab);   // one player per object
+    rt_register_host(HOST_UH_PULL, host_uh_pull);
     rt_register_host(HOST_PLAYER_HOLD, coop_pause_player_hold);   // TASK-126: Link keeps his held buttons in menus
     rt_register_host(HOST_CAN_THROW_MATERIAL, coop_pause_can_throw_material);   // TASK-146: no material taken up while the strip is open
     rt_register_host(HOST_THROWBOX_TIDY, coop_pause_throwbox_tidy);   // TASK-146: the pick isn't tidied away during the strip

@@ -125,6 +125,7 @@ typedef enum {
     UI_COOP_VIDEO_VOTE, UI_COOP_VIDEO_UNVOTE, UI_COOP_VIDEO_HOST, UI_COOP_VIDEO_WAIT_HOST, UI_COOP_VIDEO_ANYONE,
     UI_COOP_SCENE_REMOTE,        // printf: the player's number (int)
     UI_COOP_WATCHING,            // under the small window with another player's video
+    UI_COOP_HELD,                // a toast: the Ultrahand grab was refused, another player has the object
     UI_COOP_TALKING,             // in place of a character's words when the overlay's font lacks their letters
     UI_MENU_TAB_VR,   // the VR tab
     UI_MENU_VR_CAM_HEIGHT, UI_MENU_VR_CAM_HEIGHT_DESC, UI_MENU_VR_HEAD_AIM, UI_MENU_VR_HEAD_AIM_DESC,

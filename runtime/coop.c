@@ -50,6 +50,9 @@
 #include "coop_player.h"
 #include "coop_math.h"
 #include "coop_rules.h"
+#include "coop_build.h"
+#include "ui/menu.h"   // menu_toast
+#include "ui_text.h"
 #include "coop_shots.h"
 #include "coop_talk.h"
 #include "coop_relay.h"
@@ -7289,6 +7292,7 @@ void coop_hit_filled_by(uint64_t rec, uint64_t att, uint64_t tgt) {
                      h.type, h.power, h.factor, h.elem);
 }
 #include "coop_ground.inc"   // the ground (map collision) around every other player's live area (stutter fix 2026-11-30)
+#include "coop_hold.inc"    // who holds what: one player per object, and the clock those holds are compared on
 #include "coop_phys2.inc"   // PROP-008 / TASK-076: physics sync v2 (the owner simulates, the others drive their copy the Recall way)
 #include "coop_spawn.inc"   // TASK-088: things made during play (devices, a felled tree's trunk and log) in every game
 #include "coop_glue.inc"    // PROP-011: Ultrahand / Autobuild glue the same in every game
@@ -8730,6 +8734,8 @@ static void host_joined(int id) {   // the relay's threads
 
 static void host_left(int id, int alive) {
     map_forget(id);
+    char gone[24];
+    snprintf(gone, sizeof gone, "g l %d", id), hold_line(gone);   // as the relay tells the others
     coop_trg_player_left(id);
     coop_cutscene_player_left(id);
     coop_dialogue_player_left(id);

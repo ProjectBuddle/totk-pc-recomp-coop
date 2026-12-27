@@ -27,7 +27,11 @@
 // 11: skip votes name the pre-rendered video, not the event ("e m" says who watches which video and where it is); a
 // version-10 game would wait for votes an in-engine scene no longer gives. "j s|p|e" (enemies' shots) and "Z" (an enemy's form, now
 // with its owner's id at the end) are passed on. "d s|e": what a character says to a player, for the ones in its map (coop_talk.h).
-#define COOP_PROTO 11
+// 12: Ultrahand builds (coop_build.h). Glue ("g +") carries the bond's version, author, sender and the build's owner, unglue ("g -")
+// lists every bond one shake broke, "g h" says what a player holds and since when, "g c" compares clocks, and "g l <id>" from the relay
+// says a player left. The grab time in "y" is on the shared clock. The relay drops a "g" line that is malformed or names another player.
+// A version-11 game would read none of the new glue lines, and its own would bring removed bonds back.
+#define COOP_PROTO 12
 #define COOP_PROTO_LINE "~proto "   // a joining game's first line: "~proto <COOP_PROTO>"
 #define COOP_SAVE_LINE "~save "     // an older guest's save-id line (TASK-086), skipped
 #define COOP_WORLD_LINE "~world "   // TASK-128: a server's world id (8 hex digits) to a joining game, before its catch-up; a hosting game sends none

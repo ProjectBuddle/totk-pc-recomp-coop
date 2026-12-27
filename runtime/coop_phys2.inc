@@ -38,6 +38,7 @@ typedef struct {
     int started, mode_set, frames, snaps, turns, resting, sender, rest_written, wait_logged;
     double miss_since;   // TASK-088: since when no actor here (the fallback)
     int sheld;           // PROP-011: the sender's player holds it (Ultrahand/Recall) - its last line said so
+    double expect_until;   // a split or a bond says whose it is: until then (wall s) sender counts though the ring is empty
     double sgrab_t;      // sender's grab timestamp (sender wall s) for simultaneous grab tie-break
     double parked_since;
     double turn_at, turn_gap, bump_at, pull_until;
@@ -55,7 +56,6 @@ static double g_p2_off[COOP_PLAYERS];   // per-peer clock offset + min travel ti
 static int g_p2_off_have[COOP_PLAYERS];
 static P2Own g_p2o[P2_MAX];      // the game thread only
 static uint64_t g_p2_held[P2_MAX];   // placements this game's player holds now (under g_lock; lines for them are dropped)
-static double g_p2_held_t[P2_MAX];   // local grab timestamp for each held key (under g_lock)
 static int g_np2_held;
 static volatile uint64_t g_p2_uh_key;   // primary key held by local Ultrahand/Autobuild (for remote tether beam)
 static uint64_t g_p2_tmp;
@@ -83,8 +83,10 @@ static void p2_pose_cache_put_locked(uint64_t key, const float p[3], const float
             g_p2_poses[i].at = wall;
             return;
         }
-    if (g_np2_poses < P2_MAX * 2) {
-        P2PoseCache *e = &g_p2_poses[g_np2_poses++];
+    {
+        P2PoseCache *e = &g_p2_poses[0];
+        if (g_np2_poses < P2_MAX * 2) e = &g_p2_poses[g_np2_poses++];
+        else for (int i = 1; i < g_np2_poses; i++) if (g_p2_poses[i].at < e->at) e = &g_p2_poses[i];   // full: the oldest makes room
         e->key = key, memcpy(e->p, p, 12), memcpy(e->q, q, 16);
         if (v) memcpy(e->v, v, 12); else memset(e->v, 0, 12);
         e->at = wall;
@@ -259,7 +261,7 @@ static int p2_following(uint64_t ph) {   // under g_lock
     for (int i = 0; i < g_np2f; i++) if (g_p2f[i].ph == ph) return 1;
     return 0;
 }
-typedef struct { uint64_t a[P2_MAX], moving[P2_MAX]; int n, nm; char how[P2_MAX]; } P2Held;
+typedef struct { uint64_t a[P2_MAX], moving[P2_MAX], hand, hand_key; int n, nm, kind; } P2Held;   // hand: the very part this game's player took hold of
 static int p2_recalled(uint64_t a) {   // the game's Recall is moving it: [rb+0x68] bit 38 (set by main+0x447998 for Recall)
     uint64_t rb = p2_rb(a), fl = 0;
     return rb && rd(rb + 0x68, &fl, 8) && (fl >> 38 & 1);
@@ -307,6 +309,7 @@ static void p2_taken(uint64_t ph, const char *name) {
     plat_mutex_unlock(&g_lock);
     if (news) rt_log("coop: p2: placed %s %016llx is taken here: the others keep theirs", name, (unsigned long long)ph);
 }
+static int dev2_steers_with(uint64_t a);
 static int dev2_driven_here(uint64_t build);   // coop_devices2.inc (fix/coop-build-owner): this game's player steers the build
 static int p2_held_cb(uint64_t a, const char *name, void *ctx) {
     P2Held *h = ctx;
@@ -323,7 +326,12 @@ static int p2_held_cb(uint64_t a, const char *name, void *ctx) {
     if (held_by_ultrahand(a) || held_by_autobuild(a) || p2_recalled(a) || build_held(actor_build(a)) || dev2_driven_here(actor_build(a))) {
         if (gear_not_loose(a)) return 0;   // a shared item: its own lines ("i") carry it, held or not
         if (solo_actor_why(a, "(physics, held)")) { solo_key_mark(ph); return 0; }   // TASK-169: local here: not this game's to send
-        h->a[h->n++] = a, h->how[h->n - 1] = 1;
+        h->a[h->n++] = a;
+        int kind = held_by_ultrahand(a) ? CB_ULTRAHAND : held_by_autobuild(a) ? CB_AUTOBUILD : p2_recalled(a) ? CB_RECALL : dev2_driven_here(actor_build(a)) ? CB_STEER : CB_NONE;
+        if (kind == CB_STEER && !dev2_steers_with(a)) kind = CB_NONE;   // the stick itself, not every part of what it drives
+        // held_by_ultrahand is true for the gripped part alone: its bit is set only by main+0x1c0b83c, on the receiver that got the
+        // grab message (main+0x1c0bf20 type ..03, or ..12 through main+0xa10bc8); the rest of the build is held through build_held
+        if (kind != CB_NONE && (!h->hand || kind < h->kind || (kind == h->kind && ph < h->hand_key && kind != CB_ULTRAHAND))) h->hand = a, h->hand_key = ph, h->kind = kind;
     } else if (g_p2_claim_moving && h->nm < P2_MAX && p2_moving_here(a, name) && !gear_not_loose(a)) {   // off: Saito 12:05, the game's own movers stay vanilla
         if (solo_actor_why(a, "(physics, moving)")) { solo_key_mark(ph); return 0; }   // TASK-169
         plat_mutex_lock(&g_lock);
@@ -356,7 +364,12 @@ static void p2_claim_build(uint64_t a, int held, double grab_t) {
     P2BuildClaim bc = {b, held, grab_t};
     each_actor(p2_claim_build_cb, &bc);
 }
-static void p2_own_tick(double wall) {
+// Is a part that the game says is held by this game's player really joined to what is in the hand? Right after an unglue the game's own
+// idea of the build is still the old one: the bonds decide then.
+static int p2_with_hand(uint64_t ph, uint64_t hand, double wall) {   // under g_lock
+    return ph == hand || cb_joined(&g_cb, ph, hand) || !cb_just_split(&g_cb, ph, wall);
+}
+static void p2_own_tick(Cpu *c, double wall) {
     static double next_scan;
     if (wall >= next_scan) {   // scan held/driven/moving actors at 30 Hz (down from 100 ms grab latency to 33 ms)
         next_scan = wall + 0.033;
@@ -365,7 +378,20 @@ static void p2_own_tick(double wall) {
         g_np2_cand_next = 0;
         each_actor(p2_held_cb, &h);
         memcpy(g_p2_cand, g_p2_cand_new, sizeof g_p2_cand[0] * (size_t)g_np2_cand_next), g_np2_cand = g_np2_cand_next;
-        uint64_t uh_primary = 0;
+        CbRole role = hold_mine(c, h.kind, h.hand_key, h.hand, wall);
+        plat_mutex_lock(&g_lock);
+        if (role == CB_ROLE_WAITS || role == CB_ROLE_LOSES) h.n = 0;   // another player's: nothing of it is claimed or sent from here
+        for (int k = 0; k < h.n; k++) if (h.hand && !p2_with_hand(p2_key(h.a[k]), h.hand_key, wall)) h.a[k--] = h.a[--h.n];
+        double since = g_holds[my_id()].since;
+        for (int i = 0; i < g_np2o; i++) {   // what another player took hold of since is theirs
+            int w = hold_mover(g_p2o[i].ph, wall);
+            if (w < 0 || w == my_id()) continue;
+            rt_log("coop: p2: own placement %016llx ends: player %d holds it", (unsigned long long)g_p2o[i].ph, w);
+            p2_mine_drop_locked(g_p2o[i].ph);
+            g_p2o[i--] = g_p2o[--g_np2o];
+        }
+        for (int k = 0; k < h.nm; k++) if (hold_mover(p2_key(h.moving[k]), wall) >= 0) h.moving[k--] = h.moving[--h.nm];
+        plat_mutex_unlock(&g_lock);
         for (int k = 0; k < h.nm; k++) {   // moving here and nobody else's: this game owns the whole build until it rests
             uint64_t ph = p2_key(h.moving[k]);
             int i = 0;
@@ -381,12 +407,11 @@ static void p2_own_tick(double wall) {
         for (int i = 0; i < g_np2o; i++) g_p2o[i].held = 0;
         for (int k = 0; k < h.n; k++) {
             uint64_t ph = p2_key(h.a[k]);
-            if (!uh_primary && (held_by_ultrahand(h.a[k]) || held_by_autobuild(h.a[k]))) uh_primary = ph;
             int i = 0;
             while (i < g_np2o && g_p2o[i].ph != ph) i++;
             if (i == g_np2o) {
                 if (g_np2o == P2_MAX) continue;
-                memset(&g_p2o[i], 0, sizeof g_p2o[i]), g_p2o[i].ph = ph, g_p2o[i].a = h.a[k], g_p2o[i].grab_t = wall, g_np2o++;
+                memset(&g_p2o[i], 0, sizeof g_p2o[i]), g_p2o[i].ph = ph, g_p2o[i].a = h.a[k], g_np2o++;
                 char nm[48] = "";
                 float ap[3] = {0, 0, 0};
                 actor_name(h.a[k], nm);
@@ -394,15 +419,15 @@ static void p2_own_tick(double wall) {
                 rt_log("coop: p2: own %s placement %016llx at %.1f %.1f %.1f (%s, record %#llx)", nm, (unsigned long long)ph, ap[0], ap[1], ap[2],
                        held_by_ultrahand(h.a[k]) ? "Ultrahand" : held_by_autobuild(h.a[k]) ? "Autobuild" : dev2_driven_here(actor_build(h.a[k])) ? "steering stick" : "Recall", (unsigned long long)(rd64(h.a[k] + 0x370, &g_p2_tmp) ? g_p2_tmp : 0));
             }
-            if (!g_p2o[i].grab_t) g_p2o[i].grab_t = wall;
+            g_p2o[i].grab_t = since;   // the hold's own time, the same for every part and every scan
             g_p2o[i].held = 1, g_p2o[i].still_since = 0;
             p2_mine_add(ph);
         }
-        __atomic_store_n(&g_p2_uh_key, uh_primary, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_p2_uh_key, h.kind == CB_ULTRAHAND || h.kind == CB_AUTOBUILD ? h.hand_key : 0, __ATOMIC_RELAXED);
         plat_mutex_lock(&g_lock);
         g_np2_held = 0;
         for (int i = 0; i < g_np2o && g_np2_held < P2_MAX; i++)
-            if (g_p2o[i].held) g_p2_held[g_np2_held] = g_p2o[i].ph, g_p2_held_t[g_np2_held] = g_p2o[i].grab_t, g_np2_held++;
+            if (g_p2o[i].held) g_p2_held[g_np2_held++] = g_p2o[i].ph;
         plat_mutex_unlock(&g_lock);
     }
     for (int i = 0; i < g_np2o; i++) {
@@ -494,31 +519,35 @@ static void p2_line(const char *line) {
                     &ph, &t, &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3], &rest, &id, &held,
                     &v[0], &v[1], &v[2], &w[0], &w[1], &w[2], &grab_t);
     if (nf < 10) return;
-    if (id == my_id() || id < 0 || id >= COOP_PLAYERS) return;
+    if (id == my_id() || id < 0 || id >= COOP_PLAYERS || !cb_key_ok(ph) || !isfinite(t) || !isfinite(grab_t) || grab_t < 0) return;
+    float qq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    for (int k = 0; k < 3; k++) if (!(fabsf(p[k]) < 50000) || !(fabsf(v[k]) < 1000) || !(fabsf(w[k]) < 1000)) return;   // no place in the world
+    if (!(qq > 0.8f && qq < 1.2f)) return;
+    held = held != 0, rest = rest != 0;
     double now = p2_wall();
     plat_mutex_lock(&g_lock);
     double off = now - t;
     if (!g_p2_off_have[id] || off < g_p2_off[id]) g_p2_off[id] = off, g_p2_off_have[id] = 1;
     else g_p2_off[id] += (off - g_p2_off[id]) * 0.002;   // gentle EMA clock-skew tracking per peer
-    // Simultaneous grab tie-break: allow remote held lines through when the remote grab beat ours
-    for (int k = 0; k < g_np2_held; k++) {
-        if (g_p2_held[k] != ph) continue;
-        int remote_wins = 0;
-        if (held) {
-            double r_local = grab_t > 0 ? grab_t + g_p2_off[id] : now;
-            double diff = r_local - g_p2_held_t[k];
-            if (diff < -0.05 || (fabs(diff) <= 0.05 && id < my_id())) remote_wins = 1;
-        }
-        if (!remote_wins) { plat_mutex_unlock(&g_lock); return; }
-    }
+    // Held here: another game's poses of it move nothing (two holds at once: the "g h" lines settle whose it is, coop_hold.inc)
+    for (int k = 0; k < g_np2_held; k++) if (g_p2_held[k] == ph) { plat_mutex_unlock(&g_lock); return; }
     if (solo_key_skip_locked(ph)) { plat_mutex_unlock(&g_lock); return; }   // TASK-169: local here
     int d = g_np2_dead ? p2_dead_find(ph) : -1;
     if (d >= 0) { g_p2_dead[d].last_rx = now; plat_mutex_unlock(&g_lock); return; }   // TASK-164: the old life's poses (its twin died here)
     int i = 0;
     while (i < g_np2f && g_p2f[i].ph != ph) i++;
     if (i == g_np2f && g_np2f < P2_MAX) memset(&g_p2f[i], 0, sizeof g_p2f[i]), g_p2f[i].ph = ph, g_np2f++;
+    else if (i == g_np2f) {   // full: the copy that has lain at rest longest is let go where it is
+        int old = -1;
+        for (int k = 0; k < g_np2f; k++) if (g_p2f[k].resting && (old < 0 || g_p2f[k].last_rx < g_p2f[old].last_rx)) old = k;
+        if (old >= 0) i = old, memset(&g_p2f[i], 0, sizeof g_p2f[i]), g_p2f[i].ph = ph;
+    }
     if (i < g_np2f) {
         P2Follow *f = &g_p2f[i];
+        if ((f->n || now < f->expect_until) && f->sender != id) {   // two games send it, or it changed hands
+            if (!cb_follow(f->sender, now - f->last_rx, f->sheld, id, held, hold_mover(ph, now))) { plat_mutex_unlock(&g_lock); return; }
+            f->n = f->head = 0;   // its times are another clock's: none of the last sender's samples stay
+        }
         P2Sample *s = &f->ring[f->head];
         s->t = t, memcpy(s->p, p, 12), memcpy(s->q, q, 16), s->rest = rest;
         s->have_vel = nf >= 18;
@@ -531,6 +560,7 @@ static void p2_line(const char *line) {
     plat_mutex_unlock(&g_lock);
 }
 
+static void glue_take(uint64_t key, uint64_t a);   // coop_glue.inc: this game simulates key from now on
 static void p2_push_line(const char *line) {
     unsigned long long ph;
     float dv[3];
@@ -544,6 +574,13 @@ static void p2_push_line(const char *line) {
 
 // The pose at sender time tt (between the two samples around it; past the newest: carried on by the last two for up to 0.25 s).
 // 1 = found; *rest = the newest is the rest pose and tt is past it.
+static void p2_carry(const P2Sample *s, float t, float p[3], float q[4]) {   // the sample's pose t seconds on (or back) at its own speed
+    float a = sqrtf(s->w[0] * s->w[0] + s->w[1] * s->w[1] + s->w[2] * s->w[2]) * t, k = fabsf(a) > 1e-5f ? sinf(a / 2) / a * t : t / 2;
+    const float dq[4] = {s->w[0] * k, s->w[1] * k, s->w[2] * k, cosf(a / 2)};
+    for (int i = 0; i < 3; i++) p[i] = s->p[i] + s->v[i] * t;
+    quat_mul(dq, s->q, q);
+    p2_qnorm(q);
+}
 static int p2_at(const P2Follow *f, double tt, float p[3], float q[4], int *rest) {
     *rest = 0;
     if (!f->n) return 0;
@@ -556,6 +593,7 @@ static int p2_at(const P2Follow *f, double tt, float p[3], float q[4], int *rest
             double span = nw->t - pv->t, ex = tt - nw->t;
             if (span > 1e-4 && ex < 0.25) {
                 float u = (float)(ex / span);
+                if (nw->have_vel && !pv->rest) p2_carry(nw, (float)ex, p, q);
                 for (int k = 0; k < 3; k++) p[k] = nw->p[k] + (nw->p[k] - pv->p[k]) * u;
             }
         }
@@ -572,6 +610,10 @@ static int p2_at(const P2Follow *f, double tt, float p[3], float q[4], int *rest
     }
     const P2Sample *old = &f->ring[(f->head + P2_RING - f->n) % P2_RING];   // older than the ring: its oldest
     memcpy(p, old->p, 12), memcpy(q, old->q, 16);
+    // A new sender's first poses: the copy is shown g_p2_delay behind, so it is led in from where the thing came from. Else it would lunge
+    // forward by that time's way at every handover.
+    double back = old->t - tt;
+    if (old->have_vel && !old->rest && back < 0.25) p2_carry(old, (float)-back, p, q);
     return 1;
 }
 
@@ -980,13 +1022,17 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
     plat_mutex_unlock(&g_lock);
 }
 
-static int p2_follow_sender(uint64_t ph) {   // under g_lock: the id of the game whose lines this game follows for ph, -1 none
-    for (int i = 0; i < g_np2f; i++) if (g_p2f[i].ph == ph) return g_p2f[i].sender;
-    return -1;
-}
-static int p2_follow_held(uint64_t ph) {   // under g_lock: does that game's player hold it (Ultrahand/Recall)
-    for (int i = 0; i < g_np2f; i++) if (g_p2f[i].ph == ph) return g_p2f[i].sheld;
+// The players whose pose lines say they hold ph now (bit per id). Under g_lock.
+static uint32_t p2_held_by_others(uint64_t key, double wall) {
+    for (int i = 0; i < g_np2f; i++)
+        if (g_p2f[i].ph == key && g_p2f[i].sheld && g_p2f[i].sender >= 0 && wall - g_p2f[i].last_rx < 0.5 && g_holds[g_p2f[i].sender].kind != CB_NONE)
+            return 1u << g_p2f[i].sender;
     return 0;
+}
+// ph is player id's from now on (a bond or a split says so): their lines are taken at once, nobody else's. Under g_lock.
+static void p2_expect_locked(uint64_t ph, int id, double wall) {
+    for (int i = 0; i < g_np2f; i++)
+        if (g_p2f[i].ph == ph && g_p2f[i].sender != id) g_p2f[i].sender = id, g_p2f[i].n = g_p2f[i].head = 0, g_p2f[i].sheld = 0, g_p2f[i].sgrab_t = 0, g_p2f[i].last_rx = wall, g_p2f[i].expect_until = wall + 0.5;
 }
 static uint64_t p2_actor_of(uint64_t ph, double wall, uint64_t *rec_out) {
     if (sp_known(ph)) { if (rec_out) *rec_out = 0; return sp_actor(ph); }   // TASK-088
@@ -1054,11 +1100,13 @@ static void p2_spawn_file_tick(Cpu *c, double wall) {
 }
 
 // ---- TASK-164: the death hook (coop_item_died; the game's thread): a thing v2 owns or follows died here. Only a note.
+static void glue_part_died(uint64_t key);   // coop_glue.inc (under g_lock): its bonds are broken, not unloaded
 static void p2_died(uint64_t actor, int reason) {
     if (!p2_enabled()) return;
     uint64_t ph = p2_key(actor);
     if (!ph) return;
     plat_mutex_lock(&g_lock);
+    glue_part_died(ph);
     if ((p2_following(ph) || p2_is_mine_locked(ph)) && g_np2_died < P2_DIED_Q)
         g_p2_died[g_np2_died].ph = ph, g_p2_died[g_np2_died].reason = reason, g_p2_died[g_np2_died++].id = my_id();
     char nm[48] = "";   // a placed weapon into the pouch: nobody moved it before, but another player may yet move theirs (p2_taken)
@@ -1168,6 +1216,29 @@ static void p2_deaths_tick(Cpu *c, double wall) {
     }
 }
 
+// A player left while their game moved things: those are picked up where they are, so they fall and rest the same for everyone. Every
+// game that has them says so; the lower id keeps them (p2_tick).
+static void p2_players_left(Cpu *c, double wall) {
+    (void)c;
+    uint64_t keys[P2_MAX], acts[P2_MAX];
+    int n = 0;
+    plat_mutex_lock(&g_lock);
+    uint32_t left = g_hold_left;
+    g_hold_left = 0;
+    for (int i = 0; left && i < g_np2f; i++) {
+        P2Follow *f = &g_p2f[i];
+        if (f->sender < 0 || !(left >> f->sender & 1)) continue;
+        g_p2_off_have[f->sender] = 0;
+        if (f->a && !f->resting && wall - f->last_rx < 5 && hold_mover(f->ph, wall) < 0) keys[n] = f->ph, acts[n++] = f->a;
+        f->sheld = 0;
+    }
+    plat_mutex_unlock(&g_lock);
+    for (int i = 0; i < n; i++) {
+        if (p2_key(acts[i]) != keys[i] || g_np2o == P2_MAX) continue;
+        rt_log("coop: p2: placement %016llx: the player who moved it left: ours until it rests", (unsigned long long)keys[i]);
+        glue_take(keys[i], acts[i]);
+    }
+}
 static void p2_tick(Cpu *c) {
     if (!p2_enabled()) return;
     g_p2_frame++;   // the PreActor slot tables are read again on their first use this frame (p2_rec_live)
@@ -1177,9 +1248,10 @@ static void p2_tick(Cpu *c) {
     if (dt > 0.1) dt = 0.1;
     sp_tick(c, wall);   // TASK-088: things made during play (before the walk that finds them)
     p2_deaths_tick(c, wall);   // TASK-164: deaths first: a dead thing is neither sent nor driven this frame
-    p2_own_tick(wall);
+    p2_players_left(c, wall);
+    p2_own_tick(c, wall);
     p2_pushes_tick(c, wall);
-    // Simultaneous grab tie-break & ownership handoff (single owner per build/object)
+    // One owner for each thing: a hold decides (coop_hold.inc), else the game that moves it
     plat_mutex_lock(&g_lock);
     for (int i = 0; i < g_np2o; i++) {
         int fj = -1;
@@ -1187,22 +1259,7 @@ static void p2_tick(Cpu *c) {
         if (fj < 0) continue;
         int s = g_p2f[fj].sender;
         if (g_p2o[i].held) {
-            // Both holding simultaneously: compare grab timestamp (clock-skew adjusted), tie-break by lower player id
-            int remote_wins = 0;
-            if (g_p2f[fj].sheld && s >= 0 && s < COOP_PLAYERS && g_p2_off_have[s]) {
-                double r_local = g_p2f[fj].sgrab_t > 0 ? g_p2f[fj].sgrab_t + g_p2_off[s] : wall;
-                double diff = r_local - g_p2o[i].grab_t;
-                if (diff < -0.05 || (fabs(diff) <= 0.05 && s < my_id())) remote_wins = 1;
-            }
-            if (remote_wins) {
-                rt_log("coop: p2: simultaneous grab tie-break on %016llx: yielding to player %d", (unsigned long long)g_p2o[i].ph, s);
-                p2_mine_drop_locked(g_p2o[i].ph);
-                for (int h = 0; h < g_np2_held; h++)
-                    if (g_p2_held[h] == g_p2o[i].ph) { g_p2_held[h] = g_p2_held[--g_np2_held], g_p2_held_t[h] = g_p2_held_t[g_np2_held]; break; }
-                g_p2o[i--] = g_p2o[--g_np2o];
-            } else {
-                g_p2f[fj] = g_p2f[--g_np2f];   // we hold it and won: drop remote follow
-            }
+            g_p2f[fj] = g_p2f[--g_np2f];   // ours by the holds (p2_own_tick kept it): their copy follows us
             continue;
         }
         // Not held here: remote holding player immediately wins; otherwise lower id wins

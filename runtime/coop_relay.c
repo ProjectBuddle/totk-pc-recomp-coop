@@ -15,6 +15,8 @@
 // Plain POSIX: the stand-alone server (coop_server.c) links this file and nothing else of the runtime.
 #include "coop_relay.h"
 
+#include "coop_build.h"
+
 #include "coop_net.h"   // TASK-150: sockets, locks, threads on Linux and Windows
 
 #include <math.h>
@@ -967,6 +969,9 @@ static void conn_main(void *arg) {
             } else if (g_cache_on && !strcmp(s, "G!")) {   // TASK-118: the first player's snapshot is whole
                 cache_seeded(c);
             } else if (*s == 'D' && dead_line_shrine(s)) {   // TASK-157: an older game's D for a shrine enemy: dropped (no cache: a hosting game)
+            } else if (*s == 'g' && cb_line_from(s) != c->id) {   // glue, holds, clocks: whole, sensible, and its own (coop_build.h)
+                static int said;
+                if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 10) event("coop: player %d: a build line that makes no sense dropped", c->id);
             } else if (*s && strchr(ROUTED, *s) && len + 2 < LINE_MAX_) {
                 memcpy(line, s, len), line[len] = '\n';   // on to the others as it came (objects: to those in its map)
                 int own = (*s != 'B' && *s != 'f') || atoi(s + 2) == c->id;   // a map / ground line for another id: dropped
@@ -1023,8 +1028,8 @@ static void conn_main(void *arg) {
     int cid = c->id;
     cache_left(c, now_ref >= 0);      // clean up psync/seeder/triggers BEFORE releasing slot for reuse!
     if (proto_ok) {   // it is in no cutscene now: the others would wait for its skip vote. And nobody talks to it. Before its id can be given to a new player
-        char e[48];
-        relay_broadcast(e, (size_t)snprintf(e, sizeof e, "e t %d 0\nd e %d\n", cid, cid), cid);
+        char e[64];   // (what it held is free: "g l")
+        relay_broadcast(e, (size_t)snprintf(e, sizeof e, "e t %d 0\nd e %d\ng l %d\n", cid, cid, cid), cid);
     }
     coop_mutex_lock(&c->lk);
     __atomic_store_n(&c->live, 0, __ATOMIC_RELEASE);

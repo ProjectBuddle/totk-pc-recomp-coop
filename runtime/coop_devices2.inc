@@ -129,6 +129,10 @@ static int dev2_driven_here(uint64_t build) {   // the game thread
     for (int i = 0; i < g_ndrive; i++) if (g_drive[i].build == build) return 1;
     return 0;
 }
+static int dev2_steers_with(uint64_t a) {   // the steering stick (or what else switched the build on) itself
+    for (int i = 0; i < g_ndrive; i++) if (g_drive[i].part == a) return 1;
+    return 0;
+}
 static void drive_set(uint64_t build, uint64_t part, int on, const char *pname) {
     int i = 0;
     while (i < g_ndrive && g_drive[i].build != build) i++;
