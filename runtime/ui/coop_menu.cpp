@@ -23,6 +23,7 @@ extern "C" {
 int gfx_world_to_screen(const float world[3], float out[2], float *dist);
 int gfx_occlusion(const float (*pts)[3], int n, float *visible);
 int coop_uh_grip_of(int id, float at[3]);
+int coop_uhfx_shown(int id);
 int coop_peer_hand(int id, float at[3]);
 typedef struct {
     int active, votes, participants, local_voted, skip_policy, is_ref, remote_active, remote_pid;
@@ -67,6 +68,7 @@ extern "C" void coop_menu_rows(void) {
         const char *bnames[] = {menu_text(UI_MENU_COOP_BATTERY_PLAYER), menu_text(UI_MENU_COOP_BATTERY_SHARED)};
         opt_choice_list("TOTK_COOP_BATTERY_MODE", UI_MENU_COOP_BATTERY_MODE, bvals, bnames, 2, UI_MENU_COOP_BATTERY_MODE_DESC);
     }
+    opt_toggle("TOTK_COOP_ULTRAHAND_FX", UI_MENU_COOP_ULTRAHAND_FX, UI_MENU_COOP_ULTRAHAND_FX_DESC);
     opt_toggle("TOTK_COOP_ULTRAHAND_BEAM", UI_MENU_COOP_ULTRAHAND_BEAM, UI_MENU_COOP_ULTRAHAND_BEAM_DESC);
 }
 
@@ -216,7 +218,7 @@ static void beams_begin(void) {
         CoopTag *tag = NULL;
         float at[3];
         for (int i = 0; i < ntags; i++) if (tags[i].id == id) tag = &tags[i];
-        b->live = on && coop_uh_grip_of(id, at);
+        b->live = on && !coop_uhfx_shown(id) && coop_uh_grip_of(id, at);   // (the game's own strand is there instead)
         if (b->live) {
             float hand[3];
             int have = coop_peer_hand(id, hand);

@@ -7296,6 +7296,7 @@ void coop_hit_filled_by(uint64_t rec, uint64_t att, uint64_t tgt) {
 #include "coop_phys2.inc"   // PROP-008 / TASK-076: physics sync v2 (the owner simulates, the others drive their copy the Recall way)
 #include "coop_spawn.inc"   // TASK-088: things made during play (devices, a felled tree's trunk and log) in every game
 #include "coop_glue.inc"    // PROP-011: Ultrahand / Autobuild glue the same in every game
+#include "coop_uhfx.inc"    // how another player's Ultrahand looks here: the strand, the green of what they hold
 #include "coop_devices2.inc"   // Zonai devices on/off in every game, by v2 key
 #include "coop_triggers.inc"   // TASK-175: switches, balls, wheels... that open doors: the same in every game
 // TASK-137: a boulder this game follows (another player moved it: physics sync v2 drives the copy here) never drops its own ores:
@@ -7623,6 +7624,7 @@ static void coop_tick_body(Cpu *c) {
     plat_mutex_lock(&g_session_gate);   // (coop_hold.inc)
     ST_PART(STP_P2, p2_tick(c));   // PROP-008 / TASK-076: physics sync v2, default on (TOTK_COOP_P2=0: the old movement sync)
     glue_tick(c);   // PROP-011: glue made by a player, the same bond in every game
+    uhfx_tick(c);   // the others' Ultrahand, painted by the game's own effects
     plat_mutex_unlock(&g_session_gate);
     if (objects_on) ST_PART(STP_DEV2, devices2_tick(c));   // devices on/off in every game, by key
     ST_PART(STP_TRIG, triggers_tick(c));   // TASK-175: shared triggers (map logic: doors open for everyone)

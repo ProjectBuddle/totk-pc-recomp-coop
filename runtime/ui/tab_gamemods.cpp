@@ -11,7 +11,7 @@ extern "C" {
 // The settings coop_menu_rows shows (ui/coop_menu.cpp), for "Reset section".
 static const char *const kGamemodsKeys[] = {
     "COOP_CHARACTER", "COOP_CUTSCENE_SYNC", "COOP_CUTSCENE_SKIP", "COOP_CUTSCENE_PIP", "COOP_DIALOGUE_SYNC",
-    "COOP_MENU_TIMEOUT", "COOP_BATTERY_MODE", "COOP_ULTRAHAND_BEAM",
+    "COOP_MENU_TIMEOUT", "COOP_BATTERY_MODE", "COOP_ULTRAHAND_FX", "COOP_ULTRAHAND_BEAM",
 };
 
 int tab_gamemods_keys(const char *const **out) {
