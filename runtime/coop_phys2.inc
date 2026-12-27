@@ -7,9 +7,9 @@
 // then once "at rest"). Ties: the lower player id keeps it. Things the game moves by itself the same in every world (settling at load,
 // traps; keyframed bodies) are left vanilla.
 // Every other game drives its copy the way the game moves a body for Recall (main+0x1d4a1c8) and Ultrahand (main+0x1cf7430), found by
-// probe (r1c-r1e): each frame the copy's linear velocity (main+0x567750) and angular velocity (main+0x25a1f0) are set so it reaches
-// the owner's pose, played back g_p2_delay (0.1 s) behind between samples, by the end of the step (dt = this frame's step: the recomp
-// steps physics on real frame time). No teleports (a snap only past P2_SNAP_M), so the copy keeps real motion: riders are carried, it
+// probe (r1c-r1e): each frame the copy's linear velocity (main+0x567750) and angular velocity (main+0x25a1f0) are set to go along with
+// the owner's pose, played back g_p2_delay (0.1 s) behind between samples, over this step (dt: the recomp steps physics on real frame
+// time), plus what closes the way it is off in about CB_PULL_S (coop_build.h cb_drive), the same share of it for every part of a build. No teleports (a snap only past P2_SNAP_M), so the copy keeps real motion: riders are carried, it
 // pushes and hits, and nothing fights its solver (the old sync's teleports did: bouncing, stutter, gaps).
 // A copy that is still scenery here (a PreActor: no actor) is turned into its actor the way the game does it (p2_request_actor) with
 // the owner's pose written into its record first; outside this game's own area that is refused, and the record gets the rest pose.
@@ -17,9 +17,6 @@
 // Test aid only, off unless set: TOTK_COOP_SPAWN_FILE=1 (live spawns from /tmp/p2l/spawn.txt, host). TOTK_COOP_P2_DELAY=<s>.
 #define P2_MAX 128          // things followed (moving or at rest) / owned
 #define P2_RING 32
-#define P2_PULL_S 0.1f          // TASK-174: a copy closes what it is off in about this long (on top of the owner's own velocity)
-#define P2_PULL_MPS 12.0f       // TASK-174: and never faster than this for the closing part
-#define P2_MAX_ANGVEL 18.0f     // clamp angular velocity drive (rad/s) so spinning builds never fling riders
 #define P2_SNAP_M 2.0f          // a copy this far off is put there (a load, a warp): beyond what one step's drive can close
 #define P2_REST_S 0.6           // the owner sends "at rest" after this long still, then stops
 #define P2_STILL_M 0.002f       // still = moved less than this between frames (rest jitter is under 1 mm)
@@ -39,6 +36,7 @@ typedef struct {
     double miss_since;   // TASK-088: since when no actor here (the fallback)
     int sheld;           // PROP-011: the sender's player holds it (Ultrahand/Recall) - its last line said so
     double expect_until;   // a split or a bond says whose it is: until then (wall s) sender counts though the ring is empty
+    double rest_since;     // the owner's is at rest since then (wall s), this copy still on its way there
     double sgrab_t;      // sender's grab timestamp (sender wall s) for simultaneous grab tie-break
     double parked_since;
     double turn_at, turn_gap, bump_at, pull_until;
@@ -762,7 +760,10 @@ static void p2_drive(Cpu *c, uint64_t rb, const float v[3], const float w[3]) {
 }
 
 // ---- the copies' drive (game thread, every frame)
+typedef struct { int i, rest, build; float err, tp[3], tq[4], cp[3], cq[4]; double shown; CbDrive d; } P2Go;   // one copy's way this step
 static void p2_follow_tick(Cpu *c, double wall, double dt) {
+    static P2Go go[P2_MAX];
+    int ngo = 0;
     static P2Follow work[P2_MAX];
     static int done[P2_MAX];
     double offs[COOP_PLAYERS];
@@ -929,72 +930,66 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
             }
         }
         if (!f->mode_set) p2_set_mode(c, f, 1);
-        float e[3] = {tp[0] - cp[0], tp[1] - cp[1], tp[2] - cp[2]};
-        float err = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
-        if (err > f->err_max) f->err_max = err;
+        float e[3] = {tp[0] - cp[0], tp[1] - cp[1], tp[2] - cp[2]}, p0[3], q0[4];
+        int rest0 = 0;
+        P2Go *g = &go[ngo++];
+        *g = (P2Go){.i = i, .rest = rest, .err = cb_len(e), .shown = off + tt};
+        memcpy(g->tp, tp, 12), memcpy(g->tq, tq, 16), memcpy(g->cp, cp, 12), memcpy(g->cq, cq, 16);
+        p2_at(f, tt - (dt > 0.004 ? dt : 0.004), p0, q0, &rest0);   // where it is to be now; tp, tq: at the end of the step
+        cb_drive(p0, q0, tp, tq, cp, cq, (float)dt, &g->d);
+        if (g->err > f->err_max) f->err_max = g->err;
         f->frames++;
-        if (err > P2_SNAP_M) {
-            float r[9], sv[3] = {0, 0, 0}, sw[3] = {0, 0, 0};
-            quat_to_rot9(tq, r);
-            actor_set_transform(c, f->a, tp, r);
-            const P2Sample *nw = &f->ring[(f->head + P2_RING - 1) % P2_RING];
-            if (nw->have_vel) memcpy(sv, nw->v, 12), memcpy(sw, nw->w, 12);
-            p2_drive(c, f->rb, sv, sw);   // clear stale pre-snap velocity so snapped craft keeps owner's motion
-            f->snaps++;
-            plat_mutex_lock(&g_lock);
-            p2_pose_cache_put_locked(f->ph, tp, tq, sv, wall);
-            plat_mutex_unlock(&g_lock);
-            rt_log("coop: p2: placement %016llx snapped (%.2f m off)", (unsigned long long)f->ph, err);
-            continue;
-        }
-        float v[3], w[3];
-        p2_qdiff(cq, tq, w);
-        float idt = (float)(1.0 / (dt > 0.004 ? dt : 0.004));
-        for (int k = 0; k < 3; k++) w[k] *= idt;
-        float wm = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
-        if (wm > P2_MAX_ANGVEL) {
-            float ws = P2_MAX_ANGVEL / wm;
-            w[0] *= ws, w[1] *= ws, w[2] *= ws;
-        }
-        {   // TASK-174: the owner's own velocity (transmitted when available, else finite difference) plus gentle pull
-            float tp0[3], tq0[4];
-            int rest0 = 0;
-            if (!p2_at(f, tt - (dt > 0.004 ? dt : 0.004), tp0, tq0, &rest0)) memcpy(tp0, cp, 12);
-            float pull[3], pm = 0;
-            for (int k = 0; k < 3; k++) pull[k] = (tp0[k] - cp[k]) / P2_PULL_S, pm += pull[k] * pull[k];
-            pm = sqrtf(pm);
-            float sc = pm > P2_PULL_MPS ? P2_PULL_MPS / pm : 1.0f;
-            const P2Sample *nw = &f->ring[(f->head + P2_RING - 1) % P2_RING];
-            float base_v[3];
-            for (int k = 0; k < 3; k++) base_v[k] = (tp[k] - tp0[k]) * idt;
-            if (nw->have_vel && !rest) {
-                for (int k = 0; k < 3; k++) base_v[k] = 0.5f * base_v[k] + 0.5f * nw->v[k];
-            }
-            for (int k = 0; k < 3; k++) v[k] = base_v[k] + pull[k] * sc;
-        }
-        if (rest && wall >= f->pull_until) v[0] = v[1] = v[2] = 0, w[0] = w[1] = w[2] = 0;
+    }
+    // The parts of one build move together: all get the same share of the way they are off, and if one has to be put in its place, all are.
+    // Each part closing its own gap at its own limit pulled the joints apart (TASK-174's jitter), and so did half of the newest speed on
+    // the wire: it belongs to a pose shown only g_p2_delay later.
+    plat_mutex_lock(&g_lock);
+    for (int k = 0; k < ngo; k++) go[k].build = cb_build_of(&g_cb, work[go[k].i].ph);
+    plat_mutex_unlock(&g_lock);
+    for (int k = 0; k < ngo; k++) {
+        P2Go *g = &go[k];
+        P2Follow *f = &work[g->i];
+        float fits = g->d.fits, far_off = g->err, v[3], w[3], turn[3];
+        for (int j = 0; g->build >= 0 && j < ngo; j++)
+            if (go[j].build == g->build) fits = go[j].d.fits < fits ? go[j].d.fits : fits, far_off = go[j].err > far_off ? go[j].err : far_off;
+        int snap = far_off > P2_SNAP_M;
+        cb_turn(g->cq, g->tq, turn);
+        if (g->rest && !f->resting && !snap && (g->err > 0.02f || cb_len(turn) > 0.03f)) {   // the owner's lies still: this one goes there too
+            if (!f->rest_since) f->rest_since = wall;
+            if (wall - f->rest_since > 1.5) snap = 1;   // something is in its way here
+        } else f->rest_since = 0;
+        int there = g->rest && !f->rest_since;
+        if (snap) {
+            float r9[9];
+            quat_to_rot9(g->tq, r9);
+            actor_set_transform(c, f->a, g->tp, r9);
+            memcpy(v, g->d.v, 12), memcpy(w, g->d.w, 12);   // it keeps the owner's motion, none of its own from before
+            f->snaps++, f->rest_since = 0;
+            if (g->rest) there = 1;
+            rt_log("coop: p2: placement %016llx snapped (%.2f m off)", (unsigned long long)f->ph, g->err);
+        } else cb_drive_out(&g->d, fits, v, w);
+        if (there && wall >= f->pull_until) memset(v, 0, 12), memset(w, 0, 12);
         p2_drive(c, f->rb, v, w);
         plat_mutex_lock(&g_lock);
-        p2_pose_cache_put_locked(f->ph, cp, cq, v, wall);
+        p2_pose_cache_put_locked(f->ph, snap ? g->tp : g->cp, snap ? g->tq : g->cq, v, wall);
         plat_mutex_unlock(&g_lock);
         if (wall >= f->log_at && !f->resting) {
             f->log_at = wall + 0.5;
-            rt_log("coop: p2: placement %016llx err %.3f m (max %.3f) v %.2f %.2f %.2f |w| %.2f dt %.4f lag %.3f s, %d frames %d snaps",
-                   (unsigned long long)f->ph, err, f->err_max, v[0], v[1], v[2], sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]), dt,
-                   wall - off - tt, f->frames, f->snaps);
+            rt_log("coop: p2: placement %016llx err %.3f m (max %.3f) v %.2f %.2f %.2f |w| %.2f dt %.4f lag %.3f s, %d frames %d snaps, build %d",
+                   (unsigned long long)f->ph, g->err, f->err_max, v[0], v[1], v[2], cb_len(w), dt, wall - g->shown, f->frames, f->snaps, g->build);
             f->err_max = 0;
         }
-        if (rest && !f->resting) {   // stays a copy at rest: watched for pushes here, followed again when the owner moves it
+        if (there && !f->resting) {   // stays a copy at rest: watched for pushes here, followed again when the owner moves it
             f->resting = 1;
             rt_log("coop: p2: placement %016llx at rest (%d frames, %d snaps); a push here goes to its owner", (unsigned long long)f->ph,
                    f->frames, f->snaps);
             if (f->mode_set) p2_set_mode(c, f, 0);
         }
-        if (!rest) f->resting = 0;
-        if (!rest && wall - f->last_rx > P2_LOST_S) {
+        if (!g->rest) f->resting = 0;
+        if (!g->rest && wall - f->last_rx > P2_LOST_S) {
             rt_log("coop: p2: follow placement %016llx ends: lines stopped (%d frames, %d snaps)", (unsigned long long)f->ph, f->frames, f->snaps);
             if (f->mode_set) p2_set_mode(c, f, 0);
-            done[i] = 1;
+            done[g->i] = 1;
         }
     }
     plat_mutex_lock(&g_lock);   // write back what the drive learned (the ring stays the network's); drop the finished
@@ -1013,7 +1008,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
                     g_p2f[j].resting = work[i].resting;
                 }
                 g_p2f[j].bump_at = work[i].bump_at, g_p2f[j].pull_until = work[i].pull_until;
-                g_p2f[j].err_max = work[i].err_max, g_p2f[j].miss_since = work[i].miss_since;
+                g_p2f[j].err_max = work[i].err_max, g_p2f[j].rest_since = work[i].rest_since, g_p2f[j].miss_since = work[i].miss_since;
                 g_p2f[j].orig_saved = work[i].orig_saved, g_p2f[j].orig_rec = work[i].orig_rec;
                 memcpy(g_p2f[j].orig_p, work[i].orig_p, 12), memcpy(g_p2f[j].orig_r, work[i].orig_r, 36);
             }
