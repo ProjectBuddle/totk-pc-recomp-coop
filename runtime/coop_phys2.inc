@@ -777,7 +777,17 @@ static void p2_walk(double wall) {   // at most once per 2 s: the pools around t
     each_actor(p2_seed_cb, NULL);
     g_np2_want = 0;
 }
-static void p2_want(uint64_t ph) { for (int i = 0; i < g_np2_want; i++) if (g_p2_want[i] == ph) return; if (g_np2_want < P2_MAX) g_p2_want[g_np2_want++] = ph; }
+static void p2_want(uint64_t ph) {
+    static uint64_t tried[P2_MAX];
+    static int next;
+    for (int i = 0; i < g_np2_want; i++) if (g_p2_want[i] == ph) return;
+    if (g_np2_want == P2_MAX) return;
+    g_p2_want[g_np2_want++] = ph;
+    for (int i = 0; i < P2_MAX; i++) if (tried[i] == ph) return;
+    tried[next] = ph, next = (next + 1) % P2_MAX;
+    // Never looked for before: soon, not in 2 s (what a player picked up was found by then where it had been, metres behind, and jumped)
+    if (g_p2_walk_next > g_p2_walk_last + 0.1) g_p2_walk_next = g_p2_walk_last + 0.1;
+}
 // An actor the last walk found for ph (checked again: it may have gone since). It stays wanted: else the next walk lost it, and it was here
 // and gone by turns, 2 s each.
 static uint64_t p2_found(uint64_t ph) {
@@ -807,6 +817,8 @@ static uint64_t p2_record(uint64_t ph, double wall) {   // the PreActor record o
 // instance. (0x2b046f0, the Ultrahand-side turn-to-actor, made actors the game never activated: state-3 ghosts, s1j-s1o.)
 #define P2_PREACTOR_CREATE 0x70005993d0ull
 static int p2_request_actor(Cpu *c, uint64_t rec) {
+    uint32_t rf = 0;
+    if (rd(rec + 0x98, &rf, 4) && (rf & 0xc0000)) return 0;   // the game is making it already (its own in-flight bits, 0x5993d0)
     static uint8_t opts[0x30] __attribute__((aligned(16)));
     memset(opts, 0, sizeof opts);
     opts[0x0d] = 1, *(uint32_t *)(opts + 0x18) = 1;
@@ -1132,10 +1144,25 @@ static void p2_pushes_tick(Cpu *c, double wall) {   // another game's push on a 
         if (!rb) {
             if (rec) p2_request_actor(c, rec);   // folded back into scenery here: wake it, apply it when it is there (up to 1 s)
             if (wall - q[i].at > 1.0) {
-                char line[96];   // this game cannot move it (not loaded here, or gone): it is whose it is pushed by, not stuck
-                int n = snprintf(line, sizeof line, "y e %llx %d %d\n", (unsigned long long)q[i].ph, DR_UNEQUIPED, my_id());   // (ends the follow, nothing dies)
+                // This game cannot move it (not loaded here, or gone): it is whose it is pushed by, not stuck; and all that is glued to it
+                // with it, or the rest would hang on to its old place.
+                static uint64_t keys[P2_MAX];
+                int nk = 1;
+                keys[0] = q[i].ph;
                 plat_mutex_lock(&g_lock);
-                p2_out(line, n), p2_mine_drop_locked(q[i].ph);
+                int label = cb_build_of(&g_cb, q[i].ph);
+                for (int j = 0; label >= 0 && j < g_cb.n * 2; j++) {
+                    const CbBond *b = &g_cb.b[j / 2];
+                    uint64_t k = j & 1 ? b->kb : b->ka;
+                    int have = !b->on || b->label != label;
+                    for (int m = 0; m < nk && !have; m++) have = keys[m] == k;
+                    if (!have && nk < P2_MAX) keys[nk++] = k;
+                }
+                for (int m = 0; m < nk; m++) {
+                    char line[96];
+                    p2_out(line, snprintf(line, sizeof line, "y e %llx %d %d\n", (unsigned long long)keys[m], DR_UNEQUIPED, my_id()));   // (ends the follow, nothing dies)
+                    p2_mine_drop_locked(keys[m]);
+                }
                 plat_mutex_unlock(&g_lock);
                 rt_log("coop: p2: push on placement %016llx: no actor here: no longer ours, whoever pushes it has it", (unsigned long long)q[i].ph);
                 q[i--] = q[--nq];
@@ -1186,7 +1213,9 @@ static void p2_died(uint64_t actor, int reason) {
     uint64_t ph = p2_key_any(actor);
     if (!ph) return;
     plat_mutex_lock(&g_lock);
-    glue_part_died(ph, p2_following(ph) && !p2_is_mine_locked(ph));   // (the glue is shared without this sync too)
+    int copy = !p2_is_mine_locked(ph) && (p2_following(ph) || p2_dead_find(ph) >= 0);   // another player's thing
+    for (int i = 0; !copy && !p2_is_mine_locked(ph) && i < g_cb.n; i++) copy = g_cb.b[i].on && (g_cb.b[i].ka == ph || g_cb.b[i].kb == ph) && g_cb.b[i].owner != my_id();
+    glue_part_died(ph, copy);   // (the glue is shared without this sync too)
     if (!p2_enabled()) { plat_mutex_unlock(&g_lock); return; }
     if ((p2_following(ph) || p2_is_mine_locked(ph)) && g_np2_died < P2_DIED_Q)
         g_p2_died[g_np2_died].ph = ph, g_p2_died[g_np2_died].reason = reason, g_p2_died[g_np2_died++].id = my_id();

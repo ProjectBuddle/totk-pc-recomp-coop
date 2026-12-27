@@ -200,6 +200,8 @@ static void sp_drop(SpThing *s) {
 static void sp_here(SpThing *s, uint64_t a) {   // the copy asked for has its actor now
     plat_mutex_lock(&g_lock);
     s->a = a;
+    int d = p2_dead_find(s->key);   // one that broke here before and is made again: followed again
+    if (d >= 0) p2_dead_drop(d);
     plat_mutex_unlock(&g_lock);
 }
 static SpThing *sp_by_key(uint64_t key) {

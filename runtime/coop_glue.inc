@@ -89,10 +89,6 @@ static void m34_mul(const float a[12], const float b[12], float out[12]) {   // 
         out[r * 4 + 3] = a[r * 4 + 0] * b[3] + a[r * 4 + 1] * b[7] + a[r * 4 + 2] * b[11] + a[r * 4 + 3];
     }
 }
-static uint64_t glue_body_actor_ptr(uint64_t rb) {   // [[rb+0x110]+0x18] (Fable; checked against the actor's own body below)
-    uint64_t u = 0, a = 0;
-    return rb && rd(rb + 0x110, &u, 8) && plausible(u) && rd(u + 0x18, &a, 8) && plausible(a) ? a : 0;
-}
 static uint64_t glue_body_at(Cpu *c, uint64_t a, int idx) {   // body idx of an actor, 0 none
     uint32_t st = 0, req = 0;
     if (!a || !rd(a + STATE_AT, &st, 4) || st < 1 || st > 4 || !rd(a + REQUEST_AT, &req, 4) || (req & REQ_DELETE)) return 0;   // not one on its way out
@@ -101,9 +97,8 @@ static uint64_t glue_body_at(Cpu *c, uint64_t a, int idx) {   // body idx of an 
     uint64_t rb = rt_call(c, GLUE_BODY_OF, 2, phys, (uint64_t)idx);
     return plausible(rb) ? rb : 0;
 }
-// The actor a rigid body belongs to: the body's own link to it, believed when one of that actor's bodies is this one; else the actor among
-// all here that has it. (Only the main body was looked at once: glue on a wheel's rim or a lift's platform - body 1 or 2 - found "no
-// actor" and was never shared.)
+// The actor a rigid body belongs to: the one among all here that has it. (What [[rb+0x110]+0x18] points to is no actor: seen in play. And
+// only the main body was looked at once: glue on a wheel's rim or a lift's platform - body 1 or 2 - was never shared.)
 typedef struct { uint64_t rb, main, a[1024]; int n; } BodyFind;
 static int body_find_cb(uint64_t a, const char *name, void *ctx) {
     BodyFind *f = ctx;
@@ -113,10 +108,7 @@ static int body_find_cb(uint64_t a, const char *name, void *ctx) {
     return 0;
 }
 static uint64_t glue_body_actor(Cpu *c, uint64_t rb) {
-    uint64_t a = glue_body_actor_ptr(rb);
     if (!plausible(rb)) return 0;
-    if (a && p2_rb(a) == rb) return a;
-    for (int i = 0; a && i <= CB_BODY_MAX; i++) if (glue_body_at(c, a, i) == rb) return a;
     static BodyFind f;
     f.rb = rb, f.main = 0, f.n = 0;
     each_actor(body_find_cb, &f);
@@ -535,7 +527,7 @@ static void glue_gone_tick(Cpu *c, double wall) {
         plat_mutex_unlock(&g_lock);
         CbGone why = cb_joint_gone(h->gone_how, away || copy, died, map_change, wall - h->gone_at);
         if (why == CB_GONE_LATER) continue;
-        h->joint = h->rba = h->rbb = 0, h->gone_at = 0, h->gone_how = 0, h->built = 0, h->apart_since = 0, h->make = (CbTry){.next = wall + 0.5}, changed = 1;
+        h->joint = h->rba = h->rbb = 0, h->gone_at = 0, h->gone_how = 0, h->built = 0, h->apart_since = 0, h->make = (CbTry){.next = wall + 0.5, .tries = copy ? h->make.tries : 0}, changed = 1;
         if (why == CB_GONE_UNLOADED) {
             if (copy) h->make.next = h->look_at = wall + 5;   // (its death plays out first)
             rt_log("coop: glue: bond %016llx + %016llx: its parts %s here: kept, made again when they are back", (unsigned long long)b.ka,
@@ -611,16 +603,19 @@ static void glue_heard_tick(Cpu *c, double wall) {
             if (h->joint) glue_cut(c, h, wall), h->joint_ver = 0, changed = 1;   // glued anew, in another place perhaps (still queued: glue_make_tick, once it is built)
             memset(&h->make, 0, sizeof h->make), h->look_at = 0, h->apart_since = 0, h->said = 0, h->say_at = glue_say_after(wall);
             uint64_t a = glue_actor(b->ka, wall, NULL), bb = glue_actor(b->kb, wall, NULL);
+            static uint64_t keys[CB_BONDS * 2];
+            int nk = 0;
             plat_mutex_lock(&g_lock);
             int by = hold_mover(b->ka, wall);
-            int own = by >= 0 ? by : b->owner, label = g_cb.b[at].label;
+            int own = by >= 0 ? by : b->owner, label = g_cb.b[at].label, theirs = own != my_id();
             hold_keeps_locked(b->ka, own);
-            for (int j = 0; own != my_id() && j < g_cb.n; j++)   // the build's poses come from there now, the last ones on their way from elsewhere do not count
-                if (g_cb.b[j].on && g_cb.b[j].label == label) p2_expect_locked(g_cb.b[j].ka, own, wall), p2_expect_locked(g_cb.b[j].kb, own, wall);
+            for (int j = 0; theirs && j < g_cb.n; j++)   // the build's poses come from there now, the last ones on their way from elsewhere do not count
+                if (g_cb.b[j].on && g_cb.b[j].label == label) keys[nk++] = g_cb.b[j].ka, keys[nk++] = g_cb.b[j].kb;
+            for (int j = 0; j < nk; j++) p2_expect_locked(keys[j], own, wall);
             plat_mutex_unlock(&g_lock);
-            if (by != my_id() && b->owner != my_id()) {   // theirs to simulate now
+            if (theirs) {   // theirs to simulate now: all of it, also what is not joined to it here yet
                 if (a || bb) glue_build_owner(a ? a : bb, bb ? bb : a, 0);
-                glue_give(b->ka), glue_give(b->kb);
+                for (int j = 0; j < nk; j++) glue_give(keys[j]);
             }
         }
         if (ncut) {
@@ -712,8 +707,11 @@ static int glue_make(Cpu *c, int i, uint64_t a, uint64_t b, double wall) {   // 
     }
     // A where its owner has it now, and B there relative to it. Our copies hang a little lower and tilted; a wing 5 m long put on the fan as that
     // lay here ended up 0.24 m off, in the rock under it, and broke.
-    int placed = p2_owner_pose(bond->ka, wall, own_a);
-    if (!placed) memcpy(own_a, wa, sizeof own_a);
+    uint64_t main_a = p2_rb(a);   // (the poses that go over the network are the main body's; the glue may be on another of A's)
+    float w0[12], own0[12], in0[12];
+    int placed = main_a && rd(main_a + 0x98, w0, 48) && isfinite(w0[3] + w0[7] + w0[11]) && p2_owner_pose(bond->ka, wall, own0);
+    if (placed) m34_inv_mul(w0, wa, in0), m34_mul(own0, in0, own_a);
+    else memcpy(own_a, wa, sizeof own_a);
     m34_mul(own_a, bond->t, want);
     float off[3] = {want[3] - wb[3], want[7] - wb[7], want[11] - wb[11]}, m = cb_len(off);
     const float off_a[3] = {own_a[3] - wa[3], own_a[7] - wa[7], own_a[11] - wa[11]};
@@ -739,12 +737,16 @@ static int glue_make(Cpu *c, int i, uint64_t a, uint64_t b, double wall) {   // 
     for (int j = 0; j < n_a; j++) ring |= part_a[j] == b;   // a ring closes: the two hang together already, the joint fits as they lie
     if (!ring) {   // the smaller one goes to the other; never one in this player's hand
         int stay_a = glue_piece_stays(part_a, n_a), stay_b = glue_piece_stays(part_b, n_b);
+        if (stay_a && placed) {   // A stays where it is
+            m34_mul(wa, bond->t, want), placed = 0;
+            const float gap[3] = {want[3] - wb[3], want[7] - wb[7], want[11] - wb[11]};
+            m = cb_len(gap);
+        }
         if (stay_a && stay_b && m > 0.05f) {
             glue_why(h, bond, 4, "neither part can be moved to the other now");
             h->make = (CbTry){.next = wall + 0.25};
             return 0;
         }
-        if (stay_a && placed) m34_mul(wa, bond->t, want), placed = 0;   // A stays where it is
         if (placed && !stay_b) glue_place(c, part_a, n_a, wa, own_a), glue_place(c, part_b, n_b, wb, want);   // each as its owner has it
         else if (!stay_b && (stay_a || n_b <= n_a)) m34_mul(wa, bond->t, want), glue_place(c, part_b, n_b, wb, want);
         else if (!stay_a) {
@@ -784,6 +786,13 @@ static void glue_make_tick(Cpu *c, double wall) {
             changed = 1;
         }
         if (!bond->on || h->joint || h->gone_at || wall < h->look_at) continue;
+        plat_mutex_lock(&g_lock);
+        int dead = g_np2_dead && (p2_dead_find(bond->ka) >= 0 || p2_dead_find(bond->kb) >= 0);
+        plat_mutex_unlock(&g_lock);
+        if (dead) {   // a part broke here: not asked for (it would break again and again), but glued again when the game or its owner brings it back
+            h->look_at = wall + 0.5, glue_why(h, bond, 8, "a part broke here");
+            continue;
+        }
         uint64_t a, b, ra, rb;
         CbPart pa = glue_part(bond->ka, wall, &a, &ra), pb = glue_part(bond->kb, wall, &b, &rb);
         if (pa == CB_PART_AWAY || pb == CB_PART_AWAY) h->look_at = wall + 0.5, glue_why(h, bond, 5, "a part is not loaded here");
@@ -811,6 +820,10 @@ static void glue_say_pose(uint64_t key, double wall) {
 static void glue_again_tick(Cpu *c, double wall) {
     static double room, last;
     static int next;
+    plat_mutex_lock(&g_lock);
+    int fresh = t_session == g_session;   // (else what is said now is not sent: said next time)
+    plat_mutex_unlock(&g_lock);
+    if (!fresh) return;
     int joined = __atomic_exchange_n(&g_hold_joined, 0, __ATOMIC_ACQ_REL), others = 0;
     room += (wall - last) * CB_AGAIN_PER_S, last = wall;
     if (room > CB_AGAIN_PER_S) room = CB_AGAIN_PER_S;
