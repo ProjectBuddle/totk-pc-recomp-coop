@@ -1261,6 +1261,16 @@ static int p2_follow_end(uint64_t ph) {
     }
     return 1;
 }
+// Is ph player id's to end here (cb_may_end)? Under g_lock, the game thread (g_p2o).
+static int p2_may_end_locked(uint64_t ph, int id, double wall) {
+    if (id < 0 || id >= COOP_PLAYERS || solo_key_skip_locked(ph)) return 0;   // TASK-169: local here
+    int cur = -1, mine = p2_is_ours_locked(ph, wall);
+    double silent = 0;
+    for (int j = 0; j < g_np2f; j++) if (g_p2f[j].ph == ph) { cur = g_p2f[j].sender, silent = wall - g_p2f[j].last_rx; break; }
+    for (int k = 0; k < g_np2o && !mine; k++) mine = g_p2o[k].ph == ph;
+    if (!mine) mine = cur != id && p2_is_mine_locked(ph);   // (a copy of theirs is not this game's any more: p2_tick)
+    return cb_may_end(cur, silent, hold_mover(ph, wall), mine, my_id(), id);
+}
 // The death state in the Life component: bits 1..3 of the word at +0x20, 0 = alive. The death request goes on only from 0, which it swaps
 // for 1 (main+0x1b4b92c: ldr w8, [x21 = life + 0x20]; tst w8, #0xe; b.ne; orr #2; ldxr/stxr), and else returns 0 (0x1b4b9bc..0x1b4b7b8).
 #define LIFE_DEATH_STATE_AT 0x20
@@ -1308,7 +1318,16 @@ static void p2_deaths_tick(Cpu *c, double wall) {
     }
     for (int i = 0; i < ne; i++) {   // the owner's thing died there
         uint64_t ph = ends[i].ph;
-        int r = ends[i].reason, had = p2_follow_end(ph), waiting;
+        int r = ends[i].reason, had, waiting;
+        plat_mutex_lock(&g_lock);
+        int may = p2_may_end_locked(ph, ends[i].id, wall);
+        plat_mutex_unlock(&g_lock);
+        if (!may) {
+            static int said;
+            if (said++ < 40) rt_log("coop: p2: placement %016llx died in player %d's game (reason %d): not theirs, it goes on here", (unsigned long long)ph, ends[i].id, r);
+            continue;
+        }
+        had = p2_follow_end(ph);
         plat_mutex_lock(&g_lock);
         int d = p2_dead_find(ph);
         if (d >= 0) g_p2_dead[d].ended = 1;
@@ -1319,7 +1338,8 @@ static void p2_deaths_tick(Cpu *c, double wall) {
         if (p2_mirror_reason(r)) {   // the game's own life cycle there: the same death here (Saito: both loops in step)
             uint64_t a = p2_actor_of(ph, wall, NULL), comps = 0, life = 0;
             uint32_t st = 0;
-            if (a && rd(a + 0x24, &st, 4) && st == 4 && rd(a + 0x228, &comps, 8) && comps && rd(comps + LIFE_COMP_AT, &life, 8) && life) {
+            if (a && solo_actor_why(a, "(physics, a death)")) what = "in a single-player area: left to this game";
+            else if (a && rd(a + 0x24, &st, 4) && st == 4 && rd(a + 0x228, &comps, 8) && comps && rd(comps + LIFE_COMP_AT, &life, 8) && life) {
                 plat_mutex_lock(&g_lock);
                 p2_dead_add(ph, 1, wall);   // the late lines of the old life are dropped until it is made again here
                 plat_mutex_unlock(&g_lock);

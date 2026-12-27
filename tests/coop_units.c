@@ -1146,6 +1146,14 @@ static void build_versions_sane(void) {
     cb_put(&g_game[0].t, &b, 1, NULL), b.on = 1;
     CHECK(cb_put(&g_game[0].t, &b, 2, &e) == CB_STALE && !e->on);
 }
+static void build_who_may_end(void) {   // cb_may_end(cur, silent, mover, mine, me, id)
+    CHECK(cb_may_end(1, 0.01, -1, 0, 0, 1) && cb_may_end(-1, 0, -1, 0, 0, 1) && cb_may_end(1, 0, 1, 0, 0, 1));   // theirs; at rest; in their hand
+    CHECK(!cb_may_end(-1, 0, 0, 1, 0, 1) && !cb_may_end(1, 0.01, 0, 0, 0, 1));   // in this player's hand
+    CHECK(!cb_may_end(-1, 0, 2, 0, 0, 1) && !cb_may_end(1, 9, 2, 0, 0, 1));      // in a third player's
+    CHECK(!cb_may_end(-1, 0, -1, 1, 0, 1) && !cb_may_end(-1, 0, -1, 1, 2, 1));   // this game looks after it, whoever has the lower id
+    CHECK(!cb_may_end(1, 0.01, -1, 1, 0, 1) && cb_may_end(1, 0.01, -1, 1, 2, 1));   // both move it: the lower id's
+    CHECK(!cb_may_end(2, 0.01, -1, 0, 0, 1) && cb_may_end(2, 5, -1, 0, 0, 1));   // another moves it now; moved long ago
+}
 static void build_pose_sender(void) {
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 1 1 2.5 -0.1 4.2 0.0 1.5 0.0 12.1000") == 1);
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 4\n") == 4 && cb_pose_from("y e a001 7 3") == 3);
@@ -1286,7 +1294,7 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"gear_placed_is_everyones", gear_placed_is_everyones}, {"gear_not_a_world_thing", gear_not_a_world_thing},
     {"gear_swapped_pieces_go", gear_swapped_pieces_go},
     {"idle_full_menu", idle_full_menu}, {"idle_input_restarts", idle_input_restarts}, {"idle_menu_button", idle_menu_button},
-    {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
+    {"build_who_may_end", build_who_may_end}, {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
 };
 
 int main(int argc, char **argv) {

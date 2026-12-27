@@ -210,6 +210,14 @@ static inline int cb_follow(int cur, double silent, int cur_held, int id, int he
     if (!cur_held != !held) return held != 0;
     return id < cur;
 }
+// Player id says their game's own of a thing died or is given up ("y e"): is it theirs to end here? cur, silent, mover: as above; mine:
+// this game (player me) looks after it, or did last. What this game holds or moves is not killed by another's word, late or false. A
+// thing nobody moves any more (at rest, no longer followed) is ended by whoever still looks after it.
+static inline int cb_may_end(int cur, double silent, int mover, int mine, int me, int id) {
+    if (mover >= 0) return mover == id;
+    if (mine) return cur == id && id < me;   // both move it: the lower id's it is
+    return cur < 0 || cur == id || silent > 0.25;
+}
 
 // ---- one clock for all. off: add to the local clock.
 // The first game of a session starts it; every other takes it over from one that has it, and keeps it when that one leaves. The lowest
