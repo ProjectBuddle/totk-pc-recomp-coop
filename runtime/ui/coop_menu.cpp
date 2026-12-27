@@ -3,6 +3,7 @@
 // modifications tab, the name tags over the other players, what characters say to them, the video one of them watches and
 // the black of a respawn.
 #include <float.h>
+#include <chrono>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -188,6 +189,7 @@ enum { BEAM_TESTS = 6, BEAM_SEGS = 28 };
 typedef struct { float from[3], to[3], shown, vis[BEAM_TESTS]; int live; } Beam;
 static Beam beams[COOP_PLAYERS];
 static int nbeams;   // the ones drawn this frame
+static float beam_dt;   // s since the last frame (coop_menu_overlay_begin runs before ImGui is set up: no ImGui clock there)
 
 static void beam_point(const Beam *b, float t, float out[3]) {   // a shallow arch, highest in the middle
     float d[3] = {b->to[0] - b->from[0], b->to[1] - b->from[1], b->to[2] - b->from[2]};
@@ -205,7 +207,9 @@ static float beam_seen(const Beam *b, float t) {
 }
 static void beams_begin(void) {
     int on = cfg_bool("TOTK_COOP_ULTRAHAND_BEAM");
-    float dt = ImGui::GetIO().DeltaTime;
+    static std::chrono::steady_clock::time_point last;
+    auto now = std::chrono::steady_clock::now();
+    beam_dt = ImClamp(std::chrono::duration<float>(now - last).count(), 0.0f, 0.1f), last = now;
     nbeams = 0;
     for (int id = 0; id < COOP_PLAYERS; id++) {
         Beam *b = &beams[id];
@@ -225,7 +229,7 @@ static void beams_begin(void) {
                 memcpy(b->from, hand, sizeof hand), memcpy(b->to, at, sizeof at);
             }
         }
-        b->shown = ImClamp(b->shown + (b->live ? dt : -dt) / 0.12f, 0.0f, 1.0f);
+        b->shown = ImClamp(b->shown + (b->live ? beam_dt : -beam_dt) / 0.12f, 0.0f, 1.0f);
         if (b->shown > 0) nbeams++;
     }
 }
@@ -236,7 +240,7 @@ static int beams_points(float (*pts)[3]) {
     return n;
 }
 static void beams_tested(const float *vis) {   // softly: a leaf in front does not make it flicker. -1, not known this frame: as before
-    float k = ImMin(1.0f, ImGui::GetIO().DeltaTime / 0.08f);
+    float k = ImMin(1.0f, beam_dt / 0.08f);
     int n = 0;
     for (int id = 0; id < COOP_PLAYERS; id++)
         for (int i = 0; beams[id].shown > 0 && i < BEAM_TESTS; i++, n++)
