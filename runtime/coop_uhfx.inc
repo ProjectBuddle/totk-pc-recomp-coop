@@ -1,6 +1,6 @@
 // ---- How another player's Ultrahand looks here: what they see themselves, painted by this game's own effects. Included by coop.c after
 // coop_glue.inc. Who holds what comes from coop_hold.inc ("g h" lines), the object's pose from the physics sync, the hand from the
-// player's figure (coop_peer.inc); nothing more goes over the network.
+// player's figure (coop_peer.inc); only the glue strings need lines of their own ("g s").
 //
 //  - The strand from the hand to the gripped point, its light, the ring at the grab and the dust: the game's effects of the actor
 //    SpecialPower (its pack holds effect and sound lists only, no behaviour). main+0x916860 works the player's own, on the one such
@@ -17,6 +17,7 @@
 //    reduced painting (type 4, main+0xb7e6a8) leaves out together with 1 and 4. Shape 3 is the green outline with its stripes (what
 //    paints what: seen 2026-12-28 in two connected games, leaving out one at a time). While this game's player uses a power themselves
 //    the game's settings stand as they are: that is their own view.
+//  - The glue strings and the green footprint on the ground: the bond manager's own, further down.
 #define UHFX_SET_TYPE 0x7000585a30ull       // (settings, type, pass, frame): 0 fades out, else on
 #define UHFX_FIND_MODEL 0x7000b7e7dcull     // (the frame's system models, &name): index or -1
 #define UHFX_MASK 0x7000a652a8ull           // (receiver): the mask of its actor's render component anew
@@ -346,6 +347,34 @@ static void uhs_tick(Cpu *c, int fx, double wall) {
     }
 }
 
+// ---- the green footprint of what they hold, painted straight down and to the sides (the game's own way to show where it is)
+// The game paints one object's: the player's Ultrahand names the object and the player to the bond manager every frame
+// (main+0x2415be8), whose job works out the frame and the object's parts and turns the painting on for that frame (main+0x191706c). So the
+// nearest of the others' holds is named here while this game's player holds nothing themselves.
+#define UHFX_FOOTPRINT 0x70019163bcull       // (bond manager, link to the object, player)
+static void uhfx_footprint(Cpu *c, const uint64_t a[COOP_PLAYERS], const float me[3]) {
+    uint64_t held = 0, by = 0, m = 0;
+    float best = 0, at[3];
+    int own;
+    plat_mutex_lock(&g_lock);
+    own = cb_by_hand(g_holds[my_id()].kind);
+    plat_mutex_unlock(&g_lock);
+    if (own || !rd64(UHS_MANAGER, &m) || !m) return;
+    for (int k = 0; k < PEER_N; k++) {
+        int id = peer_id(k);
+        if (id < 0 || id >= COOP_PLAYERS || !a[id] || !g_pa[k].actor || !actor_ref_valid(&g_pa[k].ref) || !rd(a[id] + 0x2b4, at, 12)) continue;
+        float d[3] = {at[0] - me[0], at[1] - me[1], at[2] - me[2]}, away = cb_len(d);
+        if (!isfinite(away) || (held && away >= best)) continue;
+        held = a[id], by = g_pa[k].actor, best = away;
+    }
+    if (!held) return;
+    static struct { _Alignas(8) uint8_t b[0x18]; } link;
+    memset(&link, 0, sizeof link), memset(link.b + 0x10, 0xff, 4), link.b[0x14] = 1;   // empty, may be set
+    rt_call(c, UHS_LINK, 3, (uint64_t)(uintptr_t)link.b, held, (uint64_t)0);
+    rt_call(c, UHFX_FOOTPRINT, 3, m, (uint64_t)(uintptr_t)link.b, by);
+    rt_call(c, UHS_UNLINK, 1, (uint64_t)(uintptr_t)link.b);
+}
+
 // The game thread, every frame (coop_tick, after glue_tick, under the session gate).
 static void uhfx_tick(Cpu *c) {
     static double last;
@@ -368,6 +397,7 @@ static void uhfx_tick(Cpu *c) {
         any |= a[id] != 0;
     }
     if (any) __atomic_store_n(&g_uhfx_paint, 1, __ATOMIC_RELEASE);
+    if (any) uhfx_footprint(c, a, me);
     for (int id = 0; id < COOP_PLAYERS; id++) {
         Uhfx *u = &g_uhfx[id];
         float hand[3], grip[3];
