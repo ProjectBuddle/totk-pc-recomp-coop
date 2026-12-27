@@ -278,6 +278,12 @@ static int p2_recalled(uint64_t a) {   // the game's Recall is moving it: [rb+0x
     uint64_t rb = p2_rb(a), fl = 0;
     return rb && rd(rb + 0x68, &fl, 8) && (fl >> 38 & 1);
 }
+// Is it recalled by a living player? A Recall outlives its player: Link's Recall control, which counts its time and takes the message that
+// ends it, stands still from his death to the reload (a thing recalled then hung until the reload, for all of the Game Over screen; RECALL_MSG_END sent to
+// him changed nothing). In his own world it stays so until the reload; for the others he has let go of it, and it comes to rest and is theirs.
+static int p2_recall_held(uint64_t a) {
+    return __atomic_load_n(&g_death_state, __ATOMIC_ACQUIRE) == DEATH_IDLE && p2_recalled(a);
+}
 static int p2_following(uint64_t ph);
 // Claiming anything placed that moves here (settling, traps) is off (Saito: leave what the game moves by itself alone). TODO
 // (impulse hooks 0x312718 / 0x29ae114 / 0x44be18): a hit, bomb or arrow on a thing nobody owns yet makes this game its owner.
@@ -335,11 +341,11 @@ static int p2_held_cb(uint64_t a, const char *name, void *ctx) {
     // PROP-011: a part of a build this game's player holds is held too (with the glue in every game the build moves as one; the whole
     // build is this game's, not only the grabbed part - the others' parts followed their old owner and tore the build)
     // fix/coop-build-owner: and a build this game's player steers (its steering stick switched it on here): the driver's game owns it
-    if (held_by_ultrahand(a) || held_by_autobuild(a) || p2_recalled(a) || build_held(actor_build(a)) || dev2_driven_here(actor_build(a))) {
+    if (held_by_ultrahand(a) || held_by_autobuild(a) || p2_recall_held(a) || build_held(actor_build(a)) || dev2_driven_here(actor_build(a))) {
         if (gear_not_loose(a)) return 0;   // a shared item: its own lines ("i") carry it, held or not
         if (solo_actor_why(a, "(physics, held)")) { solo_key_mark(ph); return 0; }   // TASK-169: local here: not this game's to send
         h->a[h->n++] = a;
-        int kind = held_by_ultrahand(a) ? CB_ULTRAHAND : held_by_autobuild(a) ? CB_AUTOBUILD : p2_recalled(a) ? CB_RECALL : dev2_driven_here(actor_build(a)) ? CB_STEER : CB_NONE;
+        int kind = held_by_ultrahand(a) ? CB_ULTRAHAND : held_by_autobuild(a) ? CB_AUTOBUILD : p2_recall_held(a) ? CB_RECALL : dev2_driven_here(actor_build(a)) ? CB_STEER : CB_NONE;
         if (kind == CB_STEER && !dev2_steers_with(a)) kind = CB_NONE;   // the stick itself, not every part of what it drives
         // held_by_ultrahand is true for the gripped part alone: its bit is set only by main+0x1c0b83c, on the receiver that got the
         // grab message (main+0x1c0bf20 type ..03, or ..12 through main+0xa10bc8); the rest of the build is held through build_held

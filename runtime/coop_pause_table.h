@@ -71,6 +71,10 @@ static const PtCell kPtCells[] = {
     {PT_WORLD, "Custom_TimerMgr___AutoBuilderPause"}, {PT_WORLD, "Custom_Chemical___AutoBuilderPause"},
     {PT_WORLD, "Custom_PerceptionCalc___AutoBuilderPause"}, {PT_WORLD, "Custom_AttentionSystem___AutoBuilderPause"},
     {PT_WORLD, "Custom_AutoPlacementMgr___AutoBuilderPause"}, {PT_WORLD, "Custom_GameBalance___AutoBuilderPause"},
+
+    // ---- Not here, on purpose: GameOverPause. It is part of loading, not of dying: the Game Over screen itself is an event with the world
+    // running behind it, and the pause is asked for only once Retry is pressed, until the map change is done (1.6 s, behind the fade).
+    // coop.c's coop_retry_pause and death_hold_tick count on it. The pauses of loading and of films stay for the same reason.
 };
 enum { PT_CELLS = sizeof kPtCells / sizeof *kPtCells };
 
