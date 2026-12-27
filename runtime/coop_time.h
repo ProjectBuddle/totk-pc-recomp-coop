@@ -7,7 +7,7 @@
 //   - alone in a session the game keeps its own slow motion;
 //   - with others there, the world is slowed only by an event's slow motion, and only while every connected player is in that scene;
 //   - Link keeps the short stops of a hit (0.1 for a few frames). Being slow in a world that is not would only get him hit, so no other
-//     cause slows him.
+//     cause slows him; behind a bow in mid-air his body alone falls as slowly as it would have (ct_falls_slowly).
 #pragma once
 #include <math.h>
 #include <stdint.h>
@@ -60,3 +60,7 @@ static inline float ct_ease(float cur, float target, float raw) {
     cur += d > 0.01f ? d : 0.01f;
     return cur < target ? cur : target;
 }
+
+// In this state of Link's own slow motion (its cause, CT_CAUSES none) his fall was slow only because the whole world was: rate is what the world
+// would have had. A dodge and a flurry rush are not among them: the game makes his body up for the slow step there.
+static inline int ct_falls_slowly(int state, float rate) { return (state == CT_BOW || state == CT_SCOPE) && rate > 0 && rate < 1; }

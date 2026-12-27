@@ -113,6 +113,13 @@ site coop    main 2791910 94000174 944d3778   # bl 0x2791ee0 = SelectorPouchPlay
 site coop    main 3d4484 d63f0100 94dc2c23   # blr x8 (the create job 0x3d4210's virtual +0x58 = 0x62e910: an actor made, x2+0x70 its creator) -> page+0x510 (coop_hooks.c host_actor_created: TASK-088, things made during play paired or copied)
 # One player's slow motion never slows the world for the others (runtime/coop_time.c)
 site coop    main 3e685c 9400005d 94dbe401   # bl 0x3e69d0 (the slow motion's targets, once a frame in the time step 0x3e67f0) -> page+0x860 (coop_hooks.c host_step_rates)
+# Link's own slow motion goes by the rate the world would have had: his state, his slow fall, his next action
+site coop    main 32c37c 1e210800 94decd3d   # fmul s0, s0, s1 (the world's rate in Link's slow motion state 0x32c33c, to see whether it changed) -> page+0x870 (coop_hooks.c host_slow_rate: as if nobody else were here)
+site coop    main 32c3c4 1e210800 94decd33   # fmul s0, s0, s1 (the same function: his slow motion goes on while the rate is below 1) -> page+0x890 (coop_hooks.c host_link_slow: that rate, and his slow fall)
+site coop    main 4b37f8 1e210800 94d8b01e   # fmul s0, s0, s1 (the choice of Link's next action 0x4b3274: action 63 only at normal speed) -> page+0x870
+site coop    main cdc9a8 d0016fe8 14b80bb6   # adrp x8, 0x3ada000 (the whole leaf function "is the world slow"; its callers are Link's AI nodes) -> b page+0x880 (coop_hooks.c host_is_slow)
+site coop    main e2e778 1e210800 94b2c43e   # fmul s0, s0, s1 (how far under a falling Link the ground is looked for: 3.5 m times the rate) -> page+0x870
+site coop    main f240a4 1e210800 94aeedf3   # fmul s0, s0, s1 (Link's input node 0xf23d70: his target in a flurry rush) -> page+0x870
 
 # The drop spawner hook (runtime/coop_drops.c, TASK-150: moved out of the qol set, which the public add-on does not carry):
 # the host calls the spawner itself, then shares the ores a deposit or boulder dropped (TASK-137); Saito QoL, when built in,

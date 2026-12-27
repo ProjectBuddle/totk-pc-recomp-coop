@@ -21,6 +21,8 @@
 #include "host.h"
 #include "platform/platform.h"
 
+static float g_would = 1;      // atomic: the world's rate as it would be without the others (Link's own state goes by it)
+static int32_t g_act;          // atomic: with others here and the switch on, the world's rate is not that one
 static int32_t g_others, g_shared;   // atomics: the other players here; all of them are in this player's scene (coop.c, once a frame)
 
 void coop_time_people(int others, int shared) {
@@ -108,6 +110,46 @@ void coop_time_targets(uint64_t t, const CtCause *on, int n) {
         f32_to(t + 0xb4 + 8 * CT_LINK, ct_target(on, n, CT_LINK, others, shared, NULL));
         f32_to(t + 0xb4 + 8 * CT_DEATH, ct_target(on, n, CT_DEATH, others, shared, NULL));
     }
+    // What the world's rate would be without that: where the two are the same it starts from the real one
+    float t_cur = f32_of(t + 0xb0), cur = act ? __atomic_load_n(&g_would, __ATOMIC_RELAXED) : t_cur;
+    __atomic_store_n(&g_would, ct_ease(cur, game, f32_of(t + 0x10)), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_act, act, __ATOMIC_RELEASE);
     log_rate(world < 1 ? world : f32_of(t + 0xb0) * f32_of(t + 0x130), act ? cause : game_cause, others);
     log_kept(game < world, game, game_cause, others);
+}
+
+// "The world's rate" for the code that means Link's own slow motion by it. Without the others here: the real one.
+// Every function that reads T+0xb0 and T+0x130 together (31 in 1.4.3), and what it asks:
+//   Link's own state, given this rate (coop_hooks.c): 0x32c33c, his slow motion (two of its three reads; the third, at 0x32c554, makes his
+//     body up for a slow physics step, which there is not: the real rate); 0x4b3274, his next action; 0xcdc9a8, "is the world slow", asked by
+//     his AI nodes only; 0xe2e198, how far down he looks for the ground while he falls; 0xf23d70, his target in a flurry rush.
+//   the step itself, left alone: 0x3e55e0, 0x3e67f0; 0x2f1554, 0x2f1d30, 0x2f9910, 0x716ec8, 0xae2f60, which set a thread's step again after
+//     another slot's; 0x1ccc08c, a component's own step.
+//   an amount for each second of the world, left alone: 0x318a80, 0x781344, 0x89f290 (stamina and battery filling up again); 0xbaff64, 0xd30a78,
+//     0xd8d738, 0x1bd0fdc, 0x1bd10f0, 0x1bd1154, 0x1bd1200, 0x1fa4ca8, 0x1fa4e44, 0x1fa4ed4, 0x1fa4fec, 0x1fa5178 (what an action costs).
+//   the picture, left alone: 0x6c7868, a byte "the rate is not 1".
+//   not the time object (another object with the same offsets): 0x2a6ed0, 0x1c03ce4.
+float coop_time_rate(void) {
+    uint64_t t = 0;
+    memcpy(&t, (const void *)(uintptr_t)0x7003ada848ull, 8);
+    if (!t) return 1;
+    return (__atomic_load_n(&g_act, __ATOMIC_ACQUIRE) ? __atomic_load_n(&g_would, __ATOMIC_RELAXED) : f32_of(t + 0xb0)) * f32_of(t + 0x130);
+}
+
+// Link's slow fall behind a bow (or the scope) in mid-air. The game has it only because the whole physics step is slow then. Here his body
+// alone gets it, through the game's own factor on a body: motion object + 0x20 -> +0x2ec, the word main+0x298fc6c writes (the slow motion state
+// calls that itself, main+0x32c540..0x32c57c, by this same way to Link's body). The last of the body's controllers (main+0x614084) takes the
+// factor for one step: his velocity and his fall limit times it. It keeps the factor in +0x2f0, by which the next step gets the full velocity back,
+// so he falls as he would in the slow world (2.2 m/s where he fell 44, seen in play) and at his own speed again as soon as this stops.
+// Nothing has to be put back. Called where Link's state 0x32c33c asks whether his slow motion goes on. s: that state's component: +0x18 Link,
+// +0x1324 the cause he is in.
+static uint64_t at(uint64_t a, uint64_t off) {
+    uint64_t v = 0;
+    if (a) memcpy(&v, (const void *)(uintptr_t)(a + off), 8);
+    return v;
+}
+void coop_time_link(uint64_t s, float rate) {
+    if (!__atomic_load_n(&g_act, __ATOMIC_ACQUIRE) || !ct_falls_slowly((int)u32_of(s + 0x1324), rate)) return;
+    uint64_t body = at(at(at(at(at(at(at(s, 0x18), 0x228), 0x50), 0x20), 0x10), 0x8), 0x20);
+    if (body) f32_to(body + 0x2ec, rate);
 }

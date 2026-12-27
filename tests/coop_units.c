@@ -1348,6 +1348,8 @@ static void time_join_and_leave(void) {
     }
     CHECK(back > 30 && back < 40);
     CHECK(world == 1 && would == 1);
+    for (int k = 0; k <= CT_CAUSES; k++) CHECK(ct_falls_slowly(k, .05f) == (k == CT_BOW || k == CT_SCOPE));
+    CHECK(!ct_falls_slowly(CT_BOW, 1) && !ct_falls_slowly(CT_BOW, 0) && !ct_falls_slowly(CT_BOW, NAN));
     world = ct_ease(.5f, NAN, 1);   // no target: nothing to do
     CHECK(world == .5f);
     CHECK(ct_ease(.001f, 1, .5f) > .0109f);   // at least 0.01 a frame, at any frame rate

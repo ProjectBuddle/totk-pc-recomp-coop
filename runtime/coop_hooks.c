@@ -49,6 +49,9 @@
 #define HOST_MAPDOTS_FRAME (RT_PATCH_PAGE + 0x630)   // main+0x731244 `ldr x9, [x0, #0x1010]` in the marker update 0x731220: the dots placed (TASK-114)
 #define HOST_STEP_RATES (RT_PATCH_PAGE + 0x860)   // main+0x3e685c `bl 0x3e69d0` in the frame's time step 0x3e67f0: the slow motion's targets
 #define GUEST_STEP_RATES 0x70003e69d0ull
+#define HOST_SLOW_RATE (RT_PATCH_PAGE + 0x870)   // `fmul s0, s0, s1` = the world's rate, where the game asks for Link's own slow motion by it (4 sites)
+#define HOST_IS_SLOW (RT_PATCH_PAGE + 0x880)     // main+0xcdc9a8, the whole leaf function "is the world slow"
+#define HOST_LINK_SLOW (RT_PATCH_PAGE + 0x890)   // main+0x32c3c4, the same `fmul` in Link's slow motion state 0x32c33c: his slow fall
 #define HOST_SET_TIME (RT_PATCH_PAGE + 0x640)   // main+0x21cd7a0 `b 0xb6bff8` (setTime from an event's EventTrigger_SetTime): a rest (TASK-117)
 #define GUEST_SET_TIME 0x7000b6bff8ull
 #define HOST_CLOCK_UPDATE (RT_PATCH_PAGE + 0x650)   // main+0x68ac90 `bl 0x68c098` in the WorldMgr update 0x68a970: the clock update (TASK-117)
@@ -1033,7 +1036,26 @@ static void host_step_rates(Cpu *c) {
     coop_time_targets(t, on, n);
 }
 
+// The world's rate where the game asks for Link's own slow motion by it (coop_time.c lists them): what it would be if nobody else were here.
+float coop_time_rate(void);
+void coop_time_link(uint64_t state, float rate);
+static void set_s0(Cpu *c, float v) {   // as a write of s0: the rest of v0 zeroed
+    uint32_t w;
+    memcpy(&w, &v, 4);
+    c->v[0] = (__uint128_t)w;
+}
+static void host_slow_rate(Cpu *c) { set_s0(c, coop_time_rate()); }
+static void host_is_slow(Cpu *c) { c->x[0] = coop_time_rate() < 1; }
+static void host_link_slow(Cpu *c) {
+    float r = coop_time_rate();
+    coop_time_link(c->x[19], r);
+    set_s0(c, r);
+}
+
 __attribute__((constructor)) static void coop_hooks_register(void) {
+    rt_register_host(HOST_SLOW_RATE, host_slow_rate);
+    rt_register_host(HOST_IS_SLOW, host_is_slow);
+    rt_register_host(HOST_LINK_SLOW, host_link_slow);
     rt_register_host(HOST_STEP_RATES, host_step_rates);
     rt_register_host(HOST_GAME_OVER, host_game_over);
     rt_register_host(HOST_AI_STEP, host_ai_step);
