@@ -823,10 +823,6 @@ static void glue_say_pose(uint64_t key, double wall) {
 static void glue_again_tick(Cpu *c, double wall) {
     static double room, last;
     static int next;
-    plat_mutex_lock(&g_lock);
-    int fresh = t_session == g_session;   // (else what is said now is not sent: said next time)
-    plat_mutex_unlock(&g_lock);
-    if (!fresh) return;
     int joined = __atomic_exchange_n(&g_hold_joined, 0, __ATOMIC_ACQ_REL), others = 0;
     room += (wall - last) * CB_AGAIN_PER_S, last = wall;
     if (room > CB_AGAIN_PER_S) room = CB_AGAIN_PER_S;
@@ -879,7 +875,6 @@ static void glue_again_tick(Cpu *c, double wall) {
 static void glue_tick(Cpu *c) {
     if (!g_role || !glue_on()) return;
     double wall = p2_wall();
-    hold_new_id();
     if (!p2_enabled()) hold_mine(c, CB_NONE, 0, 0, wall);   // no holds without the physics sync, but who is here and the clock
     glue_made_tick(c, wall);
     glue_gone_tick(c, wall);

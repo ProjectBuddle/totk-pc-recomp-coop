@@ -36,9 +36,10 @@ static uint64_t glue_actor(uint64_t key, double wall, uint64_t *rec);
 static int solo_key_skip_locked(uint64_t k);
 static void p2_senders_gone_locked(uint32_t set);   // coop_phys2.inc
 static size_t g_np2_out;
-static int g_np2_ends;
+static int g_np2_ends, g_nglue_in;
 static unsigned g_session;
-static int g_hold_was_id = -1;            // the id this game had in the session before: the bonds it looked after are still marked with it (g_lock)
+static PlatMutex g_session_gate = PLAT_MUTEX_INIT;   // held while p2_tick and glue_tick run and while a session changes: this game's id never changes in
+                                          // the middle of a tick. Taken before g_lock; nothing in a tick waits for a network thread
 static struct { int to; double t0; } g_hold_asked = {-1, 0};   // our last question for the shared time (g_lock)
 
 static int hold_seen(int id, double wall) { return g_hold_seen[id] > 0 && wall - g_hold_seen[id] < 15; }   // under g_lock
@@ -93,28 +94,20 @@ static void hold_keeps_locked(uint64_t key, int id) {
 // A session begins (id: this game's player in it) or ended (id -1): nothing is known of the others' holds, clocks and ids any more, and
 // nothing that waited for the old session is sent into the new one. The bonds stay: said again to whoever is there. A guest's network thread.
 static void hold_reset(int id) {
+    plat_mutex_lock(&g_session_gate);
     plat_mutex_lock(&g_lock);
     g_hold_left |= ~(1u << my_id());   // what they moved falls and rests here (p2_players_left)
     memset(g_holds, 0, sizeof g_holds), memset(g_hold_seen, 0, sizeof g_hold_seen), memset(g_hold_build, 0, sizeof g_hold_build);
     memset(&g_hold_clock, 0, sizeof g_hold_clock), g_hold_asked.to = -1, p2_senders_gone_locked(~0u);
     __atomic_store_n(&g_uh_waits, 0, __ATOMIC_RELEASE);
-    g_np2_out = 0, g_np2_ends = 0, g_session++;   // (a death said under the ids of the session before is nobody's word now)
+    g_np2_out = 0, g_np2_ends = 0, g_nglue_in = 0, g_session++;   // (what was said under the ids of the session before is nobody's word now)
     if (id >= 0) {
-        if (g_hold_was_id < 0) g_hold_was_id = g_my_id;   // ours stay ours under the new id (hold_new_id)
+        cb_new_id(&g_cb, g_my_id, id);   // ours stay ours under the new id
         g_my_id = id, g_have_id = 1, g_hold_ask = g_hold_say = 1;
         __atomic_store_n(&g_hold_joined, 1, __ATOMIC_RELEASE);
     } else g_have_id = 0;
     plat_mutex_unlock(&g_lock);
-}
-
-static void hold_new_id_locked(void) {   // the game thread, before it looks at the bonds
-    cb_new_id(&g_cb, g_hold_was_id, g_my_id);
-    g_hold_was_id = -1;
-}
-static void hold_new_id(void) {
-    plat_mutex_lock(&g_lock);
-    hold_new_id_locked();
-    plat_mutex_unlock(&g_lock);
+    plat_mutex_unlock(&g_session_gate);
 }
 
 // "g h" and "g c" lines (network threads), and "g l <id>" from the relay: that player left.

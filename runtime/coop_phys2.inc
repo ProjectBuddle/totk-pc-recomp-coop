@@ -1292,7 +1292,6 @@ static void p2_not_ours_locked(uint64_t ph) {
 // moves here now, and the parts of the builds this game looks after (their bonds say so to the others). Under g_lock, the game thread.
 static void p2_new_session_locked(void) {
     int n = 0;
-    hold_new_id_locked();   // (the bonds' owners by this session's ids)
     for (int i = 0; i < g_np2_mine; i++) {
         uint64_t ph = g_p2_mine[i];
         int keep = 0;
@@ -1313,7 +1312,6 @@ static void p2_deaths_tick(Cpu *c, double wall) {
     P2Died died[P2_DIED_Q], ends[P2_DIED_Q];
     plat_mutex_lock(&g_lock);
     int nd = g_np2_died, ne = g_np2_ends;
-    unsigned session = g_session;
     memcpy(died, g_p2_died, sizeof died[0] * (size_t)nd), memcpy(ends, g_p2_ends, sizeof ends[0] * (size_t)ne);
     g_np2_died = g_np2_ends = 0;
     for (int i = 0; i < g_np2_dead; i++) {   // done waiting: its owner ended it (or went quiet) and the game made it again here
@@ -1356,7 +1354,6 @@ static void p2_deaths_tick(Cpu *c, double wall) {
         int r = ends[i].reason, had, waiting;
         uint64_t twin = glue_actor(ph, wall, NULL), build = twin ? actor_build(twin) : 0;
         plat_mutex_lock(&g_lock);
-        if (session != g_session) { plat_mutex_unlock(&g_lock); break; }   // a new session meanwhile: its holds and ids are not those of these lines
         int may = p2_may_end_locked(ph, build, ends[i].id, wall);
         if (may) p2_not_ours_locked(ph);
         plat_mutex_unlock(&g_lock);

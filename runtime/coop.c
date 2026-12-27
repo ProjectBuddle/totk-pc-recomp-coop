@@ -7608,8 +7608,10 @@ static void coop_tick_body(Cpu *c) {
     if (objects_on && !dev2_on()) devices_send_tick(t), devices_follow_tick(c);   // the old V lines (without v2 / TOTK_COOP_DEVICES2=0)
     if (objects_on) eshots_tick(c, t);   // the others' enemies' shots
     if (objects_on) flux_follow_tick(t);   // TASK-045: ordinary enemies' things (Flux Constructs are bosses: fought locally, PROP-008)
+    plat_mutex_lock(&g_session_gate);   // (coop_hold.inc)
     ST_PART(STP_P2, p2_tick(c));   // PROP-008 / TASK-076: physics sync v2, default on (TOTK_COOP_P2=0: the old movement sync)
     glue_tick(c);   // PROP-011: glue made by a player, the same bond in every game
+    plat_mutex_unlock(&g_session_gate);
     if (objects_on) ST_PART(STP_DEV2, devices2_tick(c));   // devices on/off in every game, by key
     ST_PART(STP_TRIG, triggers_tick(c));   // TASK-175: shared triggers (map logic: doors open for everyone)
     test_build_tick(c, t);
