@@ -421,7 +421,7 @@ static inline int cb_pose_from(const char *s) {
     s += 2;
     for (int i = 0; i < skip; i++) {
         if (*s == ' ' || !*s) return -1;
-        while (*s && *s != ' ') s++;
+        while ((unsigned char)*s > ' ') s++;   // (a tab would be one field here and two for whoever reads the line)
         if (*s++ != ' ') return -1;
     }
     int id = 0, n = 0;

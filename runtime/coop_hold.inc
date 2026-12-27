@@ -34,8 +34,11 @@ static uint32_t p2_held_by_others(uint64_t key, double wall);
 static uint64_t p2_key_any(uint64_t a);
 static uint64_t glue_actor(uint64_t key, double wall, uint64_t *rec);
 static int solo_key_skip_locked(uint64_t k);
-static int g_p2_off_have[COOP_PLAYERS];   // coop_phys2.inc
+static void p2_senders_gone_locked(uint32_t set);   // coop_phys2.inc
 static size_t g_np2_out;
+static unsigned g_session;
+static int g_hold_was_id = -1;            // the id this game had in the session before: the bonds it looked after are still marked with it (g_lock)
+static struct { int to; double t0; } g_hold_asked = {-1, 0};   // our last question for the shared time (g_lock)
 
 static int hold_seen(int id, double wall) { return g_hold_seen[id] > 0 && wall - g_hold_seen[id] < 15; }   // under g_lock
 static int hold_lowest(double wall) {   // under g_lock: the lowest id here
@@ -52,6 +55,7 @@ static void hold_ask_clock(double wall) {   // under g_lock; also how the others
         for (int i = 0; i < COOP_PLAYERS; i++) if (i != my_id() && hold_seen(i, wall)) ids[n++] = i;
         if (n) whom = ids[turn++ % (unsigned)n];
     }
+    g_hold_asked.to = whom == my_id() ? -1 : whom, g_hold_asked.t0 = wall;
     p2_out(line, cb_clock_line(line, sizeof line, my_id(), whom, wall, 0));
 }
 
@@ -91,14 +95,21 @@ static void hold_reset(int id) {
     plat_mutex_lock(&g_lock);
     g_hold_left |= ~(1u << my_id());   // what they moved falls and rests here (p2_players_left)
     memset(g_holds, 0, sizeof g_holds), memset(g_hold_seen, 0, sizeof g_hold_seen), memset(g_hold_build, 0, sizeof g_hold_build);
-    memset(&g_hold_clock, 0, sizeof g_hold_clock), memset(g_p2_off_have, 0, sizeof g_p2_off_have);
+    memset(&g_hold_clock, 0, sizeof g_hold_clock), g_hold_asked.to = -1, p2_senders_gone_locked(~0u);
     __atomic_store_n(&g_uh_waits, 0, __ATOMIC_RELEASE);
-    g_np2_out = 0;
+    g_np2_out = 0, g_session++;
     if (id >= 0) {
-        for (int i = 0; i < g_cb.n; i++) if (g_cb.b[i].owner == g_my_id) g_cb.b[i].owner = id;   // ours stay ours under the new id
+        if (g_hold_was_id < 0) g_hold_was_id = g_my_id;   // ours stay ours under the new id (hold_new_id)
         g_my_id = id, g_have_id = 1, g_hold_ask = g_hold_say = 1;
         __atomic_store_n(&g_hold_joined, 1, __ATOMIC_RELEASE);
     } else g_have_id = 0;
+    plat_mutex_unlock(&g_lock);
+}
+
+static void hold_new_id(void) {   // the game thread, before it looks at the bonds
+    plat_mutex_lock(&g_lock);
+    for (int i = 0; g_hold_was_id >= 0 && i < g_cb.n; i++) if (g_cb.b[i].owner == g_hold_was_id) g_cb.b[i].owner = g_my_id;
+    g_hold_was_id = -1;
     plat_mutex_unlock(&g_lock);
 }
 
@@ -113,7 +124,7 @@ static void hold_line(const char *line) {
         int kind = g_holds[from].kind;
         memset(&g_holds[from], 0, sizeof g_holds[from]);
         g_hold_seen[from] = 0, g_hold_build[from] = 0, g_hold_left |= 1u << from;
-        g_p2_off_have[from] = 0;   // the next player with this id has another clock
+        p2_senders_gone_locked(1u << from);   // (the next player with this id has another clock)
         plat_mutex_unlock(&g_lock);
         rt_log("coop: hold: player %d left%s", from, kind ? ": what they held is free" : "");
         return;
@@ -138,7 +149,9 @@ static void hold_line(const char *line) {
     g_hold_seen[from] = wall;
     if (news) __atomic_store_n(&g_hold_joined, 1, __ATOMIC_RELEASE), g_hold_say = 1, hold_ask_clock(wall);   // the newcomer learns of us
     if (t1 != 0) {
-        if (to == my_id()) g_hold_say |= cb_hold_shift(&g_holds[my_id()], cb_clock_answer(&g_hold_clock, from, t0, t1, wall));
+        if (to != my_id() || from != g_hold_asked.to || fabs(t0 - g_hold_asked.t0) > 1e-3) { plat_mutex_unlock(&g_lock); return; }   // not asked for
+        g_hold_asked.to = -1;
+        g_hold_say |= cb_hold_shift(&g_holds[my_id()], cb_clock_answer(&g_hold_clock, from, t0, t1, wall));
     } else if (to == my_id() && g_hold_clock.have) {
         char out[128];
         p2_out(out, cb_clock_line(out, sizeof out, my_id(), from, t0, hold_now(wall)));
@@ -237,7 +250,7 @@ static CbRole hold_mine(Cpu *c, int kind, uint64_t key, uint64_t actor, double w
     uint32_t joined = kind == CB_NONE ? 0 : hold_joined(key, build, wall);
     CbRole role = cb_role(g_holds, joined, me);
     // Theirs, but not a part of what is in their hand (they recall it, or it only moves with something of theirs): it will not come off
-    if (role == CB_ROLE_WAITS && !(hold_in_build(key, build, wall) & ~(1u << me))) role = CB_ROLE_LOSES;
+    if (role == CB_ROLE_WAITS && !(hold_in_build(key, build, wall) >> cb_first(g_holds, joined | 1u << me) & 1)) role = CB_ROLE_LOSES;
     int by = role == CB_ROLE_WAITS || role == CB_ROLE_LOSES ? cb_first(g_holds, joined | 1u << me) : me;
     role_was = role;
     plat_mutex_unlock(&g_lock);
@@ -277,8 +290,8 @@ int coop_uh_grab_refused(uint64_t actor) {
     CbGrab may = CB_GRAB_YES;
     if (!solo_key_skip_locked(key)) {   // (TASK-169: a thing that is each player's own: nobody else's hold is on it)
         uint32_t in = hold_in_build(key, build, wall) & ~(1u << me), any = hold_joined(key, build, wall) & ~(1u << me);
-        may = in ? cb_may_grab(g_holds, in, me, key) : any ? CB_GRAB_NO : CB_GRAB_YES;
         by = any ? cb_first(g_holds, any) : -1;
+        may = by < 0 ? CB_GRAB_YES : in >> by & 1 ? cb_may_grab(g_holds, in, me, key) : CB_GRAB_NO;
     }
     if (may == CB_GRAB_DETACH) __atomic_store_n(&g_uh_waits, 1, __ATOMIC_RELEASE);   // before the first frame of the hold pulls on it
     if (may == CB_GRAB_NO) say = wall - said_at > 0.5, said_at = wall;

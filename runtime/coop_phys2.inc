@@ -239,8 +239,11 @@ static void p2_qdiff(const float a[4], const float b[4], float w[3]) {
 }
 
 // ---- the owner's side (game thread)
+static unsigned g_session = 1;            // g_lock; one more with every id this game gets (hold_reset)
+static __thread unsigned t_session;       // the one this tick of the game thread began in; 0 on the network threads
 static void p2_out(const char *line, int n) {   // under g_lock
-    if (g_role == 2 && !(g_joined && g_have_id)) return;   // no session: nobody to tell, and the next one is not told of now
+    if (g_role == 2 ? !(g_joined && g_have_id) : !relay_count()) return;   // nobody to tell, and who comes later is not told of now
+    if (t_session && t_session != g_session) return;   // written under the id this game had in the session before
     if (n > 0 && strlen(line) != (size_t)n) return;        // longer than its caller had room for
     if (n > 0 && g_np2_out + (size_t)n < sizeof g_p2_out) memcpy(g_p2_out + g_np2_out, line, (size_t)n), g_np2_out += (size_t)n;
     else if (n > 0) {
@@ -523,6 +526,26 @@ static int p2_is_ours_locked(uint64_t ph, double wall) {
     for (int i = 0; i < P2_MAX; i++) if (g_p2_ours[i].ph == ph) return wall < g_p2_ours[i].until;
     return 0;
 }
+// An entry for ph among the followed things, 0: no room. Under g_lock.
+static P2Follow *p2_follow_slot_locked(uint64_t ph) {
+    int i = 0;
+    while (i < g_np2f && g_p2f[i].ph != ph) i++;
+    if (i < g_np2f) return &g_p2f[i];
+    if (g_np2f < P2_MAX) g_np2f++;
+    else {   // full: the copy that has lain at rest longest is let go where it is
+        i = -1;
+        for (int k = 0; k < g_np2f; k++) if (g_p2f[k].resting && (i < 0 || g_p2f[k].last_rx < g_p2f[i].last_rx)) i = k;
+        if (i < 0) return NULL;
+    }
+    memset(&g_p2f[i], 0, sizeof g_p2f[i]), g_p2f[i].ph = ph;
+    return &g_p2f[i];
+}
+// The players in set are gone, or the session is: their samples count by a clock nobody keeps any more, so nothing is driven by them (the
+// game thread picks up what they moved: p2_players_left). Under g_lock.
+static void p2_senders_gone_locked(uint32_t set) {
+    for (int i = 0; i < COOP_PLAYERS; i++) if (set >> i & 1) g_p2_off_have[i] = 0;
+    for (int i = 0; i < g_np2f; i++) if (g_p2f[i].sender >= 0 && (set >> g_p2f[i].sender & 1)) g_p2f[i].n = g_p2f[i].head = 0, g_p2f[i].sheld = 0;
+}
 static void p2_awake(P2Follow *f) { f->resting = 0, f->rest_since = 0, f->rest_written = 0; }   // it is driven to its owner's pose again, at rest or not
 
 // ---- a line from another game (network threads)
@@ -533,7 +556,7 @@ static void p2_line(const char *line) {
     int rest, id = -1, held = 0;
     if (line[1] == ' ' && line[2] == 'e' && line[3] == ' ') {   // TASK-164: "y e <key> <reason> <id>": the owner's thing died there
         int reason = -1;
-        if (sscanf(line, "y e %llx %d %d", &ph, &reason, &id) < 3 || id == my_id() || !ph) return;
+        if (sscanf(line, "y e %llx %d %d", &ph, &reason, &id) < 3 || id == my_id() || !ph || cb_pose_from(line) != id) return;
         plat_mutex_lock(&g_lock);
         if (g_np2_ends < P2_DIED_Q) g_p2_ends[g_np2_ends].ph = ph, g_p2_ends[g_np2_ends].reason = reason, g_p2_ends[g_np2_ends++].id = id;
         plat_mutex_unlock(&g_lock);
@@ -542,7 +565,7 @@ static void p2_line(const char *line) {
     int nf = sscanf(line, "y %llx %lf %f %f %f %f %f %f %f %d %d %d %f %f %f %f %f %f %lf",
                     &ph, &t, &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3], &rest, &id, &held,
                     &v[0], &v[1], &v[2], &w[0], &w[1], &w[2], &grab_t);
-    if (nf < 10) return;
+    if (nf < 10 || cb_pose_from(line) != id) return;   // (the relay checked the sender by that same reading)
     if (id == my_id() || id < 0 || id >= COOP_PLAYERS || !cb_key_ok(ph) || !isfinite(t) || !isfinite(grab_t) || grab_t < 0) return;
     float qq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     for (int k = 0; k < 3; k++) if (!(fabsf(p[k]) < 50000) || !(fabsf(v[k]) < 1000) || !(fabsf(w[k]) < 1000)) return;   // no place in the world
@@ -559,16 +582,8 @@ static void p2_line(const char *line) {
     if (p2_is_ours_locked(ph, now) && hold_mover(ph, now) != id) { plat_mutex_unlock(&g_lock); return; }
     int d = g_np2_dead ? p2_dead_find(ph) : -1;
     if (d >= 0) { g_p2_dead[d].last_rx = now; plat_mutex_unlock(&g_lock); return; }   // TASK-164: the old life's poses (its twin died here)
-    int i = 0;
-    while (i < g_np2f && g_p2f[i].ph != ph) i++;
-    if (i == g_np2f && g_np2f < P2_MAX) memset(&g_p2f[i], 0, sizeof g_p2f[i]), g_p2f[i].ph = ph, g_np2f++;
-    else if (i == g_np2f) {   // full: the copy that has lain at rest longest is let go where it is
-        int old = -1;
-        for (int k = 0; k < g_np2f; k++) if (g_p2f[k].resting && (old < 0 || g_p2f[k].last_rx < g_p2f[old].last_rx)) old = k;
-        if (old >= 0) i = old, memset(&g_p2f[i], 0, sizeof g_p2f[i]), g_p2f[i].ph = ph;
-    }
-    if (i < g_np2f) {
-        P2Follow *f = &g_p2f[i];
+    P2Follow *f = p2_follow_slot_locked(ph);
+    if (f) {
         if ((f->n || now < f->expect_until) && f->sender != id) {   // two games send it, or it changed hands
             int mover = hold_mover(ph, now);   // just given to sender: the last player's poses still on their way do not count, whatever they say
             if (now < f->expect_until ? mover != id : !cb_follow(f->sender, now - f->last_rx, f->sheld, id, held, mover)) { plat_mutex_unlock(&g_lock); return; }
@@ -620,11 +635,8 @@ static int p2_at(const P2Follow *f, double tt, float p[3], float q[4], int *rest
             const P2Sample *pv = &f->ring[(f->head + P2_RING - 2) % P2_RING];
             double span = nw->t - pv->t, ex = tt - nw->t;
             if (ex > 0.25) ex = 0.25;   // then it stays there (falling back to the newest pose would be a jump)
-            if (span > 1e-4) {
-                float u = (float)(ex / span);
-                if (nw->have_vel && !pv->rest) p2_carry(nw, (float)ex, p, q);
-                for (int k = 0; k < 3; k++) p[k] = nw->p[k] + (nw->p[k] - pv->p[k]) * u;
-            }
+            if (nw->have_vel && !pv->rest) p2_carry(nw, (float)ex, p, q);
+            if (span > 0.004) for (int k = 0; k < 3; k++) p[k] = nw->p[k] + (nw->p[k] - pv->p[k]) * (float)(ex / span);   // (closer together they say little of the way)
         }
         return 1;
     }
@@ -643,6 +655,22 @@ static int p2_at(const P2Follow *f, double tt, float p[3], float q[4], int *rest
     // forward by that time's way at every handover.
     double back = old->t - tt;
     if (old->have_vel && !old->rest) p2_carry(old, back < 0.25 ? (float)-back : -0.25f, p, q);
+    return 1;
+}
+
+// Where key's owner has it now, if this game follows it. The game thread.
+static int p2_owner_pose(uint64_t key, double wall, float m[12]) {
+    float p[3], q[4], r[9];
+    int rest, have = 0;
+    plat_mutex_lock(&g_lock);
+    for (int i = 0; i < g_np2f && !have; i++) {
+        const P2Follow *f = &g_p2f[i];
+        if (f->ph == key && f->sender >= 0 && f->sender < COOP_PLAYERS && g_p2_off_have[f->sender]) have = p2_at(f, wall - g_p2_off[f->sender] - g_p2_delay, p, q, &rest);
+    }
+    plat_mutex_unlock(&g_lock);
+    if (!have) return 0;
+    quat_to_rot9(q, r);
+    for (int i = 0; i < 3; i++) m[4 * i] = r[3 * i], m[4 * i + 1] = r[3 * i + 1], m[4 * i + 2] = r[3 * i + 2], m[4 * i + 3] = p[i];
     return 1;
 }
 
@@ -749,12 +777,18 @@ static void p2_walk(double wall) {   // at most once per 2 s: the pools around t
     each_actor(p2_seed_cb, NULL);
     g_np2_want = 0;
 }
-static uint64_t p2_found(uint64_t ph) {   // an actor the last walk found for ph (checked again: it may have gone since)
-    for (int i = 0; i < g_np2_found; i++)
-        if (g_p2_found[i][0] == ph) { uint64_t a = g_p2_found[i][1]; return plausible(a) && placement_hash(a) == ph ? a : 0; }
+static void p2_want(uint64_t ph) { for (int i = 0; i < g_np2_want; i++) if (g_p2_want[i] == ph) return; if (g_np2_want < P2_MAX) g_p2_want[g_np2_want++] = ph; }
+// An actor the last walk found for ph (checked again: it may have gone since). It stays wanted: else the next walk lost it, and it was here
+// and gone by turns, 2 s each.
+static uint64_t p2_found(uint64_t ph) {
+    for (int i = 0; i < g_np2_found; i++) {
+        if (g_p2_found[i][0] != ph) continue;
+        uint64_t a = g_p2_found[i][1];
+        p2_want(ph);
+        return plausible(a) && placement_hash(a) == ph ? a : 0;
+    }
     return 0;
 }
-static void p2_want(uint64_t ph) { for (int i = 0; i < g_np2_want; i++) if (g_p2_want[i] == ph) return; if (g_np2_want < P2_MAX) g_p2_want[g_np2_want++] = ph; }
 static uint64_t p2_record(uint64_t ph, double wall) {   // the PreActor record of a placement here, 0 none found
     uint64_t rec = p2_idx_get(ph), h2;
     if (rec && p2_is_rec(rec, &h2) && h2 == ph) return rec;
@@ -796,7 +830,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
     static P2Go go[P2_MAX];
     int ngo = 0;
     static P2Follow work[P2_MAX];
-    static int done[P2_MAX];
+    static int done[P2_MAX], fresh[P2_MAX];   // fresh: its actor was found this frame
     double offs[COOP_PLAYERS];
     int off_have[COOP_PLAYERS];
     plat_mutex_lock(&g_lock);
@@ -809,7 +843,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
     int have_link = game_player_pos(link_pos);
     for (int i = 0; i < n; i++) {
         P2Follow *f = &work[i];
-        done[i] = 0;
+        done[i] = fresh[i] = 0;
         int mine = 0;
         for (int k = 0; k < g_np2o; k++) if (g_p2o[k].ph == f->ph && g_p2o[k].held) mine = 1;
         if (f->a && p2_key(f->a) != f->ph) {   // the game removed or replaced that actor: never touch its old body again
@@ -910,7 +944,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
             actor_name(f->a, nm);
             rt_log("coop: p2: follow %s placement %016llx (actor %#llx, rb %#llx, record %#llx)", nm, (unsigned long long)f->ph,
                    (unsigned long long)f->a, (unsigned long long)f->rb, (unsigned long long)(rd64(f->a + 0x370, &g_p2_tmp) ? g_p2_tmp : 0));
-            p2_awake(f);   // an actor just made or loaded stands where its game had it, not where its owner's lies
+            fresh[i] = 1, p2_awake(f);   // an actor just made or loaded stands where its game had it, not where its owner's lies
             f->started = 1, f->log_at = wall, f->turn_gap = 0, f->wait_logged = 0, f->miss_since = 0;
         }
         if (mine) {   // this game's player took it: this game owns it now, its lines go out
@@ -1048,7 +1082,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
                 if (g_p2f[j].last_rx <= work[i].last_rx) {
                     g_p2f[j].rest_written = work[i].rest_written;
                     g_p2f[j].resting = work[i].resting, g_p2f[j].rest_since = work[i].rest_since;
-                }
+                } else if (fresh[i]) p2_awake(&g_p2f[j]);   // (a line came meanwhile: the new actor is still to be put there)
                 g_p2f[j].bump_at = work[i].bump_at, g_p2f[j].pull_until = work[i].pull_until;
                 g_p2f[j].err_max = work[i].err_max, g_p2f[j].miss_since = work[i].miss_since;
                 g_p2f[j].orig_saved = work[i].orig_saved, g_p2f[j].orig_rec = work[i].orig_rec;
@@ -1069,12 +1103,12 @@ static uint32_t p2_held_by_others(uint64_t key, double wall) {
 // ph is player id's from now on (a bond or a split says so): their lines are taken at once, nobody else's. Under g_lock.
 static void p2_expect_locked(uint64_t ph, int id, double wall) {
     for (int i = 0; i < P2_MAX; i++) if (g_p2_ours[i].ph == ph) g_p2_ours[i].until = 0;
-    for (int i = 0; i < g_np2f; i++) {
-        P2Follow *f = &g_p2f[i];
-        if (f->ph != ph || f->sender == id) continue;
-        f->sender = id, f->n = f->head = 0, f->sheld = 0, f->sgrab_t = 0, f->last_rx = wall, f->expect_until = wall + CB_SPLIT_S;
-        p2_awake(f);
-    }
+    if (id < 0 || id == my_id() || solo_key_skip_locked(ph) || (g_np2_dead && p2_dead_find(ph) >= 0)) return;
+    int had = p2_following(ph);   // (not followed: it was this game's. It is waited for all the same, or its fall here would make it ours again)
+    P2Follow *f = p2_follow_slot_locked(ph);
+    if (!f || (had && f->sender == id)) return;
+    f->sender = id, f->n = f->head = 0, f->sheld = 0, f->sgrab_t = 0, f->last_rx = wall, f->expect_until = wall + CB_SPLIT_S;
+    p2_awake(f);
 }
 static uint64_t p2_actor_of(uint64_t ph, double wall, uint64_t *rec_out) {
     if (sp_known(ph)) { if (rec_out) *rec_out = 0; return sp_actor(ph); }   // TASK-088
@@ -1094,11 +1128,16 @@ static void p2_pushes_tick(Cpu *c, double wall) {   // another game's push on a 
     plat_mutex_unlock(&g_lock);
     for (int i = 0; i < nq; i++) {
         if (!p2_is_mine(q[i].ph)) { q[i--] = q[--nq]; continue; }   // not this game's: its owner applies it
-        uint64_t rec = 0, a = p2_actor_of(q[i].ph, wall, &rec), rb = a ? p2_rb(a) : 0;
+        uint64_t rec = 0, a = glue_actor(q[i].ph, wall, &rec), rb = a ? p2_rb(a) : 0;
         if (!rb) {
             if (rec) p2_request_actor(c, rec);   // folded back into scenery here: wake it, apply it when it is there (up to 1 s)
             if (wall - q[i].at > 1.0) {
-                rt_log("coop: p2: push on placement %016llx dropped: no actor here", (unsigned long long)q[i].ph);
+                char line[96];   // this game cannot move it (not loaded here, or gone): it is whose it is pushed by, not stuck
+                int n = snprintf(line, sizeof line, "y e %llx %d %d\n", (unsigned long long)q[i].ph, DR_UNEQUIPED, my_id());   // (ends the follow, nothing dies)
+                plat_mutex_lock(&g_lock);
+                p2_out(line, n), p2_mine_drop_locked(q[i].ph);
+                plat_mutex_unlock(&g_lock);
+                rt_log("coop: p2: push on placement %016llx: no actor here: no longer ours, whoever pushes it has it", (unsigned long long)q[i].ph);
                 q[i--] = q[--nq];
             }
             continue;
@@ -1142,12 +1181,12 @@ static void p2_spawn_file_tick(Cpu *c, double wall) {
 }
 
 // ---- TASK-164: the death hook (coop_item_died; the game's thread): a thing v2 owns or follows died here. Only a note.
-static void glue_part_died(uint64_t key);   // coop_glue.inc (under g_lock): its bonds are broken, not unloaded
+static void glue_part_died(uint64_t key, int copy);   // coop_glue.inc (under g_lock): its bonds are broken, not unloaded
 static void p2_died(uint64_t actor, int reason) {
     uint64_t ph = p2_key_any(actor);
     if (!ph) return;
     plat_mutex_lock(&g_lock);
-    glue_part_died(ph);   // (the glue is shared without this sync too)
+    glue_part_died(ph, p2_following(ph) && !p2_is_mine_locked(ph));   // (the glue is shared without this sync too)
     if (!p2_enabled()) { plat_mutex_unlock(&g_lock); return; }
     if ((p2_following(ph) || p2_is_mine_locked(ph)) && g_np2_died < P2_DIED_Q)
         g_p2_died[g_np2_died].ph = ph, g_p2_died[g_np2_died].reason = reason, g_p2_died[g_np2_died++].id = my_id();
@@ -1271,7 +1310,7 @@ static void p2_players_left(Cpu *c, double wall) {
         P2Follow *f = &g_p2f[i];
         if (f->sender < 0 || !(left >> f->sender & 1)) continue;
         if (f->a && !f->resting && wall - f->last_rx < 5 && hold_mover(f->ph, wall) < 0) keys[n] = f->ph, acts[n++] = f->a;
-        f->sheld = 0;
+        g_p2f[i--] = g_p2f[--g_np2f];   // a copy of nobody's: free here, at rest or not
     }
     plat_mutex_unlock(&g_lock);
     for (int i = 0; i < n; i++) {
@@ -1281,6 +1320,9 @@ static void p2_players_left(Cpu *c, double wall) {
     }
 }
 static void p2_tick(Cpu *c) {
+    plat_mutex_lock(&g_lock);
+    t_session = g_session;
+    plat_mutex_unlock(&g_lock);
     if (!p2_enabled()) return;
     g_p2_frame++;   // the PreActor slot tables are read again on their first use this frame (p2_rec_live)
     static double last;

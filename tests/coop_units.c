@@ -1150,6 +1150,7 @@ static void build_pose_sender(void) {
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 1 1 2.5 -0.1 4.2 0.0 1.5 0.0 12.1000") == 1);
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 4\n") == 4 && cb_pose_from("y e a001 7 3") == 3);
     CHECK(cb_pose_from("y a001 12 1 2 3 0 0 0 1 0") < 0 && cb_pose_from("y a001 12 1 2 3 0 0 0 1 0 -1") < 0 && cb_pose_from("y e a001 7") < 0);
+    CHECK(cb_pose_from("y e 1234\t13\t0 0 2") < 0 && cb_pose_from("y a001\t12\t1 2 3 0 0 0 1 0 0 1 0 0 2") < 0);   // tabs hide whose line it is
     CHECK(cb_pose_from("y  a001 12 1 2 3 0 0 0 1 0 1") < 0 && cb_pose_from("y a001 12 1 2 3 0 0 0 1 0 99") < 0 && cb_pose_from("y") < 0 && cb_pose_from("g a b") < 0);
 }
 static void build_lines(void) {
