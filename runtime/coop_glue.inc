@@ -307,6 +307,7 @@ static CbPut glue_put(const CbBond *in, double wall, int *at) {
         rb = h->aa, h->aa = h->ab, h->ab = rb;
     }
     h->ka = e->ka, h->ia = e->ia, h->kb = e->kb, h->ib = e->ib;
+    if (r == CB_NEWS) h->owner = -1;   // whoever looks after it: new to glue_again_tick
     return r;
 }
 static int glue_joint_index(uint64_t joint) {
@@ -836,14 +837,15 @@ static void glue_again_tick(Cpu *c, double wall) {
         double at = h->owner == my_id() ? wall + CB_AGAIN_S : glue_say_after(wall);
         if (h->owner == my_id() ? h->say_at > at : h->say_at < at) h->say_at = at;
     }
-    plat_mutex_unlock(&g_lock);
     if (others && !g_glue_others) joined = 1;
     g_glue_others = others;
-    for (int i = 0; joined && i < g_cb.n; i++) {   // somebody new: the owner at once, the others if the owner does not
-        g_here[i].heard_at = wall;                 // (and time for all of them to say what they have)
-        double at = g_cb.b[i].owner == my_id() ? wall : glue_say_after(wall) - CB_AGAIN_S;
-        if (g_here[i].say_at > at) g_here[i].say_at = at;
+    for (int i = 0; joined && i < g_cb.n; i++) {   // somebody new: the owner or who holds it at once, the others if they do not
+        GlueHere *h = &g_here[i];
+        h->heard_at = wall;                        // (and time for all of them to say what they have)
+        double at = h->owner == my_id() || hold_mover(g_cb.b[i].ka, wall) == my_id() ? wall : glue_say_after(wall) - CB_AGAIN_S;
+        if (h->say_at > at) h->say_at = at;
     }
+    plat_mutex_unlock(&g_lock);
     if (!others) return;   // nobody to tell
     for (int k = 0; k < g_cb.n && room >= 1; k++) {
         int i = next = (next + 1) % g_cb.n;

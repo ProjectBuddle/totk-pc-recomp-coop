@@ -594,7 +594,7 @@ static void p2_line(const char *line) {
             f->n = f->head = 0;   // its times are another clock's: none of the last sender's samples stay
             f->expect_until = 0, p2_awake(f);
         }
-        if (!rest) p2_awake(f);
+        if (!rest || f->left) p2_awake(f);   // (another's now: also a pose at rest is a new one)
         P2Sample *s = &f->ring[f->head];
         s->t = t, memcpy(s->p, p, 12), memcpy(s->q, q, 16), s->rest = rest;
         s->have_vel = nf >= 18;
@@ -1441,8 +1441,8 @@ static void p2_tick(Cpu *c) {
         for (int j = 0; j < g_np2f; j++) if (g_p2f[j].ph == g_p2o[i].ph) { fj = j; break; }
         if (fj < 0) continue;
         int s = g_p2f[fj].sender;
-        if (g_p2o[i].held) {
-            g_p2f[fj] = g_p2f[--g_np2f];   // ours by the holds (p2_own_tick kept it): their copy follows us
+        if (g_p2o[i].held || g_p2f[fj].left) {
+            g_p2f[fj] = g_p2f[--g_np2f];   // ours by the holds (p2_own_tick kept it): their copy follows us; or they just left
             continue;
         }
         // Not held here: remote holding player immediately wins; otherwise lower id wins
@@ -1455,7 +1455,7 @@ static void p2_tick(Cpu *c) {
         }
     }
     for (int i = 0; i < g_np2f; i++)   // a copy here (another player owns it): not this game's any more
-        if (p2_is_mine_locked(g_p2f[i].ph) && !g_p2f[i].resting) {
+        if (!g_p2f[i].left && !g_p2f[i].resting && p2_is_mine_locked(g_p2f[i].ph)) {
             int own = 0;
             for (int k = 0; k < g_np2o; k++) if (g_p2o[k].ph == g_p2f[i].ph) own = 1;
             if (!own) p2_mine_drop_locked(g_p2f[i].ph);
