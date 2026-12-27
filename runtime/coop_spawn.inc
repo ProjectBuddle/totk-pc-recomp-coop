@@ -187,6 +187,8 @@ void coop_actor_created(uint64_t actor, uint64_t init, int ok) {
 
 static SpThing *sp_add(const SpThing *t) {
     plat_mutex_lock(&g_lock);
+    int d = t->a ? p2_dead_find(t->key) : -1;   // it is here again (a tree that grew back): no longer the one that died
+    if (d >= 0) p2_dead_drop(d);
     SpThing *s = &g_sp[g_nsp++];
     *s = *t;
     plat_mutex_unlock(&g_lock);

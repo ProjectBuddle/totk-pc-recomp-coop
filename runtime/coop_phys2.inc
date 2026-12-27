@@ -777,13 +777,14 @@ static void p2_walk(double wall) {   // at most once per 2 s: the pools around t
     each_actor(p2_seed_cb, NULL);
     g_np2_want = 0;
 }
-static void p2_want(uint64_t ph) {
+static void p2_want(uint64_t ph, int soon) {   // soon: another player moves it now
     static uint64_t tried[P2_MAX];
     static int next;
-    for (int i = 0; i < g_np2_want; i++) if (g_p2_want[i] == ph) return;
-    if (g_np2_want == P2_MAX) return;
-    g_p2_want[g_np2_want++] = ph;
-    for (int i = 0; i < P2_MAX; i++) if (tried[i] == ph) return;
+    int at = 0;
+    while (at < g_np2_want && g_p2_want[at] != ph) at++;
+    if (at == P2_MAX) return;
+    if (at == g_np2_want) g_p2_want[g_np2_want++] = ph;
+    for (int i = 0; i < P2_MAX; i++) if (!soon || tried[i] == ph) return;
     tried[next] = ph, next = (next + 1) % P2_MAX;
     // Never looked for before: soon, not in 2 s (what a player picked up was found by then where it had been, metres behind, and jumped)
     if (g_p2_walk_next > g_p2_walk_last + 0.1) g_p2_walk_next = g_p2_walk_last + 0.1;
@@ -794,7 +795,7 @@ static uint64_t p2_found(uint64_t ph) {
     for (int i = 0; i < g_np2_found; i++) {
         if (g_p2_found[i][0] != ph) continue;
         uint64_t a = g_p2_found[i][1];
-        p2_want(ph);
+        p2_want(ph, 0);
         return plausible(a) && placement_hash(a) == ph ? a : 0;
     }
     return 0;
@@ -906,7 +907,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
                 if (rd(ra + 0x24, &st, 4) && st >= 5) leaving = 1;   // being deleted (our parked ghost): wait until it is gone
                 else f->a = ra;
             }
-            if (!f->a && !leaving && !spk && !(f->a = p2_found(f->ph))) p2_want(f->ph), p2_walk(wall);   // no per-frame walk (TASK-082)
+            if (!f->a && !leaving && !spk && !(f->a = p2_found(f->ph))) p2_want(f->ph, 1), p2_walk(wall);   // no per-frame walk (TASK-082)
             f->rb = f->a ? p2_rb(f->a) : 0;
             if (!f->a || !f->rb) {
                 f->a = f->rb = 0;
@@ -1128,7 +1129,7 @@ static uint64_t p2_actor_of(uint64_t ph, double wall, uint64_t *rec_out) {
     if (rec_out) *rec_out = rec;
     if (rec && rd(rec + 0x20, &ra, 8) && plausible(ra) && placement_hash(ra) == ph) return ra;
     if ((ra = p2_found(ph))) return ra;
-    p2_want(ph), p2_walk(wall);   // no walk per push (TASK-082)
+    p2_want(ph, 0), p2_walk(wall);   // no walk per push (TASK-082)
     return 0;
 }
 static void p2_pushes_tick(Cpu *c, double wall) {   // another game's push on a thing this game owns: applied here, then sent as moving
@@ -1217,6 +1218,7 @@ static void p2_died(uint64_t actor, int reason) {
     for (int i = 0; !copy && !p2_is_mine_locked(ph) && i < g_cb.n; i++) copy = g_cb.b[i].on && (g_cb.b[i].ka == ph || g_cb.b[i].kb == ph) && g_cb.b[i].owner != my_id();
     glue_part_died(ph, copy);   // (the glue is shared without this sync too)
     if (!p2_enabled()) { plat_mutex_unlock(&g_lock); return; }
+    if (copy && !p2_following(ph) && p2_dead_find(ph) < 0) p2_dead_add(ph, 1, p2_wall());   // (a follow ends in p2_deaths_tick, which notes it)
     if ((p2_following(ph) || p2_is_mine_locked(ph)) && g_np2_died < P2_DIED_Q)
         g_p2_died[g_np2_died].ph = ph, g_p2_died[g_np2_died].reason = reason, g_p2_died[g_np2_died++].id = my_id();
     char nm[48] = "";   // a placed weapon into the pouch: nobody moved it before, but another player may yet move theirs (p2_taken)
@@ -1318,6 +1320,12 @@ static void p2_deaths_tick(Cpu *c, double wall) {
                 p2_dead_add(ph, 1, wall);   // the late lines of the old life are dropped until it is made again here
                 plat_mutex_unlock(&g_lock);
                 uint64_t ok = rt_call(c, DEATH_REQUEST, 4, life, (uint64_t)r, (uint64_t)0, (uint64_t)0);
+                if (!(ok & 1)) {   // it lives on here
+                    plat_mutex_lock(&g_lock);
+                    int again = p2_dead_find(ph);
+                    if (again >= 0) p2_dead_drop(again);
+                    plat_mutex_unlock(&g_lock);
+                }
                 what = ok & 1 ? "the same death here" : "the same death asked here, the game refused it";
             } else what = a ? "its twin here is not running: left to this game" : "no twin loaded here";
         } else if (death_is_break(r)) what = "a break: left to the breaks lines";

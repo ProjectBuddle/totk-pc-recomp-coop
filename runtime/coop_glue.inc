@@ -587,11 +587,14 @@ static void glue_heard_tick(Cpu *c, double wall) {
                 hold_keeps_locked(b->ka, by >= 0 ? by : own);
                 if ((by >= 0 ? by : own) != my_id()) glue_others_say(g_cb.b[at].label, wall);   // (else the rest is still for us to say)
                 if (own != b->owner) h->say_at = wall;   // they hear it from us again
+                static uint64_t keys[CB_BONDS * 2];
+                int nk = 0;
+                for (int j = 0; j < g_cb.n; j++) if (g_cb.b[j].on && g_cb.b[j].label == g_cb.b[at].label) keys[nk++] = g_cb.b[j].ka, keys[nk++] = g_cb.b[j].kb;
                 plat_mutex_unlock(&g_lock);
                 if (by < 0 && own != my_id() && was == my_id()) {   // another looks after it now
                     uint64_t a = glue_actor(b->ka, wall, NULL), bb = glue_actor(b->kb, wall, NULL);
                     if (a || bb) glue_build_owner(a ? a : bb, bb ? bb : a, 0);
-                    glue_give(b->ka), glue_give(b->kb);
+                    for (int j = 0; j < nk; j++) glue_give(keys[j]);   // (the whole build, loaded here or not: its other bonds are marked as theirs already)
                 }
             }
             if (r != CB_NEWS) continue;
