@@ -1169,6 +1169,12 @@ static void build_said_again(void) {
             CHECK(a < 0 && b < 0 ? !one && !two : one != two);
         }
 }
+static void names_and_numbers(void) {   // what of another player's line may reach the game
+    CHECK(plain_name("Armor_001_Head", 47) && plain_name("a", 1));
+    CHECK(!plain_name("", 47) && !plain_name("ab", 1) && !plain_name("Armor 001", 47) && !plain_name("../x", 47) && !plain_name("a\x01", 47) && !plain_name("\xc3\xa9", 47));
+    const float ok[3] = {1, -2, 3}, cancels[3] = {1e38f, -1e38f, 0}, nan3[3] = {0, NAN, 0}, inf3[3] = {0, 0, INFINITY};
+    CHECK(sane3(ok, 3, 3) && !sane3(ok, 3, 2.9f) && !sane3(cancels, 3, WORLD_M) && !sane3(nan3, 3, WORLD_M) && !sane3(inf3, 3, WORLD_M));
+}
 static void build_new_id(void) {   // a player comes back under another id
     static CbTable t;
     memset(&t, 0, sizeof t), t.n = 3;
@@ -1666,7 +1672,7 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"gear_placed_is_everyones", gear_placed_is_everyones}, {"gear_not_a_world_thing", gear_not_a_world_thing},
     {"gear_swapped_pieces_go", gear_swapped_pieces_go},
     {"idle_full_menu", idle_full_menu}, {"idle_input_restarts", idle_input_restarts}, {"idle_menu_button", idle_menu_button},
-    {"build_who_may_end", build_who_may_end}, {"build_said_again", build_said_again}, {"build_new_id", build_new_id}, {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
+    {"build_who_may_end", build_who_may_end}, {"build_said_again", build_said_again}, {"build_new_id", build_new_id}, {"names_and_numbers", names_and_numbers}, {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
 };
 
 int main(int argc, char **argv) {
