@@ -815,6 +815,7 @@ typedef struct {
     MirrorSample ring[MIRROR_RING];
     int nring, head;
     float last[3];        // where it was put last, and in how many of the last report's frames that changed
+    int placed;           // it was put somewhere since it was bound (last holds)
     int frames, moving;
     double seen;          // world seconds of the last update
     uint64_t local;       // the guest's actor mirroring it, 0 until bound
@@ -929,6 +930,7 @@ static void guest_blood_line(int n, uint32_t host_flags, uint32_t was_flags, int
     if (fresh && !g_bm_pending) g_bm_pending = 1, rt_log("coop: the host's Blood Moon (host count %d): this game follows it", n);
 }
 static int g_role;   // 0 off, 1 host, 2 guest
+#include "coop_sync_stats.inc"   // the sync in numbers, behind TOTK_COOP_SYNC_LOG
 static volatile int g_joined;          // guest: connected to the host
 static volatile int g_my_id = 1;       // guest: this game's player id, as the host gives it ("I <id>")
 static volatile int g_have_id;         // guest: the host said it (else player 1 after ID_WAIT_MS: an older host)
@@ -1566,7 +1568,7 @@ enum { OWN_MAX = 256 };
 // lines sent before its own game made the same decision, not a dispute (own_heard). vlast/vlast_t: the thing's velocity in
 // this game when last seen moving (impulse_from_here sends a change in velocity, not the velocity itself).
 // pos/have_pos: where the thing was when the rule last ran on it (own_sweep reruns the rule there while it rests).
-static struct { uint64_t key; int owner, cand, from, have_pos; double cand_since, seen, imp_at, vlast_t; float vlast[3], pos[3]; } g_own[OWN_MAX];   // g_lock
+static struct { uint64_t key; int owner, cand, from, have_pos, heard; double cand_since, seen, imp_at, vlast_t; uint64_t sent_ms, both_ms; float vlast[3], pos[3]; } g_own[OWN_MAX];   // g_lock
 static int own_in_use(void) {   // racy read from the stutter line (no g_lock): only a count
     int n = 0;
     for (int k = 0; k < OWN_MAX; k++) n += g_own[k].key != 0;
@@ -3753,6 +3755,7 @@ static void mirror_life(Mirror *m, double t) {
         size_t n = (size_t)snprintf(line, sizeof line, "H %llx %d %d\n", (unsigned long long)m->host_id, m->life_set - mine, m->from);
         if (g_role == 1) relay_to(m->from, line, n);
         else if (g_nout + n <= sizeof g_out) memcpy(g_out + g_nout, line, n), g_nout += n;   // sent within COOP_SEND_MS
+        if (sy_player(m->from)) g_sy[m->from].hits_sent++;
         rt_log("coop: hit %s (player %d's) for %d (life here %d)", m->name, m->from, m->life_set - mine, mine);
         m->life_set = mine, m->hit_at = t;
     }
@@ -3846,6 +3849,31 @@ static Mirror *mirror_of(uint64_t a) {   // the mirror whose copy a is, or NULL
     return NULL;
 }
 
+// The sync's test log (coop_sync_stats.inc): where every enemy near this Link is, on the machine's own clock.
+static void sy_track(void) {
+    static double every = -1;
+    static uint64_t next;
+    if (every < 0) { const char *e = cfg_get("TOTK_COOP_SYNC_TRACK"); every = e && atof(e) > 0 ? atof(e) : 0; }
+    uint64_t ms = plat_now_ms(), pl;
+    float me[3];
+    if (every <= 0 || ms < next || !(pl = player_actor()) || !rd(pl + POS_AT, me, 12)) return;
+    next = ms + (uint64_t)every;
+    rt_log("track %llu link %.3f %.3f %.3f", (unsigned long long)ms, me[0], me[1], me[2]);
+    plat_mutex_lock(&g_lock);
+    for (int i = 0; i < g_nwalk; i++) {
+        const WalkEnemy *w = &g_walk[i];
+        float p[3];
+        if (!rd(w->a + POS_AT, p, 12) || dist3(p, me) > SY_TRACK_M) continue;
+        const Mirror *m = mirror_of(w->a);
+        char id[40];
+        if (w->phash) snprintf(id, sizeof id, "%016llx", (unsigned long long)w->phash);
+        else snprintf(id, sizeof id, "%d:%llx", m ? m->from : my_id(), (unsigned long long)(m ? m->host_id : w->a));
+        rt_log("track %llu enemy %s %s %s%d %.3f %.3f %.3f %d", (unsigned long long)ms, id, w->name, m ? "copy" : "own", m ? m->from : my_id(), p[0],
+               p[1], p[2], life_get(w->a));
+    }
+    plat_mutex_unlock(&g_lock);
+}
+
 // Guest: an enemy here near its owner's Link (within LONE_RANGE_M, less than the ENEMY_RANGE_M the owner sends) that the owner
 // does not send. Four times a second (each walk), under g_lock. Since TASK-164 a placed one is asked about, never deleted on
 // silence, and unplaced ones are their maker's (lone_tick below). (TASK-030's take-over of an own enemy by a host enemy of the
@@ -3862,7 +3890,7 @@ static void mirror_unbind(Mirror *m) {
     for (int k = 0; k < g_nlone; k++)
         if (g_lone[k].a == m->local) g_lone[k] = g_lone[--g_nlone];
     m->local = 0, m->ours = 0, m->spawned_at = 0, m->near_since = 0, m->far_said = 0, m->bound_at = 0;
-    memset(&m->body, 0, sizeof m->body), m->body_tried = 0;
+    memset(&m->body, 0, sizeof m->body), m->body_tried = 0, m->placed = 0;
     m->life_set = -1, m->defeat_noted = 0, m->hit_at = 0, m->frames = m->moving = 0;
     m->pin_at = 0, m->pin_said = 0;
     m->ai_form_set = NULL, m->ai_brain_set = -1, m->ai_held = 0, m->ai_form_off = m->ai_brain_off = 0;
@@ -3939,6 +3967,7 @@ static void lone_tick(Cpu *c, double t) {
             Mirror *m = mirror_of(a);
             rt_log("coop: %s %#llx at %.1f %.1f %.1f: our copy of player %d's enemy, no longer sent: %s", w->name, (unsigned long long)a,
                    w->pos[0], w->pos[1], w->pos[2], m ? m->from : -1, actor_delete(c, a) ? "deleted" : "not deleted");
+            if (m && sy_player(m->from)) g_sy[m->from].stale++;
             if (m) mirror_unbind(m);
             continue;
         }
@@ -7499,8 +7528,9 @@ static void coop_tick_body(Cpu *c);
 // The co-op frame (the game thread, once a frame), timed for the stutter report (coop_stutter.inc).
 void coop_tick(Cpu *c) {
     uint64_t t0 = plat_now_ns();
+    if (g_role && RT_V143) sy_track();   // before anything is placed: what was drawn
     coop_tick_body(c);
-    if (g_role && RT_V143) st_frame(plat_now_ns() - t0);
+    if (g_role && RT_V143) st_frame(plat_now_ns() - t0), sy_tick();
 }
 // Who else is here, for this game's slow motion and pauses (coop_time.c). First in the frame, and also with no session (nobody).
 static void others_tick(void) {
@@ -7966,6 +7996,11 @@ static void mirrors_tick(Cpu *c, double t) {
             }
             float at[3], turn[9];
             mirror_at(m, t, at, turn);
+            if (m->placed && sy_player(m->from) && rd(m->local + POS_AT, here, 12)) {
+                sy_error(m->from, dist3(here, m->last));
+                if (dist3(at, m->last) > SY_SNAP_M) g_sy[m->from].snaps++;
+            }
+            m->placed = 1;
             m->frames++;
             if (fabsf(at[0] - m->last[0]) + fabsf(at[1] - m->last[1]) + fabsf(at[2] - m->last[2]) > 1e-3f) m->moving++;
             memcpy(m->last, at, 12);
@@ -8727,6 +8762,12 @@ static size_t enemy_lines(char *out, size_t cap) {
                                 life_get(a), ms, brain, verb[0], verb[1], verb[2], verb[3], verb[4], my_id(), (unsigned long long)ph);
         if (ek && len > 0 && len + 24 < cap) len--, len += (size_t)snprintf(out + len, cap - len, " k %llx\n", (unsigned long long)ek);   // TASK-164 (d)
         len += ai_request_lines(a, out + len, cap - len);   // TASK-046: each slot's whole request when it changes
+        if (ph && sy_every() > 0) {   // when it was last sent from here (enemy_line: another game sending it too)
+            plat_mutex_lock(&g_lock);
+            int k = own_find(ph, now_s());
+            g_own[k].sent_ms = ms;
+            plat_mutex_unlock(&g_lock);
+        }
     }
     return len;
 }
@@ -8817,7 +8858,7 @@ static void ref_line(const char *line) {
 
 // A guest's line for this game (the relay has passed it on to the others already): what the host did with it before.
 static void host_line(int id, char *line, size_t len) {
-    (void)len;
+    sy_in(line, len);
     char c = line[0];
     if (c == 'r') { rest_request(id, line); return; }   // TASK-117: a guest's rest (the host is the reference)
     if (c == 'H') {   // TASK-047: a hit on one of this game's enemies (the relay checked the damage and owner 0)
@@ -8867,6 +8908,8 @@ static void host_log(const char *fmt, ...) {
 
 static int host_spawn(void (*fn)(void *), void *arg, const char *name) { return plat_thread_spawn(fn, arg, name, 0) != 0; }
 
+static void host_send(const char *s, size_t n) { sy_out(s, n), relay_broadcast(s, n, -1); }
+static void host_send_objects(const char *s, size_t n) { sy_out(s, n), relay_broadcast_objects(s, n, -1); }
 static void host_send_thread(void *arg) {
     (void)arg;
     static char buf[65536], sky[65536];
@@ -8879,7 +8922,7 @@ static void host_send_thread(void *arg) {
         }
         if (t >= next_clock && g_clock) {
             next_clock = t + 1;
-            relay_broadcast(sky, world_lines(sky, sizeof sky, 0), -1);   // TASK-117: the clock, and the weather that changed, to everyone
+            host_send(sky, world_lines(sky, sizeof sky, 0));   // TASK-117: the clock, and the weather that changed, to everyone
             for (int id = 1; id < COOP_PLAYERS; id++)
                 if (relay_live(id) && g_want_all[id]) {   // all of it, to a new guest
                     g_want_all[id] = 0;
@@ -8903,15 +8946,15 @@ static void host_send_thread(void *arg) {
             enemy_scan(t);
             next_enemies = t + ENEMY_SCAN_MS / 1000.0;
         }
-        relay_broadcast(buf, enemy_lines(buf, sizeof buf - 1), -1);
-        relay_broadcast(buf, breaks_take_lines(buf, sizeof buf - 1), -1);   // TASK-058: this game's breaks
-        relay_broadcast(buf, flux_lines(buf, sizeof buf - 1, t), -1);   // TASK-045: enemies' things
-        relay_broadcast(buf, coop_player_lines(buf, sizeof buf - 1, 0), -1);   // the host is player 0
-        relay_broadcast(buf, coop_progress_lines(buf, sizeof buf - 1), -1);    // a snapshot after a join, then changes
-        relay_broadcast(buf, coop_cutscene_lines(buf, sizeof buf - 1), -1);
-        relay_broadcast(buf, coop_battery_lines(buf, sizeof buf - 1, 0, 1), -1);
-        relay_broadcast_objects(buf, objects_take_lines(buf, sizeof buf - 1), -1);     // objects the host holds, and its map
-        relay_broadcast(buf, p2_take_lines(buf, sizeof buf - 1), -1);   // PROP-008 S1
+        host_send(buf, enemy_lines(buf, sizeof buf - 1));
+        host_send(buf, breaks_take_lines(buf, sizeof buf - 1));   // TASK-058: this game's breaks
+        host_send(buf, flux_lines(buf, sizeof buf - 1, t));   // TASK-045: enemies' things
+        host_send(buf, coop_player_lines(buf, sizeof buf - 1, 0));   // the host is player 0
+        host_send(buf, coop_progress_lines(buf, sizeof buf - 1));    // a snapshot after a join, then changes
+        host_send(buf, coop_cutscene_lines(buf, sizeof buf - 1));
+        host_send(buf, coop_battery_lines(buf, sizeof buf - 1, 0, 1));
+        host_send_objects(buf, objects_take_lines(buf, sizeof buf - 1));     // objects the host holds, and its map
+        host_send(buf, p2_take_lines(buf, sizeof buf - 1));   // PROP-008 S1
         double left = t + COOP_PHYS_MS / 1000.0 - now_s();   // PROP-005: every line ~60 a second (Saito: smoother, more traffic)
         if (left > 0) plat_sleep_ms((uint32_t)(left * 1000));
     }
@@ -8920,6 +8963,7 @@ static void host_send_thread(void *arg) {
 static void guest_line(char *line) {
     double t = now_s();
     st_line(line[0]);   // the stutter report's count
+    sy_in(line, strlen(line));
     if (line[0] == 'P' || line[0] == 'W') {
         if (atoi(line + 2) != g_my_id) coop_player_line(line);   // never this game's own Link (lines from before its id)
     } else if (line[0] == 'G' || line[0] == 'A' || line[0] == 'M' || line[0] == 'S' || line[0] == 'Q' || line[0] == 'N' || line[0] == 'q')
@@ -9035,6 +9079,15 @@ static void enemy_line(const char *line) {
     if (solo_pos(p) >= 0) return;   // TASK-169: in an active single-player area here: no mirror made or driven (every game runs its own)
     if (ph) {   // TASK-174: two games owning one placed enemy (each took it at first sight): the lower id keeps it, as objects do
         plat_mutex_lock(&g_lock);
+        if (sy_player(from)) {   // sent from here within the last quarter second too: two owners
+            int k = own_find(ph, t);
+            uint64_t now = plat_now_ms();
+            if (g_own[k].sent_ms && now - g_own[k].sent_ms < 250) {
+                if (now - g_own[k].both_ms < 250) g_sy[from].double_ms += (double)(now - g_own[k].both_ms);
+                g_own[k].both_ms = now;
+            }
+            if (g_own[k].heard != from + 1) g_sy[from].owner_changes += g_own[k].heard != 0, g_own[k].heard = from + 1;
+        }
         own_heard(ph, from, t);
         plat_mutex_unlock(&g_lock);
     }
@@ -9161,6 +9214,7 @@ static void net_thread(void *arg) {
                     n += flux_lines(out + n, sizeof out - n - 1, tn);         // its enemies' things (TASK-045)
                 }
                 out[n] = 0;
+                sy_out(out, n);
                 if (n && !send_all(fd, out)) break;
                 if (world_ref()) {   // TASK-117: we are the world reference: our clock each second, our weather
                     static char wbuf[65536];   // the whole weather is ~38 KB

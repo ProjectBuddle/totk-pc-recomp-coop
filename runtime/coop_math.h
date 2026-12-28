@@ -5,6 +5,11 @@
 #include <math.h>
 #include <string.h>
 
+static inline float dist3(const float a[3], const float b[3]) {
+    float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return sqrtf(x * x + y * y + z * z);
+}
+
 // quaternion (x, y, z, w) from a row-major 3x3 rotation; transposed if t
 static inline void mat_quat(const float r[9], int t, float q[4]) {
     float m[9];
