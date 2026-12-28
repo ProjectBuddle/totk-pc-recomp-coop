@@ -38,6 +38,7 @@ typedef struct {
     double miss_since;   // TASK-088: since when no actor here (the fallback)
     int sheld;           // PROP-011: the sender's player holds it (Ultrahand/Recall) - its last line said so
     int left;            // the sender left: nobody's, until another player's line takes it on (p2_players_left)
+    int old;             // the sender only passed on where an earlier session left it ("y s")
     double expect_until;   // a split or a bond says whose it is: until then (wall s) sender counts though the ring is empty
     double rest_since;     // the owner's is at rest since then (wall s), this copy still on its way there
     double sgrab_t;      // sender's grab timestamp (sender wall s) for simultaneous grab tie-break
@@ -70,18 +71,19 @@ static void p2_mine_drop_locked(uint64_t ph) { for (int i = 0; i < g_np2_mine; i
 static void p2_mine_drop(uint64_t ph) { plat_mutex_lock(&g_lock); p2_mine_drop_locked(ph); plat_mutex_unlock(&g_lock); }
 
 // Where the things that co-op moved lie now: their last pose at rest, for a player who joins later (p2_say_tick). by: whose game looks
-// after it, -1 one that has left, or an earlier session's. The oldest makes room. Under g_lock.
-typedef struct { uint64_t ph; float p[3], q[4]; int by; } P2Lain;
+// after it, -1 one that has left, or an earlier session's. old: by only passed on where an earlier session left it. The oldest makes room.
+// Under g_lock.
+typedef struct { uint64_t ph; float p[3], q[4]; int by, old; } P2Lain;
 static P2Lain g_p2_lain[P2_MINE_MAX];
 static int g_np2_lain, g_p2_lain_next;
 static double g_p2_say_at;                // tell the others at this time (wall s), 0: nothing to tell
 static P2Lain *p2_lain_find(uint64_t ph) { for (int i = 0; i < g_np2_lain; i++) if (g_p2_lain[i].ph == ph) return &g_p2_lain[i]; return NULL; }
 static void p2_lain_drop(uint64_t ph) { P2Lain *l = p2_lain_find(ph); if (l) l->ph = 0; }   // moved, dead or local: no pose to tell
-static void p2_lain_put(uint64_t ph, const float p[3], const float q[4], int by) {
+static void p2_lain_put(uint64_t ph, const float p[3], const float q[4], int by, int old) {
     P2Lain *l = p2_lain_find(ph);
     if (!l) l = p2_lain_find(0);
     if (!l) l = g_np2_lain < P2_MINE_MAX ? &g_p2_lain[g_np2_lain++] : &g_p2_lain[g_p2_lain_next++ % P2_MINE_MAX];
-    l->ph = ph, l->by = by, memcpy(l->p, p, 12), memcpy(l->q, q, 16);
+    l->ph = ph, l->by = by, l->old = old, memcpy(l->p, p, 12), memcpy(l->q, q, 16);
 }
 static void p2_say_lain(void) {   // a player joined (or this game did, or its world was loaded anew): the network threads too
     plat_mutex_lock(&g_lock);
@@ -521,7 +523,7 @@ static void p2_own_tick(Cpu *c, double wall) {
             memcpy(o->p, p, 12), memcpy(o->q, q, 16);
             if (rest || !o->sent) {
                 plat_mutex_lock(&g_lock);
-                if (rest) p2_lain_put(o->ph, p, q, my_id());
+                if (rest) p2_lain_put(o->ph, p, q, my_id(), 0);
                 else p2_lain_drop(o->ph);
                 plat_mutex_unlock(&g_lock);
             }
@@ -584,7 +586,9 @@ static P2Follow *p2_follow_slot_locked(uint64_t ph) {
 }
 // The players in set are gone, or the session is: their samples count by a clock nobody keeps any more, so nothing is driven by them (the
 // game thread picks up what they moved: p2_players_left). Under g_lock.
+static uint32_t g_sp_authors_left;   // whose things made during play are nobody's now (coop_spawn.inc sp_tick)
 static void p2_senders_gone_locked(uint32_t set) {
+    g_sp_authors_left |= set;
     for (int i = 0; i < g_np2_lain; i++) if (g_p2_lain[i].by >= 0 && (set >> g_p2_lain[i].by & 1)) g_p2_lain[i].by = -1;
     for (int i = 0; i < COOP_PLAYERS; i++) if (set >> i & 1) g_en.clock[i].have = 0;
     for (int i = 0; i < g_np2f; i++) if (g_p2f[i].sender >= 0 && (set >> g_p2f[i].sender & 1)) g_p2f[i].n = g_p2f[i].head = 0, g_p2f[i].sheld = 0, g_p2f[i].expect_until = 0, g_p2f[i].left = 1;
@@ -610,15 +614,15 @@ static void p2_line(const char *line) {
                     &ph, &t, &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3], &rest, &id, &held,
                     &v[0], &v[1], &v[2], &w[0], &w[1], &w[2], &grab_t);
     if (nf < 10 || cb_pose_from(line) != id) return;   // (the relay checked the sender by that same reading)
-    if (id == my_id() || id < 0 || id >= COOP_PLAYERS || !cb_key_ok(ph) || !isfinite(t) || !isfinite(grab_t) || grab_t < 0) return;
+    if (id == my_id() || id < 0 || id >= COOP_PLAYERS || !cb_key_ok(ph) || !(t >= 0 && t < CB_TIME_MAX) || !isfinite(grab_t) || grab_t < 0) return;
     float qq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     for (int k = 0; k < 3; k++) if (!(fabsf(p[k]) < 50000) || !(fabsf(v[k]) < 1000) || !(fabsf(w[k]) < 1000)) return;   // no place in the world
     if (!(qq > 0.8f && qq < 1.2f)) return;
     held = held != 0, rest = rest != 0;
     int theirs = rest;
     if (again) held = 0, rest = 1, nf = 11;
-    double now = p2_wall();
     plat_mutex_lock(&g_lock);
+    double now = p2_wall();
     en_clock_heard(&g_en.clock[id], t * 1000, now * 1000);   // one clock a player, for all their lines (coop_enemy.h)
     // Held here: another game's poses of it move nothing (two holds at once: the "g h" lines settle whose it is, coop_hold.inc)
     for (int k = 0; k < g_np2_held; k++) if (g_p2_held[k] == ph) { plat_mutex_unlock(&g_lock); return; }
@@ -630,8 +634,12 @@ static void p2_line(const char *line) {
         int mine = p2_is_mine_locked(ph) ? 1 : -1, by = my_id(), k = 0;
         P2Lain *l = p2_lain_find(ph);
         while (k < g_np2f && !(g_p2f[k].ph == ph && !g_p2f[k].left)) k++;
-        if (k < g_np2f && mine < 0) mine = 1, by = g_p2f[k].sender;   // another's: they tell of it themselves
-        else if (l && mine < 0) mine = l->by >= 0, by = l->by >= 0 ? l->by : by;
+        const P2Follow *o = k < g_np2f ? &g_p2f[k] : NULL;
+        // Where it lay is old news once it moves: here, in the hands of anybody, or in the game this copy follows.
+        if ((mine > 0 && !l) || hold_mover(ph, now) >= 0 ||
+            (mine < 0 && o && o->n && !o->ring[(o->head + P2_RING - 1) % P2_RING].rest && now - o->last_rx < P2_LOST_S)) { plat_mutex_unlock(&g_lock); return; }
+        if (o && mine < 0) mine = !o->old, by = o->sender;   // another's: they tell of it themselves
+        else if (l && mine < 0) mine = l->by >= 0 && !l->old, by = l->by >= 0 ? l->by : by;
         if (by != id || p2_is_mine_locked(ph))
             if (!cb_said_again(mine, by, theirs, id)) { plat_mutex_unlock(&g_lock); return; }
         p2_mine_drop_locked(ph);
@@ -651,7 +659,7 @@ static void p2_line(const char *line) {
             f->expect_until = 0, p2_awake(f);
         }
         if (!rest || f->left) p2_awake(f);   // (another's now: also a pose at rest is a new one)
-        if (rest) p2_lain_put(ph, p, q, id);
+        if (rest) p2_lain_put(ph, p, q, id, again && !theirs);
         else if (!f->n || f->ring[(f->head + P2_RING - 1) % P2_RING].rest) p2_lain_drop(ph);
         P2Sample *s = &f->ring[f->head];
         s->t = t, memcpy(s->p, p, 12), memcpy(s->q, q, 16), s->rest = rest;
@@ -660,7 +668,7 @@ static void p2_line(const char *line) {
         else memset(s->v, 0, 12), memset(s->w, 0, 12);
         f->head = (f->head + 1) % P2_RING;
         if (f->n < P2_RING) f->n++;
-        f->last_rx = now, f->sender = id, f->sheld = held, f->sgrab_t = grab_t, f->left = 0;
+        f->last_rx = now, f->sender = id, f->sheld = held, f->sgrab_t = grab_t, f->left = 0, f->old = again && !theirs;
     }
     plat_mutex_unlock(&g_lock);
 }
@@ -1080,7 +1088,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
         float e[3] = {p0[0] - cp[0], p0[1] - cp[1], p0[2] - cp[2]};   // how far off it is now: not the step it is about to make
         cb_turn(cq, q0, turn);
         CbDrive way = g->d;
-        *g = (P2Go){.i = i, .rest = rest, .err = cb_len(e), .turn = cb_len(turn), .shown = wall - tt, .d = way};
+        *g = (P2Go){.i = i, .rest = rest, .err = cb_len(e), .turn = cb_len(turn), .shown = wall - tt - (g_en.clock[f->sender].have ? en_clock_off(&g_en.clock[f->sender]) / 1000 : 0), .d = way};
         memcpy(g->tp, p0, 12), memcpy(g->tq, q0, 16), memcpy(g->cp, cp, 12), memcpy(g->cq, cq, 16);
         if (g->err > f->err_max) f->err_max = g->err;
         f->frames++;

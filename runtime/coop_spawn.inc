@@ -398,8 +398,9 @@ static void sp_line(const char *line) {
     unsigned long long key = 0;
     int author = -1;
     float p[3] = {0}, q[4] = {0, 0, 0, 1};
-    if (sscanf(line, "w %c %llx %d %47s %f %f %f %f %f %f %f", &op, &key, &author, name, &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3]) < 3 ||
-        author == my_id() || author < 0 || author >= COOP_PLAYERS || (op != '+' && op != '-' && op != '=') || !sane3(p, 3, WORLD_M) || !sane3(q, 4, 1.1f))
+    int got = sscanf(line, "w %c %llx %d %47s %f %f %f %f %f %f %f", &op, &key, &author, name, &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3]);
+    float qq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (got < 3 || (op != '-' && (got < 11 || !(qq > 0.8f && qq < 1.2f) || !en_plain(name))) || author == my_id() || author < 0 || author >= COOP_PLAYERS || (op != '+' && op != '-' && op != '=') || !sane3(p, 3, WORLD_M) || !sane3(q, 4, 1.1f))
         return;
     plat_mutex_lock(&g_lock);
     if (op != '-' && (solo_key_skip_locked(key) || solo_pos(p) >= 0)) {   // TASK-169: in an active single-player area / local here
@@ -478,9 +479,13 @@ static void sp_tick(Cpu *c, double wall) {
     nin = g_sp_nin;
     memcpy(in, g_sp_in, sizeof in[0] * (size_t)nin);
     g_sp_nin = 0;
+    uint32_t left = g_sp_authors_left;
+    g_sp_authors_left = 0;
     int in_map[64];
     for (int i = 0; i < nin; i++) in_map[i] = sp_author_in_map_locked(in[i].author, t);
     plat_mutex_unlock(&g_lock);
+    for (int i = 0; left && i < g_nsp; i++)   // nobody's, until its player is back: only its maker takes a thing away
+        if (g_sp[i].kind == SP_COPY && g_sp[i].author >= 0 && left >> g_sp[i].author & 1) g_sp[i].author = -1;
     for (int i = 0; i < nmade; i++) {
         sp_pm_put(&made[i]);
         if (made[i].tag == SP_TAG_POUCH) rt_log("coop: spawns: the pouch made actor %#llx: shared once it is live", (unsigned long long)made[i].a);
@@ -514,7 +519,7 @@ static void sp_tick(Cpu *c, double wall) {
             continue;
         }
         if (s) {
-            if (s->kind == SP_COPY) s->author = in[i].author;   // (the same player under a new number, after a reconnect)
+            if (s->kind == SP_COPY && s->author < 0) s->author = in[i].author;   // (its player under a new number, after a reconnect)
             continue;
         }
         if (!sp_kind_ok(in[i].name)) { sp_skip_log(in[i].key, in[i].author, in[i].name, 5, 0); continue; }
@@ -589,6 +594,7 @@ static void sp_fallback(Cpu *c, uint64_t key, const float p[3], const float q[4]
         if (g_sp_named[k].key == key && t - g_sp_named[k].at < 30) { snprintf(name, sizeof name, "%s", g_sp_named[k].name); break; }
     in_map = sp_author_in_map_locked(author, t);
     plat_mutex_unlock(&g_lock);
+    if (!sp_kind_ok(name)) return;
     if (rule_own_placed(name)) return;   // every player's own: this one has taken theirs, a copy would only hang there for good
     if (!name[0] || !in_map) return;   // not named yet (it comes every 2 s while held), or another map
     for (int k = 0; k < 32; k++) if (g_sp_gone[k].key == key && wall - g_sp_gone[k].at < SP_REGONE_S) return;

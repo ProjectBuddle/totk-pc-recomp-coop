@@ -175,6 +175,7 @@ class CoopProtocolTest(unittest.TestCase):
         c2, c3, c4 = clients
 
         # Verify spatial M - tolerance (<1.0m) removes cached stamp
+        c1.send('M + 1 aabbccdd nan 200.0'), c1.send('Q 1 5 nan 0 0')   # no place in the world: not kept for who joins
         c2.send('M - aabbccdd 100.4 199.7')
         time.sleep(0.08)
 
@@ -192,7 +193,7 @@ class CoopProtocolTest(unittest.TestCase):
         c1b.wait_for(lambda l: l == 'G!')
         c1b.pump(0.1)
         self.assertIn('G 1234abcd 1', c1b.lines)
-        self.assertFalse(any(l.startswith('M + 1 aabbccdd') for l in c1b.lines))
+        self.assertFalse(any(l.startswith(('M + 1 aabbccdd', 'Q 1 ')) for l in c1b.lines))
         self.assertFalse(any(l.startswith('T 11223344') for l in c1b.lines))
 
     def test_02_protocol_version_rejection(self):

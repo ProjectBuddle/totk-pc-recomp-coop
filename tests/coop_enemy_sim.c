@@ -605,12 +605,21 @@ static void t_by_hand(void) {
     en_own_hit(s, r, &blow, ms);
     CHECK(said("E k b 2 p00000000000000aa ") == 1, "everyone near is told how it was hit");
     en_own_hit(s, r, &blow, ms + 10), CHECK(said("E k ") == 1, "not every frame");
+    {   // the arrow, and a frame later what was on it
+        static EnSession o;
+        o.send = note_line, en_init(&o, 9), en_join(&o, 2, ms), en_player(&o, 1, 1, 1, at, ms);
+        EnRec *e = en_seen(&o, 1, 0xab, "Enemy_Test", at, q, 100, 100, ms);
+        EnHit arrow = blow, burst = blow;
+        arrow.elem = 0, burst.elem = 0x4;
+        en_own_hit(&o, e, &arrow, ms), en_own_hit(&o, e, &burst, ms + 16), en_own_hit(&o, e, &burst, ms + 30);
+        CHECK(said("E k b 2 p00000000000000ab ") + said("E k 2 2 p00000000000000ab ") == 2, "the burst as well, once");
+    }
     {   // the other way round: only for what this game runs, and only when it makes sense
         static EnSession o;
         o.send = note_line, en_init(&o, 9), en_join(&o, 0, ms);
         EnRec *mine = en_seen(&o, 1, 0xaa, "Enemy_Test", at, q, 100, 100, ms);
         char k[EN_LINE], bad[EN_LINE];
-        for (int i = 0; i < g_nsaid; i++) if (!strncmp(g_said[i], "E k", 3)) snprintf(k, sizeof k, "%.*s", (int)strcspn(g_said[i], "\n"), g_said[i]);
+        for (int i = 0; i < g_nsaid; i++) if (strstr(g_said[i], "E k ") && strstr(g_said[i], "aa ")) snprintf(k, sizeof k, "%.*s", (int)strcspn(g_said[i], "\n"), g_said[i]);
         mine->gen = 2, en_line(&o, k, 2, ms), CHECK(!en_hit_next(&o, &got), "an earlier life");
         mine->gen = 1, en_line(&o, k, 2, ms);
         CHECK(en_hit_next(&o, &got) == mine && got.type == 8 && got.elem == 0x20 && got.attr == 0x800000000000ull && got.from[2] == 5 && got.vel[0] == -10, "as it was sent");
@@ -620,6 +629,8 @@ static void t_by_hand(void) {
         int n = 0;
         while (en_hit_next(&o, &got)) n++;
         CHECK(n == EN_HITS, "%d", n);
+        en_line(&o, k, 2, ms), mine->gen = 2, CHECK(!en_hit_next(&o, &got), "it came back meanwhile: a blow for its last life");
+        mine->gen = 1, en_line(&o, k, 2, ms), en_join(&o, 0, ms), CHECK(!en_hit_next(&o, &got), "a blow of an earlier session");
     }
     CHECK(en_life(s, r, 90, ms) == 90 && said("H ") == 1, "my hit: said %d times", said("H "));
     en_tick(s, ms + 200), CHECK(said("H ") == 1, "too early to say it again");

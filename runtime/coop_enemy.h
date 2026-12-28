@@ -77,6 +77,7 @@ typedef struct {
 static inline double en_clock_off(const EnClock *c) { return c->lo[0] < c->lo[1] ? c->lo[0] : c->lo[1]; }
 static inline void en_clock_heard(EnClock *c, double sent, double now) {
     double o = now - sent;
+    if (!isfinite(o)) return;
     if (!c->have || fabs(o - en_clock_off(c)) > 20000) {   // new, or their game started again
         *c = (EnClock){.have = 1, .lo = {o, o}, .lo_at = now, .delay = 100, .slewed_at = now};
         return;
@@ -108,7 +109,7 @@ typedef struct { double ms; float pos[3], q[4]; uint32_t jump; } EnSample;
 // at: from the enemy's place; from: where the attacker stood. The life it took goes by the totals, not by this.
 typedef struct {
     int type, intensity, heavy, knock, elem;
-    uint32_t tag, part[2];       // the attack's kind; which of the enemy's bodies was touched
+    uint32_t tag, part[2];       // the attack's kind; the physics layer of the body it touched, and that layer's mask
     uint64_t attr;
     float impulse, dir[3], at[3], vel[3], from[3];
 } EnHit;
@@ -148,7 +149,8 @@ typedef struct {
     uint32_t jump;
     uint64_t both_at;            // another game's poses for one I run last came
     int resting, offers;
-    uint64_t own_ms, blow_ms;    // an attack of this player's landed on it here; the last one told to the others
+    uint64_t own_ms, blow_ms;    // an attack of this player's landed on it here; the last one told to the others,
+    int blow_elem, blow_knock;   //   and what it did
 } EnRec;
 
 typedef struct {
@@ -174,7 +176,7 @@ struct EnSession {
     float keep_m;                // EN_KEEP_M (test runs shorten it)
     int hold_ms;
     uint64_t stopped;            // since when this game's world stands still (Game Over, a film, a loading screen); 0: it runs
-    struct { EnRec *r; EnHit h; } hit[EN_HITS];   // others' attacks, for the game (en_hit_next)
+    struct { EnRec *r; uint64_t key; uint32_t gen; EnHit h; } hit[EN_HITS];   // others' attacks, for the game (en_hit_next)
     int nhit;
     void (*send)(void *ctx, uint32_t to, const char *line, size_t n);   // a whole line with its newline
     void *ctx;
@@ -276,7 +278,11 @@ static inline uint32_t en_in_range(const EnSession *s, const float pos[3], float
 static inline void en_own_hit(EnSession *s, EnRec *r, const EnHit *h, uint64_t ms) {
     r->own_ms = ms;
     uint32_t to = en_in_range(s, r->pos, EN_RANGE_M) | (en_theirs(s, r) ? 1u << r->owner : 0);
-    if (s->me < 0 || !to || r->end != EN_ALIVE || r->boss || !h || (r->blow_ms && en_ago(ms, r->blow_ms) < EN_BLOW_MS)) return;
+    if (s->me < 0 || !to || r->end != EN_ALIVE || r->boss || !h) return;
+    // One swing touches it with several shapes: told once. Not so the burst of what is on an arrow, right after the arrow itself.
+    int more = (h->elem & ~r->blow_elem) || h->knock > r->blow_knock;
+    if (r->blow_ms && en_ago(ms, r->blow_ms) < EN_BLOW_MS) { if (!more) return; r->blow_elem |= h->elem, r->blow_knock = h->knock > r->blow_knock ? h->knock : r->blow_knock; }
+    else r->blow_elem = h->elem, r->blow_knock = h->knock;
     r->blow_ms = ms;
     char line[512], id[24];
     en_id(id, sizeof id, r);
@@ -290,8 +296,9 @@ static inline EnRec *en_hit_next(EnSession *s, EnHit *h) {   // the next attack 
     while (s->nhit > 0) {
         EnRec *r = s->hit[0].r;
         *h = s->hit[0].h;
+        int same = r->key == s->hit[0].key && r->gen == s->hit[0].gen;
         memmove(s->hit, s->hit + 1, sizeof s->hit[0] * (size_t)--s->nhit);
-        if (r->used && r->here && r->end == EN_ALIVE) return r;
+        if (same && r->used && r->here && r->end == EN_ALIVE && !r->boss) return r;
     }
     return NULL;
 }
@@ -494,7 +501,7 @@ static inline void en_player(EnSession *s, int id, int here, int known, const fl
 // This game is in a session as player `id` (-1: in none any more). What the last one said is not carried over: the
 // others' word on every enemy wins over mine for EN_JOIN_MS, then what nobody runs is claimed.
 static inline void en_join(EnSession *s, int id, uint64_t ms) {
-    s->me = id >= 0 && id < EN_PLAYERS ? id : -1, s->join_ms = ms, s->tokens = 0;
+    s->me = id >= 0 && id < EN_PLAYERS ? id : -1, s->join_ms = ms, s->tokens = 0, s->nhit = 0;
     memset(s->pl, 0, sizeof s->pl), memset(s->clock, 0, sizeof s->clock);
     for (int i = 0; i < EN_MAX; i++) {
         EnRec *r = &s->e[i];
@@ -515,7 +522,7 @@ static inline void en_map(EnSession *s, uint32_t map, uint64_t ms) {   // this g
         if (r->used && r->here && en_mine(s, r)) en_gone(s, r, ms);
         r->used = 0;
     }
-    s->map = map, s->join_ms = ms;
+    s->map = map, s->join_ms = ms, s->nhit = 0;
     memset(s->pl, 0, sizeof s->pl);
 }
 static inline void en_blood_moon(EnSession *s) {   // what was beaten may come back, as a new life
@@ -622,9 +629,10 @@ static inline int en_parse(const char *line, EnLine *l) {
     }
     if (l->kind == 'k') {
         EnHit *h = &l->hit;
-        h->type = en_int(&r, 0, 255), h->intensity = en_int(&r, 0, 255), h->heavy = en_int(&r, 0, 255), h->knock = en_int(&r, 0, 255), h->elem = en_int(&r, 0, 65535);
+        h->type = en_int(&r, 0, 63), h->intensity = en_int(&r, 0, 15), h->heavy = en_int(&r, 0, 15), h->knock = en_int(&r, 0, 15),   // the game's enums
+         h->elem = en_int(&r, 0, 65535);
         h->tag = (uint32_t)en_u64(&r, 16, UINT32_MAX);
-        for (int i = 0; i < 2; i++) h->part[i] = (uint32_t)en_u64(&r, 16, UINT32_MAX);
+        h->part[0] = (uint32_t)en_u64(&r, 16, 63), h->part[1] = (uint32_t)en_u64(&r, 16, UINT32_MAX);
         h->attr = en_u64(&r, 16, UINT64_MAX), h->impulse = en_float(&r, 1e5f);
         for (int i = 0; i < 3; i++) h->dir[i] = en_float(&r, 1.01f);
         for (int i = 0; i < 3; i++) h->at[i] = en_float(&r, 100);
@@ -644,7 +652,7 @@ static inline int en_parse(const char *line, EnLine *l) {
         l->maker = en_u64(&r, 16, UINT64_MAX);
     }
     if (l->kind != 'H' && l->kind != 'p' && l->kind != 'k') {
-        l->base = en_int(&r, 0, EN_LIFE_MAX), l->bver = (uint32_t)en_u64(&r, 10, UINT32_MAX);
+        l->base = en_int(&r, 0, EN_LIFE_MAX), l->bver = (uint32_t)en_u64(&r, 10, EN_EPOCH_MAX);
         for (int i = 0; i < EN_PLAYERS; i++) l->dealt[i] = en_int(&r, 0, EN_LIFE_MAX);
     }
     if (l->kind == 's' || l->kind == 'h') {
@@ -752,7 +760,7 @@ static inline int en_line(EnSession *s, const char *line, int sender, uint64_t m
         return 1;
     }
     if (l.kind == 'k') {
-        if (l.gen == r->gen && r->here && r->end == EN_ALIVE && !r->boss && s->nhit < EN_HITS) s->hit[s->nhit].r = r, s->hit[s->nhit++].h = l.hit;
+        if (l.gen == r->gen && r->here && r->end == EN_ALIVE && !r->boss && s->nhit < EN_HITS) s->hit[s->nhit].r = r, s->hit[s->nhit].key = r->key, s->hit[s->nhit].gen = r->gen, s->hit[s->nhit++].h = l.hit;
         return 1;
     }
     // x: an end

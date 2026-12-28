@@ -378,6 +378,7 @@ void coop_rewards_line(const char *line) {
     char src, kind, name[64];
     int n;
     if (!R.on || sscanf(line, "q %x %c %c %63s %d %x", &q, &src, &kind, name, &n, &rid) < 5 || (src != 'e' && src != 't' && src != 'a')) return;
+    if (!strchr("irp-", kind) || n < 0 || n > 100000) return;   // no quest pays that
     if (src == 't') rid = 0;   // the static list is one record, whoever sends it
     plat_mutex_lock(&rl);
     if (find_known(q, src, rid, kind, name) < 0 && add_known(q, src, rid, kind, name, n) >= 0)

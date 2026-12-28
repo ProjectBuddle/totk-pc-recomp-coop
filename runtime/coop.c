@@ -6552,7 +6552,7 @@ static void arrow_copy_end(Cpu *c, uint64_t a, const float p[3]) {
 // coop/re/task134-hits/report.md). Job threads: no g_lock on the gate's path, only the snapshots items_tick writes.
 static uint64_t g_eshot_snap[SHOTS_IN];   // coop_shots.inc: a copy's shot standing for its owner's
 static int enemy_copy_attacks(uint64_t att);   // coop_enemies.inc
-static void enemy_hit_filled(const uint8_t *r, uint64_t tgt);
+static void enemy_hit_filled(const uint8_t *r, uint64_t att, uint64_t tgt);
 static int snap_has(const uint64_t *v, int n, uint64_t a) {
     for (int k = 0; a && k < n; k++)
         if (__atomic_load_n(&v[k], __ATOMIC_RELAXED) == a) return 1;
@@ -6583,7 +6583,7 @@ int coop_hit_refused(uint64_t att, uint64_t tgt, uint64_t sensor) {
 void coop_hit_filled_by(uint64_t rec, uint64_t att, uint64_t tgt) {
     uint8_t r[0x1c0];
     if (!g_role || !rec || !att || !tgt || !rd(rec, r, sizeof r)) return;
-    enemy_hit_filled(r, tgt);
+    enemy_hit_filled(r, att, tgt);
     if (!items_on()) return;
     int k = 0;
     while (k < PEER_N && __atomic_load_n(&g_pa[k].actor, __ATOMIC_RELAXED) != tgt) k++;

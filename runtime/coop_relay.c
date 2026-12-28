@@ -564,6 +564,8 @@ int relay_cache_file(const char *path) {
     return 1;
 }
 
+static int in_world(float v) { return fabsf(v) < 50000; }   // (false for a NaN)
+
 // A cached line type (above): into the cache (the caller holds g_cachelk). 1: it is one (it goes to the players that have
 // their catch-up, not to the others: they get it with the cache), 0: route it as any other line.
 static int cache_take(const char *s, size_t len) {
@@ -589,6 +591,7 @@ static int cache_take(const char *s, size_t len) {
         float sx = 0, sz = 0;
         unsigned stype = 0;
         if (sscanf(s, "M + %x %x %f %f", &x, &stype, &sx, &sz) == 4) {
+            if (!in_world(sx) || !in_world(sz)) return 0;
             // Remove any existing stamp at the same type & position within 1.0 m before inserting
             for (int j = 0; j < g_stamps.n;) {
                 unsigned et = 0; float ex = 0, ez = 0;
@@ -623,7 +626,11 @@ static int cache_take(const char *s, size_t len) {
     }
     case 'Q':
         if (sscanf(s, "Q %d", &i) != 1) return 0;
-        if (strstr(s, " -")) set_del(&g_pins, (unsigned long long)i);
+        char word[8] = "";
+        unsigned colour = 0;
+        float at[3] = {0};
+        if (sscanf(s, "Q %d %7s", &i, word) == 2 && !strcmp(word, "-")) set_del(&g_pins, (unsigned long long)i);
+        else if (sscanf(s, "Q %d %x %f %f %f", &i, &colour, &at[0], &at[1], &at[2]) != 5 || !in_world(at[0]) || !in_world(at[1]) || !in_world(at[2])) return 0;
         else set_put(&g_pins, (unsigned long long)i, s, len);
         return 1;
     case 'D':

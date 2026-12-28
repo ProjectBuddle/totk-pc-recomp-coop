@@ -950,11 +950,8 @@ static void host_hit_fill(Cpu *c) {
 // runs is added there, so the game itself plays the stagger, the knock-back, the freezing.
 void coop_hits_add(uint64_t actor, uint64_t list);
 static void host_hit_list(Cpu *c) {
-    uint64_t keep[32], nzcv = c->nzcv, list = c->x[8];
-    __uint128_t vkeep[32];
-    memcpy(keep, c->x, sizeof keep), memcpy(vkeep, c->v, sizeof vkeep);
-    coop_hits_add(*(volatile uint64_t *)(uintptr_t)(c->x[19] + 0x18), list);
-    memcpy(c->x, keep, sizeof keep), memcpy(c->v, vkeep, sizeof vkeep), c->nzcv = nzcv;
+    uint64_t list = c->x[8];
+    coop_hits_add(*(volatile uint64_t *)(uintptr_t)(c->x[19] + 0x18), list);   // (no guest code: the registers stay)
     c->x[8] = *(volatile uint32_t *)(uintptr_t)(list + 0x18);
 }
 

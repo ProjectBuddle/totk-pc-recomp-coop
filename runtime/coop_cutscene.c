@@ -268,8 +268,8 @@ void coop_cutscene_init(int my_id) {
 // A session began or ended: nobody else's cutscene counts any more, and lines not sent yet were for the old one. A cutscene
 // running here is entered again at the next tick, so the new session's players hear of it (under this game's new id).
 void coop_cutscene_reset(void) {
-    uint64_t now = plat_now_ms();
     plat_mutex_lock(&g_cs_lock);
+    uint64_t now = plat_now_ms();
     memset(g_peers, 0, sizeof g_peers);
     memset(g_peer_vid, 0, sizeof g_peer_vid);
     if (g_local_in_event) g_local_left_ms = now;   // protected until that tick
@@ -289,8 +289,8 @@ void coop_cutscene_reset(void) {
 
 void coop_cutscene_player_left(int id) {
     if (id < 0 || id >= COOP_PLAYERS) return;
-    uint64_t now = plat_now_ms();
     plat_mutex_lock(&g_cs_lock);
+    uint64_t now = plat_now_ms();
     memset(&g_peers[id], 0, sizeof g_peers[id]);
     if (g_peer_vid[id].on && g_vid.on && g_peer_vid[id].hash == g_vid.hash)
         rt_log("coop: cutscene: player %d disconnected mid-video (%s): recomputing skip quorum", id, g_vid.name);
@@ -407,8 +407,8 @@ size_t coop_cutscene_lines(char *out, size_t cap) {
     // video hears of it with the next one. They go before the queued lines, so a vote never comes before its video.
     char mv[256];
     int m = 0;
-    uint64_t now = plat_now_ms();
     plat_mutex_lock(&g_cs_lock);
+    uint64_t now = plat_now_ms();
     if (g_vid_gone[0]) m += snprintf(mv + m, sizeof mv - (size_t)m, "e m %d %s 0 0\n", g_my_id, g_vid_gone);
     if (g_vid.on && now >= g_vid_next_ms) {
         int64_t pts = g_vid.pts_ms + (int64_t)(now - g_vid.at_ms);
@@ -437,8 +437,8 @@ void coop_cutscene_line(const char *line) {
     unsigned hash = 0;
     long long pts = 0;
     char flow[64] = "";
-    uint64_t now = plat_now_ms();
     plat_mutex_lock(&g_cs_lock);
+    uint64_t now = plat_now_ms();
     if (op == 's' && sscanf(line + 4, "%d %x %d %63s", &pid, &hash, &flag, flow) >= 3 && pid >= 0 && pid < COOP_PLAYERS && pid != g_my_id) {
         g_peers[pid].in_event = 1;
         g_peers[pid].hash = hash;
@@ -492,8 +492,8 @@ void coop_cutscene_line(const char *line) {
 void coop_cutscene_input_filter(uint64_t *buttons) {
     if (!buttons || !cutscene_sync_enabled()) return;
     uint64_t b = *buttons;
-    uint64_t now = plat_now_ms();
     plat_mutex_lock(&g_cs_lock);
+    uint64_t now = plat_now_ms();
     uint64_t prev = g_prev_buttons;
     g_prev_buttons = b;
 
@@ -568,8 +568,8 @@ void coop_cutscene_input_filter(uint64_t *buttons) {
 
 int coop_cutscene_protected(void) {
     if (!cutscene_sync_enabled()) return 0;
-    uint64_t now = plat_now_ms();
     plat_mutex_lock(&g_cs_lock);
+    uint64_t now = plat_now_ms();
     int prot = g_local_in_event || (g_local_left_ms && now - g_local_left_ms < PROTECT_GRACE_MS);
     plat_mutex_unlock(&g_cs_lock);
     return prot;
