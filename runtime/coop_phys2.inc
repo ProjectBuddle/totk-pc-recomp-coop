@@ -51,8 +51,6 @@ typedef struct { uint64_t ph, a; double still_since, named_at, grab_t, prev_t; f
 
 static P2Follow g_p2f[P2_MAX];   // under g_lock (lines arrive on the network threads)
 static int g_np2f;
-static double g_p2_off[COOP_PLAYERS];   // per-peer clock offset + min travel time (under g_lock)
-static int g_p2_off_have[COOP_PLAYERS];
 static P2Own g_p2o[P2_MAX];      // the game thread only
 static uint64_t g_p2_held[P2_MAX];   // placements this game's player holds now (under g_lock; lines for them are dropped)
 static int g_np2_held;
@@ -171,6 +169,12 @@ static int g_p2_on = -1;
 static double g_p2_delay = 0.1;
 
 static double p2_wall(void) { return (double)plat_now_ns() / 1e9; }
+// How far behind this game's clock player id's things are shown, s: their clock's offset, and as long as their line needs for its poses to
+// be there in time (its jitter; never less than g_p2_delay). Under g_lock.
+static double p2_behind(int id) {
+    const EnClock *c = &g_en.clock[id];
+    return c->have ? (en_clock_off(c) + (c->delay > g_p2_delay * 1000 ? c->delay : g_p2_delay * 1000)) / 1000 : g_p2_delay;
+}
 static int p2_enabled(void) {
     if (g_p2_on < 0) {
         const char *e = cfg_get("TOTK_COOP_P2"), *d = cfg_get("TOTK_COOP_P2_DELAY");
@@ -553,7 +557,7 @@ static P2Follow *p2_follow_slot_locked(uint64_t ph) {
 // The players in set are gone, or the session is: their samples count by a clock nobody keeps any more, so nothing is driven by them (the
 // game thread picks up what they moved: p2_players_left). Under g_lock.
 static void p2_senders_gone_locked(uint32_t set) {
-    for (int i = 0; i < COOP_PLAYERS; i++) if (set >> i & 1) g_p2_off_have[i] = 0;
+    for (int i = 0; i < COOP_PLAYERS; i++) if (set >> i & 1) g_en.clock[i].have = 0;
     for (int i = 0; i < g_np2f; i++) if (g_p2f[i].sender >= 0 && (set >> g_p2f[i].sender & 1)) g_p2f[i].n = g_p2f[i].head = 0, g_p2f[i].sheld = 0, g_p2f[i].expect_until = 0, g_p2f[i].left = 1;
 }
 static void p2_awake(P2Follow *f) { f->resting = 0, f->rest_since = 0, f->rest_written = 0; }   // it is driven to its owner's pose again, at rest or not
@@ -583,9 +587,7 @@ static void p2_line(const char *line) {
     held = held != 0, rest = rest != 0;
     double now = p2_wall();
     plat_mutex_lock(&g_lock);
-    double off = now - t;
-    if (!g_p2_off_have[id] || off < g_p2_off[id]) g_p2_off[id] = off, g_p2_off_have[id] = 1;
-    else g_p2_off[id] += (off - g_p2_off[id]) * 0.002;   // gentle EMA clock-skew tracking per peer
+    en_clock_heard(&g_en.clock[id], t * 1000, now * 1000);   // one clock a player, for all their lines (coop_enemy.h)
     // Held here: another game's poses of it move nothing (two holds at once: the "g h" lines settle whose it is, coop_hold.inc)
     for (int k = 0; k < g_np2_held; k++) if (g_p2_held[k] == ph) { plat_mutex_unlock(&g_lock); return; }
     if (solo_key_skip_locked(ph)) { plat_mutex_unlock(&g_lock); return; }   // TASK-169: local here
@@ -618,7 +620,8 @@ static void p2_push_line(const char *line) {
     unsigned long long ph;
     float dv[3];
     int id = -1;
-    if (sscanf(line, "z %llx %f %f %f %d", &ph, &dv[0], &dv[1], &dv[2], &id) < 4 || id == my_id()) return;
+    if (sscanf(line, "z %llx %f %f %f %d", &ph, &dv[0], &dv[1], &dv[2], &id) != 5 || id == my_id() || id < 0 || id >= COOP_PLAYERS || !cb_key_ok(ph) ||
+        !sane3(dv, 3, 200)) return;
     plat_mutex_lock(&g_lock);
     if (solo_key_skip_locked(ph)) { plat_mutex_unlock(&g_lock); return; }   // TASK-169: local here
     if (g_np2_push < 32) g_p2_push[g_np2_push].ph = ph, memcpy(g_p2_push[g_np2_push].dv, dv, 12), g_p2_push[g_np2_push].at = p2_wall(), g_np2_push++;
@@ -675,7 +678,7 @@ static int p2_owner_pose(uint64_t key, double wall, float m[12]) {
     plat_mutex_lock(&g_lock);
     for (int i = 0; i < g_np2f && !have; i++) {
         const P2Follow *f = &g_p2f[i];
-        if (f->ph == key && f->sender >= 0 && f->sender < COOP_PLAYERS && g_p2_off_have[f->sender]) have = p2_at(f, wall - g_p2_off[f->sender] - g_p2_delay, p, q, &rest);
+        if (f->ph == key && f->sender >= 0 && f->sender < COOP_PLAYERS && g_en.clock[f->sender].have) have = p2_at(f, wall - p2_behind(f->sender), p, q, &rest);
     }
     plat_mutex_unlock(&g_lock);
     if (!have) return 0;
@@ -854,13 +857,11 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
     int ngo = 0;
     static P2Follow work[P2_MAX];
     static int done[P2_MAX], fresh[P2_MAX];   // fresh: its actor was found this frame
-    double offs[COOP_PLAYERS];
-    int off_have[COOP_PLAYERS];
+    double behind[COOP_PLAYERS];
     plat_mutex_lock(&g_lock);
     int n = g_np2f;
     memcpy(work, g_p2f, sizeof work[0] * (size_t)n);
-    memcpy(offs, g_p2_off, sizeof offs);
-    memcpy(off_have, g_p2_off_have, sizeof off_have);
+    for (int i = 0; i < COOP_PLAYERS; i++) behind[i] = p2_behind(i);
     plat_mutex_unlock(&g_lock);
     float link_pos[3] = {0, 0, 0};
     int have_link = game_player_pos(link_pos);
@@ -895,8 +896,8 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
         }
         float tp[3], tq[4], cp[3], cq[4];
         int rest = 0;
-        double off = (f->sender >= 0 && f->sender < COOP_PLAYERS && off_have[f->sender]) ? offs[f->sender] : 0.0;
-        double tt = wall - off - g_p2_delay + dt;   // the owner's time this copy shows at the end of the next step
+        double off = f->sender >= 0 && f->sender < COOP_PLAYERS ? behind[f->sender] : g_p2_delay;
+        double tt = wall - off + dt;   // the owner's time this copy shows at the end of the next step
         int have_target = p2_at(f, tt, tp, tq, &rest);
         int solo_idx = have_target ? solo_pos(tp) : -1;
         if (solo_idx >= 0 ||
@@ -1029,7 +1030,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
         float e[3] = {p0[0] - cp[0], p0[1] - cp[1], p0[2] - cp[2]};   // how far off it is now: not the step it is about to make
         cb_turn(cq, q0, turn);
         CbDrive way = g->d;
-        *g = (P2Go){.i = i, .rest = rest, .err = cb_len(e), .turn = cb_len(turn), .shown = off + tt, .d = way};
+        *g = (P2Go){.i = i, .rest = rest, .err = cb_len(e), .turn = cb_len(turn), .shown = wall - tt, .d = way};
         memcpy(g->tp, p0, 12), memcpy(g->tq, q0, 16), memcpy(g->cp, cp, 12), memcpy(g->cq, cq, 16);
         if (g->err > f->err_max) f->err_max = g->err;
         f->frames++;
@@ -1074,7 +1075,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
         if (wall >= f->log_at && !f->resting) {
             f->log_at = wall + 0.5;
             rt_log("coop: p2: placement %016llx err %.3f m (max %.3f) v %.2f %.2f %.2f |w| %.2f dt %.4f lag %.3f s, %d frames %d snaps, build %d",
-                   (unsigned long long)f->ph, g->err, f->err_max, v[0], v[1], v[2], cb_len(w), dt, wall - g->shown, f->frames, f->snaps, g->build);
+                   (unsigned long long)f->ph, g->err, f->err_max, v[0], v[1], v[2], cb_len(w), dt, g->shown, f->frames, f->snaps, g->build);
             f->err_max = 0;
         }
         if (there && !f->resting) {   // stays a copy at rest: watched for pushes here, followed again when the owner moves it

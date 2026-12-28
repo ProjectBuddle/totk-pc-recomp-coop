@@ -259,7 +259,7 @@ static int sp_author_in_map_locked(int author, double t) {
 static void sp_skip_log(uint64_t key, int author, const char *name, int why, double d) {
     static struct { uint64_t key; int why; } said[64];
     static int next;
-    static const char *const w[] = {"", "its player is not in this map", "registry full", "removed here lately", "too far"};
+    static const char *const w[] = {"", "its player is not in this map", "registry full", "removed here lately", "too far", "not a kind that is shared this way"};
     for (int k = 0; k < 64; k++) if (said[k].key == key && said[k].why == why) return;
     said[next].key = key, said[next].why = why, next = (next + 1) % 64;
     rt_log("coop: spawns: player %d's %s (key %016llx) not made here: %s (%.0f m)", author, name, (unsigned long long)key, w[why], d);
@@ -399,7 +399,7 @@ static void sp_line(const char *line) {
     int author = -1;
     float p[3] = {0}, q[4] = {0, 0, 0, 1};
     if (sscanf(line, "w %c %llx %d %47s %f %f %f %f %f %f %f", &op, &key, &author, name, &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3]) < 3 ||
-        author == my_id() || (op != '+' && op != '-' && op != '='))
+        author == my_id() || author < 0 || author >= COOP_PLAYERS || (op != '+' && op != '-' && op != '=') || !sane3(p, 3, WORLD_M) || !sane3(q, 4, 1.1f))
         return;
     plat_mutex_lock(&g_lock);
     if (op != '-' && (solo_key_skip_locked(key) || solo_pos(p) >= 0)) {   // TASK-169: in an active single-player area / local here
@@ -506,14 +506,18 @@ static void sp_tick(Cpu *c, double wall) {
     for (int i = 0; i < nin; i++) {
         SpThing *s = sp_by_key(in[i].key);
         if (in[i].op == '-') {
-            if (s && s->kind == SP_COPY) {
+            if (s && s->kind == SP_COPY && s->author == in[i].author) {
                 if (s->a && sp_actor(s->key)) actor_delete(c, s->a);
                 rt_log("coop: spawns: %s (key %016llx) gone in player %d's game: our copy deleted", s->name, (unsigned long long)s->key, s->author);
                 sp_drop(s);
             }
             continue;
         }
-        if (s) continue;
+        if (s) {
+            if (s->kind == SP_COPY) s->author = in[i].author;   // (the same player under a new number, after a reconnect)
+            continue;
+        }
+        if (!sp_kind_ok(in[i].name)) { sp_skip_log(in[i].key, in[i].author, in[i].name, 5, 0); continue; }
         if (!in_map[i]) { sp_skip_log(in[i].key, in[i].author, in[i].name, 1, 0); continue; }
         if (g_nsp >= SP_MAX) { sp_skip_log(in[i].key, in[i].author, in[i].name, 2, 0); continue; }
         int recent = 0;
