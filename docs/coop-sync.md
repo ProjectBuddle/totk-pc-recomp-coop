@@ -208,7 +208,7 @@ Ordered by what they did to play. *Read*: found and confirmed in the code. *Seen
 | 13 | A door or lift stays as a player left it who is gone | guests kept a leaver's triggers (read) | let go in every game |
 | 14 | A film's skip vote or a character's words missing | a state heard while the lock was taken could be older than the clock read before it (read) | time is taken under the lock |
 | 15 | A copy stands still for 1.5 s after it appears; far copies jump 13 to 33 m | the wait for its body; poses sent too rarely without a word that it had moved on (seen) | looked for at once; an intended jump is marked |
-| 16 | Traffic: 11 to 13 kB/s for each enemy | everything, 60 times a second, to everyone (seen) | about 1 to 3 kB/s in all in the same fights |
+| 16 | Traffic: 11 to 13 kB/s for each enemy | everything, 60 times a second, to everyone (seen) | about 0.5 to 2.5 kB/s in all with two players, 3 to 9 with three, in the same fights |
 | 17 | A damaged or hostile line could move, remove or hurt things, or put a NaN into the game | numbers and names unchecked in many readers; the relay checked few senders (seen in tests) | every reader checks; the relay checks every line that names a sender |
 
 The points the review started from: clock (5), address as identity (6), lost hits (1), no end (7), guessed ownership (8), starvation (11),
