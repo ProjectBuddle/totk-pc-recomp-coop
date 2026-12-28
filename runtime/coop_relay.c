@@ -1,8 +1,8 @@
 // The co-op relay (TASK-116; coop_relay.h): connections, version check, player ids and the routing of every line, the
 // same in a hosting game and in the stand-alone server. Moved out of coop.c (guest_conn, host_accept, broadcast,
 // broadcast_objects, hit_to_guest, outbox_put of rc1 317e977) without changing what goes where:
-//   - one thread per player reads its lines and sends it what waits in its outbox (OUTBOX bytes; more is dropped and
-//     counted, as before);
+//   - one thread per player reads its lines and sends it what waits in its outbox (coop_outbox.h), waiting for neither; a player
+//     for whom OUTBOX bytes of lines that must arrive pile up is disconnected (it rejoins and gets everything anew);
 //   - the routed line types (ROUTED) go on to every other player as they came; object/map lines (O U R B J i d) only to
 //     players in the line's map or whose map isn't known (TASK-019); a B (map) or f (ground) line goes nowhere unless it
 //     is about the sender's own id;
@@ -18,6 +18,7 @@
 #include "coop_build.h"
 
 #include "coop_net.h"   // TASK-150: sockets, locks, threads on Linux and Windows
+#include "coop_outbox.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -40,8 +41,7 @@
 
 enum {
     MAX_CONNS = 8,          // array size; relay_init's max_conns (3 or 4) is the limit
-    OUTBOX = 4 << 20,       // 4 MiB per player: holds full catch-up + live bursts without dropping G!
-    OUTBOX_VOLATILE = 2 << 20, // volatile P/y lines shed past 2 MiB so reliable lines never drop
+    OUTBOX = 8 << 20,       // per player: a whole catch-up and the lines of a long stall. Poses replace each other (coop_outbox.h)
     IN_BUF = 65536, LINE_MAX_ = 8192,
 };
 #define MAP_KNOWN_S 10.0    // a player's map is taken as known this long after its last B line (coop.c's MAP_KNOWN_S)
@@ -50,14 +50,13 @@ enum {
 
 typedef struct {
     coop_sock fd;
-    int id;
+    int id, made;
     int live;               // atomic: 1 while slot is owned by a live connection
     volatile int kick;      // kick_all; wakes immediately via wake
     coop_mutex lk;
     coop_wake_t wake;       // instant poll wakeup when put() enqueues data or kick_all() fires
-    char *out;
-    size_t nout;
-    unsigned dropped;
+    Outbox out;             // under lk
+    int full;               // OUTBOX reached: disconnected
     char map[64];           // its map from its own B lines (under g_maplk)
     double map_at;
     char held[64];          // the map whose object lines it was last held back from (one log line per change; g_maplk)
@@ -130,11 +129,7 @@ int relay_init(const RelayHooks *hooks, int first_id, int max_conns, int hit_max
     g_hit_max = hit_max, g_send_all = map_send_all;
     g_started = (long long)time(NULL);
     for (int i = 0; i < g_max; i++)
-        if (!g_conn[i].out) {
-            coop_mutex_init(&g_conn[i].lk);
-            coop_wake_init(&g_conn[i].wake);
-            if (!(g_conn[i].out = malloc(OUTBOX))) return 0;
-        }
+        if (!g_conn[i].made) coop_mutex_init(&g_conn[i].lk), coop_wake_init(&g_conn[i].wake), g_conn[i].made = 1;
     return 1;
 }
 
@@ -161,29 +156,17 @@ int relay_count(void) {
     return n;
 }
 
-static int is_volatile_buf(const char *s, size_t n) {
-    // poses, renewed many times a second; but not "y e", which ends a thing once
-    return n > 0 && (*s == 'P' || (*s == 'y' && !(n > 2 && s[2] == 'e')) || (n > 2 && *s == 'j' && s[2] == 'p'));
-}
-
-static int put_ex(Conn *c, const char *s, size_t n, int droppable) {
-    int ok = 0;
-    size_t limit = droppable ? OUTBOX_VOLATILE : OUTBOX;
+static int put(Conn *c, const char *s, size_t n) {
+    int ok = 0, full = 0;
     coop_mutex_lock(&c->lk);
-    if (conn_live(c) && c->out && c->nout + n <= limit) {
-        memcpy(c->out + c->nout, s, n);
-        c->nout += n;
-        ok = 1;
-    } else if (conn_live(c)) {
-        c->dropped++;
+    if (conn_live(c) && !c->full) {
+        ok = ob_put(&c->out, s, n, OUTBOX);
+        if (!ok) c->full = full = 1, c->kick = 1;   // a line that must arrive did not fit: better anew than with a hole in it
     }
     coop_mutex_unlock(&c->lk);
-    if (ok) coop_wake_signal(&c->wake);
+    if (full) g_h.log("coop: player %d reads too slowly: over %d MiB wait for it. Disconnected, to join again", c->id, OUTBOX >> 20);
+    if (ok || full) coop_wake_signal(&c->wake);
     return ok;
-}
-
-static void put(Conn *c, const char *s, size_t n) {
-    (void)put_ex(c, s, n, is_volatile_buf(s, n));
 }
 
 void relay_to(int id, const char *s, size_t n) {
@@ -191,11 +174,21 @@ void relay_to(int id, const char *s, size_t n) {
         if (conn_live(&g_conn[i]) && g_conn[i].id == id) { put(&g_conn[i], s, n); return; }
 }
 
+void relay_queue(int id, size_t *waiting, unsigned *replaced) {
+    *waiting = 0, *replaced = 0;
+    for (int i = 0; i < g_max; i++)
+        if (conn_live(&g_conn[i]) && g_conn[i].id == id) {
+            coop_mutex_lock(&g_conn[i].lk);
+            *waiting = g_conn[i].out.bytes, *replaced = g_conn[i].out.replaced;
+            coop_mutex_unlock(&g_conn[i].lk);
+            return;
+        }
+}
+
 void relay_broadcast(const char *s, size_t n, int except_id) {
     if (!n) return;
-    int vol = is_volatile_buf(s, n);
     for (int i = 0; i < g_max; i++)
-        if (conn_live(&g_conn[i]) && g_conn[i].id != except_id) (void)put_ex(&g_conn[i], s, n, vol);
+        if (conn_live(&g_conn[i]) && g_conn[i].id != except_id) put(&g_conn[i], s, n);
 }
 
 // The map a line is about: its "@<map>" field ("" none).
@@ -753,7 +746,7 @@ static void cache_dump_locked(Conn *c) {
     for (size_t k = 0; k < sizeof sets / sizeof sets[0]; k++)
         for (int i = 0; i < sets[k]->n; i++) PUT("%s\n", sets[k]->e[i].line);
 #undef PUT
-    int enqueued = put_ex(c, b, used, 0);
+    int enqueued = put(c, b, used);
     free(b);
     if (!enqueued) {
         g_h.log("coop: ERROR: player %d catch-up (%zu bytes) did not fit OUTBOX (%d bytes); not marking synced",
@@ -900,20 +893,23 @@ static void conn_main(void *arg) {
     snprintf(hello, sizeof hello, "I %d - v%d\n", c->id, COOP_PROTO);   // TASK-090/091: no save id ("-" for an older guest); TASK-096 version
     event("coop: player %d connected from %s (%d in the game)", c->id, c->addr, relay_count());
     if (g_h.joined) g_h.joined(c->id);
-    char *in = malloc(IN_BUF), *line = malloc(LINE_MAX_), *pend = malloc(OUTBOX + 1);
+    char *in = malloc(IN_BUF), *line = malloc(LINE_MAX_);
     size_t have = 0;
     int proto_ok = 0;   // TASK-096: the player's first line said this version
-    int gone = !in || !line || !pend || !send_text(fd, hello);
+    int gone = !in || !line || !send_text(fd, hello);
+    coop_sock_session(fd);
+    double went_at = mono_s();   // when it last took something, or nothing waited
     while (!gone && !c->kick) {
-        coop_mutex_lock(&c->lk);   // what waits for this player
-        size_t n = c->nout;
-        if (n) memcpy(pend, c->out, n), c->nout = 0;
+        size_t went = 0;
+        coop_mutex_lock(&c->lk);   // what waits for this player: as much as the socket takes now
+        int sent = ob_send(&c->out, fd, &went);
         coop_mutex_unlock(&c->lk);
-        if (n) {
-            if (!send_bytes(fd, pend, n)) break;
-        }
-        if (coop_poll_wake(fd, &c->wake, 50) <= 0) continue;
-        coop_ssize k = coop_recv(fd, in + have, IN_BUF - 1 - have);   // readable: does not block
+        if (sent < 0) break;
+        if (sent || went) went_at = mono_s();
+        else if (mono_s() - went_at > COOP_DEAD_MS / 1000.0) { event("coop: player %d has taken nothing for %d s", c->id, COOP_DEAD_MS / 1000); break; }
+        if (!(coop_poll_io(fd, &c->wake, !sent, 50) & 1)) continue;
+        coop_ssize k = coop_recv(fd, in + have, IN_BUF - 1 - have);
+        if (k < 0 && coop_would_block()) continue;
         if (k <= 0) { gone = 1; break; }
         have += (size_t)k, in[have] = 0;
         char *s = in, *nl;
@@ -1013,11 +1009,11 @@ static void conn_main(void *arg) {
         if (have == IN_BUF - 1) have = 0;
     }
     coop_sock_close(fd);
-    free(in), free(line), free(pend);
-    unsigned dropped_n = 0;
+    free(in), free(line);
     coop_mutex_lock(&c->lk);
-    c->nout = 0;
-    dropped_n = c->dropped;
+    c->full = 1;   // nothing more is put
+    unsigned replaced = c->out.replaced;
+    ob_clear(&c->out);
     coop_mutex_unlock(&c->lk);
     coop_mutex_lock(&g_maplk);
     c->map[0] = 0, c->map_at = 0, c->held[0] = 0, c->name[0] = 0, c->chr[0] = 0;
@@ -1038,7 +1034,7 @@ static void conn_main(void *arg) {
     coop_mutex_lock(&c->lk);
     __atomic_store_n(&c->live, 0, __ATOMIC_RELEASE);
     coop_mutex_unlock(&c->lk);
-    event("coop: player %d gone (%d left; %u sends dropped)", cid, alive, dropped_n);
+    event("coop: player %d gone (%d left; %u old poses replaced before they were sent)", cid, alive, replaced);
     if (was_ref && now_ref >= 0) event("coop: player %d is the world reference now (player %d, the reference, left)", now_ref, cid);
     else if (was_ref) event("coop: no world reference (player %d, the reference, left; nobody else here)", cid);
     if (proto_ok) announce_ref(-1);   // everyone: the reference (perhaps a new one; the new one sends its whole weather on it)
@@ -1054,8 +1050,9 @@ static void relay_accept(coop_sock fd) {
     for (int i = 0; i < g_max; i++) {
         Conn *c = &g_conn[i];
         coop_mutex_lock(&c->lk);
-        if (conn_live(c) || !c->out) { coop_mutex_unlock(&c->lk); continue; }
-        c->fd = fd, c->id = g_first_id + i, c->nout = 0, c->dropped = 0, c->kick = 0;
+        if (conn_live(c)) { coop_mutex_unlock(&c->lk); continue; }
+        c->fd = fd, c->id = g_first_id + i, c->full = 0, c->kick = 0;
+        ob_clear(&c->out);
         coop_wake_drain(&c->wake);
         __atomic_store_n(&c->live, 1, __ATOMIC_RELEASE);
         coop_mutex_unlock(&c->lk);

@@ -79,7 +79,7 @@ static void sy_tick(void) {   // the game thread, once a frame
     static uint64_t in_last[128], out_last[128];
     char in[400], out[400];
     sy_bytes(g_sy_in, in_last, secs, in, sizeof in), sy_bytes(g_sy_out, out_last, secs, out, sizeof out);
-    rt_log("sync: %.1f s: out%s; in%s; %u lines dropped, %u bytes waiting", secs, out, in, __atomic_exchange_n(&g_sy_dropped, 0, __ATOMIC_RELAXED),
+    rt_log("sync: %.1f s: out%s; in%s; %u old poses replaced unsent, %u bytes waiting", secs, out, in, __atomic_exchange_n(&g_sy_dropped, 0, __ATOMIC_RELAXED),
            __atomic_load_n(&g_sy_waiting, __ATOMIC_RELAXED));
     for (int id = 0; id < COOP_PLAYERS; id++) {
         plat_mutex_lock(&g_lock);

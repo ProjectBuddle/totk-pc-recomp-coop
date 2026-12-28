@@ -90,6 +90,8 @@ void relay_broadcast(const char *s, size_t n, int except_id);
 void relay_broadcast_objects(const char *s, size_t n, int except_id);
 // Lines to one player (TASK-047 hits for the enemy's owner).
 void relay_to(int id, const char *s, size_t n);
+// What waits for player id: bytes, and the old poses newer ones took the place of since it connected.
+void relay_queue(int id, size_t *waiting, unsigned *replaced);
 // Is player id connected? How many are?
 int relay_live(int id);
 int relay_count(void);

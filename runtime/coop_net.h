@@ -91,6 +91,16 @@ static inline int coop_poll_wake(coop_sock s, coop_wake_t *wk, int timeout_ms) {
     if (r > 0 && (p[1].revents & (POLLRDNORM | POLLHUP | POLLERR))) coop_wake_drain(wk);
     return (r > 0 && (p[0].revents & (POLLRDNORM | POLLHUP | POLLERR))) ? 1 : 0;
 }
+// Readable (1, also when closed) and writable (2, only when asked for); 0: woken or timed out.
+static inline int coop_poll_io(coop_sock s, coop_wake_t *wk, int want_write, int timeout_ms) {
+    WSAPOLLFD p[2] = {{.fd = s, .events = (SHORT)(POLLRDNORM | (want_write ? POLLWRNORM : 0))}, {.fd = wk ? wk->r : COOP_SOCK_BAD, .events = POLLRDNORM}};
+    int two = wk && coop_sock_ok(wk->r), r = WSAPoll(p, two ? 2 : 1, two || timeout_ms < 5 ? timeout_ms : 5);
+    if (r > 0 && two && (p[1].revents & (POLLRDNORM | POLLHUP | POLLERR))) coop_wake_drain(wk);
+    if (r <= 0) return 0;
+    return ((p[0].revents & (POLLRDNORM | POLLHUP | POLLERR | POLLNVAL)) ? 1 : 0) | ((p[0].revents & POLLWRNORM) ? 2 : 0);
+}
+static inline int coop_would_block(void) { return WSAGetLastError() == WSAEWOULDBLOCK; }
+static inline void coop_sock_nonblock(coop_sock s) { u_long nb = 1; ioctlsocket(s, FIONBIO, &nb); }
 // Winsock needs WSAStartup once per process before the first socket; safe to call again (each call counts, never cleaned up:
 // the process ends with the sockets)
 static inline int coop_net_init(void) {
@@ -150,6 +160,7 @@ static inline int coop_random(void *out, size_t n) {   // 1 on success (bcrypt: 
 
 #else   // POSIX
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -222,6 +233,19 @@ static inline int coop_poll_wake(coop_sock s, coop_wake_t *wk, int timeout_ms) {
     if (r > 0 && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) coop_wake_drain(wk);
     return (r > 0 && (p[0].revents & (POLLIN | POLLHUP | POLLERR))) ? 1 : 0;
 }
+// Readable (1, also when closed) and writable (2, only when asked for); 0: woken or timed out.
+static inline int coop_poll_io(coop_sock s, coop_wake_t *wk, int want_write, int timeout_ms) {
+    struct pollfd p[2] = {{.fd = s, .events = (short)(POLLIN | (want_write ? POLLOUT : 0))}, {.fd = wk ? wk->r : -1, .events = POLLIN}};
+    int two = wk && wk->r >= 0, r = poll(p, two ? 2 : 1, two || timeout_ms < 5 ? timeout_ms : 5);
+    if (r > 0 && two && (p[1].revents & (POLLIN | POLLHUP | POLLERR))) coop_wake_drain(wk);
+    if (r <= 0) return 0;
+    return ((p[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) ? 1 : 0) | ((p[0].revents & POLLOUT) ? 2 : 0);
+}
+static inline int coop_would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+static inline void coop_sock_nonblock(coop_sock s) {
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl >= 0) fcntl(s, F_SETFL, fl | O_NONBLOCK);
+}
 static inline int coop_net_init(void) { return 1; }
 
 typedef pthread_mutex_t coop_mutex;
@@ -273,6 +297,22 @@ static inline int coop_random(void *out, size_t n) {
 }
 #define COOP_PATH_LIST_SEP ':'     // systemd's $STATE_DIRECTORY may list several, ':'-separated (the first is used)
 #endif
+
+// A session's socket: never waited for (coop_outbox.h queues), little in the system's own buffers, where a pose that is out of date
+// can't be replaced any more, and given up when the other side has taken nothing for COOP_DEAD_MS.
+enum { COOP_DEAD_MS = 10000, COOP_SNDBUF = 65536, COOP_UNSENT = 16384 };
+static inline void coop_sock_session(coop_sock s) {
+    coop_sock_nonblock(s);
+    coop_sockopt_int(s, IPPROTO_TCP, TCP_NODELAY, 1);
+    coop_sockopt_int(s, SOL_SOCKET, SO_KEEPALIVE, 1);
+    coop_sockopt_int(s, SOL_SOCKET, SO_SNDBUF, COOP_SNDBUF);
+#ifdef TCP_NOTSENT_LOWAT
+    coop_sockopt_int(s, IPPROTO_TCP, TCP_NOTSENT_LOWAT, COOP_UNSENT);
+#endif
+#ifdef TCP_USER_TIMEOUT
+    coop_sockopt_int(s, IPPROTO_TCP, TCP_USER_TIMEOUT, COOP_DEAD_MS);
+#endif
+}
 
 // A listening TCP socket on port (all addresses, or 127.0.0.1 only); COOP_SOCK_BAD when it cannot bind. SO_REUSEADDR only on
 // POSIX (a restarted server binds again at once); on Windows it would let another program take a port in use, so it is left off.

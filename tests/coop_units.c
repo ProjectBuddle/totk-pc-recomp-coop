@@ -11,6 +11,7 @@
 #include "coop_game.h"
 #include "coop_idle.h"
 #include "coop_math.h"
+#include "coop_outbox.h"
 #include "coop_pause_table.h"
 #include "coop_pip.h"
 #include "coop_rules.h"
@@ -21,7 +22,7 @@
 #include "webm.h"
 
 static int g_fails;
-#define CHECK(x) do { if (!(x)) g_fails++, printf("%s:%d: %s\n", __FILE__, __LINE__, #x); } while (0)
+#define CHECK(x) ((x) ? (void)0 : (void)(g_fails++, printf("%s:%d: %s\n", __FILE__, __LINE__, #x)))
 #define BTN(b) (1ull << (b))
 #define SCR(i) (1u << (i))
 
@@ -1520,7 +1521,109 @@ static void pause_table_damaged(void) {   // cut short or overwritten: refused o
     }
 }
 
+// ---- the lines waiting for a slow connection (coop_outbox.h)
+static size_t outbox_text(const Outbox *o, char *out) {
+    size_t n = 0;
+    for (uint32_t i = o->head; i != o->tail; i++)
+        if (o->q[i % o->cap].s) memcpy(out + n, o->q[i % o->cap].s, o->q[i % o->cap].n), n += o->q[i % o->cap].n;
+    out[n] = 0;
+    return n;
+}
+static int put_text(Outbox *o, const char *s) { return ob_put(o, s, strlen(s), 1 << 20); }
+
+static void outbox_newest_pose(void) {
+    static Outbox o;
+    static char t[4096];
+    CHECK(put_text(&o, "P 1 a\nD 11\nP 2 a\nP 1 b\nW\t1\tx\nP 1 c\nW\t1\ty\n"));
+    CHECK(outbox_text(&o, t) == o.bytes && !strcmp(t, "D 11\nP 2 a\nW\t1\tx\nP 1 c\nW\t1\ty\n"));
+    CHECK(o.replaced == 2);
+    ob_clear(&o);
+    // a thing's pose by its key and sender; its end stays, and what came before the end is not put after it
+    put_text(&o, "y aa 1.0 1 2 3 0 0 0 1 0 1 c 0 0\ny e aa 1 1\ny aa 2.0 1 2 3 0 0 0 1 0 2 c 0 0\ny aa 3.0 1 2 3 0 0 0 1 0 2 c 0 0\n");
+    outbox_text(&o, t);
+    CHECK(strstr(t, "y aa 1.0") && strstr(t, "y e aa") && !strstr(t, "y aa 2.0") && strstr(t, "y aa 3.0") > strstr(t, "y e aa"));
+    ob_clear(&o);
+    // shots: in flight replaced, start and end not
+    put_text(&o, "j s 1 7 a\nj p 1 7 1\nj p 1 8 1\nj p 1 7 2\nj e 1 7\nj e 1 7\n");
+    outbox_text(&o, t);
+    CHECK(!strcmp(t, "j s 1 7 a\nj p 1 8 1\nj p 1 7 2\nj e 1 7\nj e 1 7\n"));
+    ob_clear(&o);
+    free(o.q);
+}
+static void outbox_enemies(void) {
+    static Outbox o;
+    static char t[4096];
+    put_text(&o, "E s 1e 0 p01 1 1 a\nE p 1e 0 p01 1 1 b\nE p 1e 0 p02 1 1 b\nE p 1e 0 p01 1 1 c\n");
+    outbox_text(&o, t);
+    CHECK(!strcmp(t, "E s 1e 0 p01 1 1 a\nE p 1e 0 p02 1 1 b\nE p 1e 0 p01 1 1 c\n"));   // a pose never takes a whole state's place
+    put_text(&o, "E s 1e 0 p01 1 1 d\nE x 1e 0 p02 1 1 k\nE h 02 0 p02 2 0\nE h 02 0 p02 2 0\nH 01 2 p01 1 5\nH 01 2 p01 1 9\nH 01 2 p01 2 1\n");
+    outbox_text(&o, t);
+    CHECK(!strcmp(t, "E p 1e 0 p02 1 1 b\nE s 1e 0 p01 1 1 d\nE x 1e 0 p02 1 1 k\nE h 02 0 p02 2 0\nE h 02 0 p02 2 0\nH 01 2 p01 1 9\nH 01 2 p01 2 1\n"));
+    ob_clear(&o);
+    free(o.q);
+}
+static void outbox_long(void) {   // a long stall: poses of 40 things for a minute and 5000 lines that must arrive, in order
+    static Outbox o;
+    static char t[1 << 20];
+    char l[96];
+    for (int f = 0; f < 3600; f++) {
+        for (int i = 0; i < 40; i++) snprintf(l, sizeof l, "E p 1e 0 p%02x 1 1 %d\n", i, f), CHECK(put_text(&o, l));
+        if (f < 2500) snprintf(l, sizeof l, "D %d\nG %d 1\n", f, f), CHECK(put_text(&o, l));
+    }
+    CHECK(o.bytes < 100000 && o.cap < 20000);
+    size_t n = outbox_text(&o, t);
+    int d = 0, p = 0, last = -1;
+    for (char *s = t; s < t + n; s = strchr(s, '\n') + 1) {
+        if (*s == 'D') CHECK(atoi(s + 2) == last + 1), last++, d++;
+        if (*s == 'E') p++, CHECK(strstr(s, " 3599\n") != NULL);
+    }
+    CHECK(d == 2500 && p == 40);
+    CHECK(!ob_put(&o, "D 1\n", 4, o.bytes + 3) && ob_put(&o, "D 1\n", 4, o.bytes + 4));
+    ob_clear(&o);
+    free(o.q);
+}
+static void outbox_socket(void) {   // through a socket that takes little at a time: every byte once, no line cut by a newer one
+    int fd[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    coop_sock_nonblock(fd[0]), coop_sock_nonblock(fd[1]);
+    int small = 4096;
+    setsockopt(fd[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
+    static Outbox o;
+    static char got[4 << 20], pad[3000];
+    memset(pad, 'x', sizeof pad - 1);
+    size_t have = 0;
+    int important = 0;
+    char l[4096];
+    srand(5);
+    for (int f = 0; f < 4000; f++) {
+        for (int i = 0; i < 3; i++) snprintf(l, sizeof l, "P %d %d %.*s\n", i, f, rand() % 2900, pad), CHECK(put_text(&o, l));
+        if (f % 7 == 0) snprintf(l, sizeof l, "D %d\n", important++), CHECK(put_text(&o, l));
+        CHECK(ob_send(&o, fd[0], NULL) >= 0);
+        if (rand() % 3 == 0) { ssize_t k = recv(fd[1], got + have, (size_t)(rand() % 3000 + 1), 0); if (k > 0) have += (size_t)k; }
+    }
+    for (int done = 0; !done;) {
+        done = ob_send(&o, fd[0], NULL) == 1;
+        ssize_t k;
+        while ((k = recv(fd[1], got + have, sizeof got - 1 - have, 0)) > 0) have += (size_t)k;
+    }
+    got[have] = 0;
+    CHECK(o.bytes == 0 && have && got[have - 1] == '\n');
+    int next = 0, newest[3] = {-1, -1, -1};
+    for (char *s = got, *e; (e = strchr(s, '\n')); s = e + 1) {
+        *e = 0;
+        int a = -1, b = -1;
+        if (*s == 'D') CHECK(atoi(s + 2) == next), next++;
+        else if (sscanf(s, "P %d %d", &a, &b) == 2 && a >= 0 && a < 3) CHECK(b > newest[a]), newest[a] = b, CHECK(strspn(strrchr(s, ' ') + 1, "x") == strlen(strrchr(s, ' ') + 1));
+        else CHECK(!"a cut line");
+    }
+    CHECK(next == important && newest[0] == 3999 && newest[2] == 3999);
+    ob_clear(&o);
+    free(o.q);
+    close(fd[0]), close(fd[1]);
+}
+
 static const struct { const char *name; void (*run)(void); } kTests[] = {
+    {"outbox_newest_pose", outbox_newest_pose}, {"outbox_enemies", outbox_enemies}, {"outbox_long", outbox_long}, {"outbox_socket", outbox_socket},
     {"build_grab_same_part", build_grab_same_part}, {"build_one_sender", build_one_sender},
     {"build_refused_then_free", build_refused_then_free}, {"build_detach_grab", build_detach_grab},
     {"build_split_owners", build_split_owners}, {"build_detach_never_moves", build_detach_never_moves}, {"build_labels", build_labels},

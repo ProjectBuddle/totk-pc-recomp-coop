@@ -45,6 +45,7 @@
 #include <string.h>
 
 #include "coop_net.h"   // TASK-150: the join socket on Linux and Windows
+#include "coop_outbox.h"
 
 #include "cfg.h"
 #include "coop_player.h"
@@ -945,8 +946,20 @@ static volatile int g_have_id;         // guest: the host said it (else player 1
 // fields). The relay turns away a guest with no or another version ("X version <n>"); a guest leaves a host with no or
 // another version. Both log why; every player needs the same release.
 static volatile int g_proto_wrong;     // guest: the host runs another co-op version: not joined, no more tries
-static char g_out[4096];               // guest: lines waiting for the network thread (under g_lock)
-static size_t g_nout;
+// guest: the lines waiting for the host (coop_outbox.h). Any thread, also under g_lock: g_outlk is taken last
+static Outbox g_outbox;
+enum { GUEST_OUTBOX = 4 << 20 };
+static PlatMutex g_outlk = PLAT_MUTEX_INIT;
+static coop_wake_t g_outwake;
+static int g_out_full;                 // too much waits: join again
+static int guest_put(const char *s, size_t n) {
+    plat_mutex_lock(&g_outlk);
+    int ok = !g_out_full && ob_put(&g_outbox, s, n, GUEST_OUTBOX);
+    if (!ok) g_out_full = 1;
+    plat_mutex_unlock(&g_outlk);
+    coop_wake_signal(&g_outwake);
+    return ok;
+}
 // TASK-117: the world reference (coop_relay.h): the game whose clock, weather and Blood Moons every game follows. A hosting
 // game is it; a joined game is it when the relay's "c" line names its id (a server's first player, or the oldest one left).
 static volatile int g_ref_id = -1;     // guest: the reference named by the last "c" line (-1: none yet / not joined)
@@ -3754,7 +3767,7 @@ static void mirror_life(Mirror *m, double t) {
         char line[96];
         size_t n = (size_t)snprintf(line, sizeof line, "H %llx %d %d\n", (unsigned long long)m->host_id, m->life_set - mine, m->from);
         if (g_role == 1) relay_to(m->from, line, n);
-        else if (g_nout + n <= sizeof g_out) memcpy(g_out + g_nout, line, n), g_nout += n;   // sent within COOP_SEND_MS
+        else guest_put(line, n);
         if (sy_player(m->from)) g_sy[m->from].hits_sent++;
         rt_log("coop: hit %s (player %d's) for %d (life here %d)", m->name, m->from, m->life_set - mine, mine);
         m->life_set = mine, m->hit_at = t;
@@ -4324,7 +4337,7 @@ static size_t dead_tick(Cpu *c, double t, char *out, size_t cap) {
         int n = snprintf(line, sizeof line, "D? %llx %.2f %.2f %.2f %d\n", (unsigned long long)g_lone_ask[i].ph, g_lone_ask[i].p[0],
                          g_lone_ask[i].p[1], g_lone_ask[i].p[2], my_id());
         if (g_role == 1 && len + (size_t)n < cap) memcpy(out + len, line, (size_t)n), len += (size_t)n;
-        else if (g_role == 2 && g_nout + (size_t)n <= sizeof g_out) memcpy(g_out + g_nout, line, (size_t)n), g_nout += (size_t)n;
+        else if (g_role == 2) guest_put(line, (size_t)n);
     }
     g_nlone_ask = 0;
     uint64_t amgr = g_ndead_q ? b64_mgr() : 0;
@@ -4342,7 +4355,7 @@ static size_t dead_tick(Cpu *c, double t, char *out, size_t cap) {
         char line[40];
         int n = snprintf(line, sizeof line, "D %llx\n", (unsigned long long)h);
         if (g_role == 1 && len + (size_t)n < cap) memcpy(out + len, line, (size_t)n), len += (size_t)n;
-        else if (g_role == 2 && g_nout + (size_t)n <= sizeof g_out) memcpy(g_out + g_nout, line, (size_t)n), g_nout += (size_t)n;
+        else if (g_role == 2) guest_put(line, (size_t)n);
     }
     g_ndead_q = 0;
     for (int i = 0; i < g_nwalk; i++) {
@@ -4368,7 +4381,7 @@ static size_t dead_tick(Cpu *c, double t, char *out, size_t cap) {
                 char line[40];
                 int n = snprintf(line, sizeof line, "D %llx\n", (unsigned long long)w->phash);
                 if (g_role == 1 && len + (size_t)n < cap) memcpy(out + len, line, (size_t)n), len += (size_t)n;
-                else if (g_role == 2 && g_nout + (size_t)n <= sizeof g_out) memcpy(g_out + g_nout, line, (size_t)n), g_nout += (size_t)n;
+                else if (g_role == 2) guest_put(line, (size_t)n);
             }
         } else if (w->life > 0 && dead_has(w->phash)) {
             int k = 0, free_k = -1;
@@ -7486,7 +7499,7 @@ void coop_rest_set_time(uint64_t ev, int rest, const char *flow, float before, f
         }
         char line[80];
         size_t n = (size_t)snprintf(line, sizeof line, "r %.3f %.3f %d %d\n", target, before, gen, g_my_id);
-        if (g_nout + n <= sizeof g_out) memcpy(g_out + g_nout, line, n), g_nout += n, sent = 1, g_rest_hold = gen;
+        if (guest_put(line, n)) sent = 1, g_rest_hold = gen;
     }
     plat_mutex_unlock(&g_lock);
     if (again) rt_log("coop: rest '%s' sets the time again (%.0f s): taken already", flow, target);
@@ -8909,6 +8922,19 @@ static void host_log(const char *fmt, ...) {
 static int host_spawn(void (*fn)(void *), void *arg, const char *name) { return plat_thread_spawn(fn, arg, name, 0) != 0; }
 
 static void host_send(const char *s, size_t n) { sy_out(s, n), relay_broadcast(s, n, -1); }
+static void host_queue_stats(void) {   // the "sync:" line's: the fullest queue, and the poses replaced in all of them
+    static unsigned was[COOP_PLAYERS];
+    size_t most = 0;
+    for (int id = 1; id < COOP_PLAYERS; id++) {
+        size_t w;
+        unsigned rep;
+        relay_queue(id, &w, &rep);
+        if (w > most) most = w;
+        if (rep > was[id]) __atomic_fetch_add(&g_sy_dropped, rep - was[id], __ATOMIC_RELAXED);
+        was[id] = rep;
+    }
+    __atomic_store_n(&g_sy_waiting, (uint32_t)most, __ATOMIC_RELAXED);
+}
 static void host_send_objects(const char *s, size_t n) { sy_out(s, n), relay_broadcast_objects(s, n, -1); }
 static void host_send_thread(void *arg) {
     (void)arg;
@@ -8955,6 +8981,7 @@ static void host_send_thread(void *arg) {
         host_send(buf, coop_battery_lines(buf, sizeof buf - 1, 0, 1));
         host_send_objects(buf, objects_take_lines(buf, sizeof buf - 1));     // objects the host holds, and its map
         host_send(buf, p2_take_lines(buf, sizeof buf - 1));   // PROP-008 S1
+        host_queue_stats();
         double left = t + COOP_PHYS_MS / 1000.0 - now_s();   // PROP-005: every line ~60 a second (Saito: smoother, more traffic)
         if (left > 0) plat_sleep_ms((uint32_t)(left * 1000));
     }
@@ -9159,6 +9186,7 @@ static void net_thread(void *arg) {
     *colon = 0;
     int port = atoi(colon + 1);
     if (!coop_net_init()) { rt_log("coop: no network (WSAStartup failed)"); return; }
+    coop_wake_init(&g_outwake);
     for (;;) {
         int bad;
         coop_sock fd = coop_connect_tcp(addr, port, &bad);
@@ -9171,23 +9199,25 @@ static void net_thread(void *arg) {
         if (!send_all(fd, pv)) { coop_sock_close(fd); plat_sleep_ms(1000); continue; }
         coop_player_connected();
         coop_progress_connected();
+        plat_mutex_lock(&g_outlk);
+        ob_clear(&g_outbox), g_out_full = 0;   // what was meant for the last session
+        plat_mutex_unlock(&g_outlk);
+        coop_sock_session(fd);
         plat_mutex_lock(&g_lock);
-        g_nout = 0;
         g_dead_replay = 0;   // TASK-030: the host gets every placed enemy beaten here so far (before this join too)
         g_breaks_replay = 1;   // TASK-058: and every staying break made here
         plat_mutex_unlock(&g_lock);
         g_joined = 1;
         g_have_id = 0;
         uint64_t joined_ms = plat_now_ms();
-        static char buf[65536], out[16384];
+        static char buf[65536], out[65536];
         size_t have = 0;
-        uint64_t next_send = 0;
+        uint64_t next_send = 0, went_ms = joined_ms;
         for (;;) {
             uint64_t now = plat_now_ms();
             if (now >= next_send) {   // as player g_my_id (1 until the host says)
-                size_t n = g_have_id || now - joined_ms >= ID_WAIT_MS ? coop_player_lines(out, sizeof out - sizeof g_out - 1, g_my_id) : 0;
+                size_t n = g_have_id || now - joined_ms >= ID_WAIT_MS ? coop_player_lines(out, sizeof out - 1, g_my_id) : 0;
                 plat_mutex_lock(&g_lock);
-                memcpy(out + n, g_out, g_nout), n += g_nout, g_nout = 0;
                 int heard = g_have_id || now - joined_ms >= ID_WAIT_MS;   // TASK-086: after the host's hello (its save id) only
                 static int replay_sent;   // TASK-109: only this game's own kills; the others' the host has (it sent them)
                 if (g_dead_replay == 0) replay_sent = 0;
@@ -9215,7 +9245,7 @@ static void net_thread(void *arg) {
                 }
                 out[n] = 0;
                 sy_out(out, n);
-                if (n && !send_all(fd, out)) break;
+                if (n) guest_put(out, n);
                 if (world_ref()) {   // TASK-117: we are the world reference: our clock each second, our weather
                     static char wbuf[65536];   // the whole weather is ~38 KB
                     static uint64_t next_world;
@@ -9224,14 +9254,26 @@ static void net_thread(void *arg) {
                         g_weather_all = 0, next_world = now + 1000;
                         size_t wn = world_lines(wbuf, sizeof wbuf, all);
                         wbuf[wn] = 0;
-                        if (wn && !send_all(fd, wbuf)) break;
+                        if (wn) guest_put(wbuf, wn);
                     }
                 }
                 next_send = now + COOP_PHYS_MS;   // PROP-005 (was COOP_SEND_MS)
-                continue;
             }
-            if (coop_poll1(fd, (int)(next_send - now)) <= 0) continue;
+            size_t went = 0;
+            plat_mutex_lock(&g_outlk);   // as much as the socket takes now; the rest while reading goes on
+            int sent = g_out_full ? -1 : ob_send(&g_outbox, fd, &went);
+            __atomic_store_n(&g_sy_waiting, (uint32_t)g_outbox.bytes, __ATOMIC_RELAXED);
+            uint32_t replaced = g_outbox.replaced;
+            g_outbox.replaced = 0;
+            plat_mutex_unlock(&g_outlk);
+            __atomic_fetch_add(&g_sy_dropped, replaced, __ATOMIC_RELAXED);
+            if (sent < 0) break;
+            now = plat_now_ms();
+            if (sent || went) went_ms = now;
+            else if (now - went_ms > COOP_DEAD_MS) { rt_log("coop: the host has taken nothing for %d s", COOP_DEAD_MS / 1000); break; }
+            if (!(coop_poll_io(fd, &g_outwake, !sent, now < next_send ? (int)(next_send - now) : 0) & 1)) continue;
             coop_ssize k = coop_recv(fd, buf + have, sizeof buf - 1 - have);
+            if (k < 0 && coop_would_block()) continue;
             if (k <= 0) break;
             have += (size_t)k;
             buf[have] = 0;
