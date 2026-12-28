@@ -56,7 +56,7 @@ enum {
     EN_SILENT_MS = 4000,         // an owner that is here but says nothing about it this long has lost it
     EN_SILENT_FAR_MS = 9000,
     EN_GEN_MAX = 1000000, EN_EPOCH_MAX = 100000000,
-    EN_HITS = 16, EN_OWN_HIT_MS = 700, EN_BLOW_MS = 50,
+    EN_HITS = 16, EN_OWN_HIT_MS = 250, EN_BLOW_MS = 50,
     EN_OFFER_MS = 1000,
     EN_STOPPED_MS = 300,         // a world standing still this long is not a hitch: its enemies go to a game that runs
     EN_HIT_MS = 400,             // an unconfirmed total again after this long
@@ -564,12 +564,7 @@ static inline float en_float(EnRead *r, float limit) {
     if (*end || !isfinite(v) || fabsf(v) > limit) r->bad = 1;
     return v;
 }
-static inline int en_plain(const char *s) {   // a plain word: only these reach the game as names
-    size_t n = 0;
-    for (; s[n]; n++)
-        if (n > 46 || !((s[n] >= 'a' && s[n] <= 'z') || (s[n] >= 'A' && s[n] <= 'Z') || (s[n] >= '0' && s[n] <= '9') || s[n] == '_')) return 0;
-    return n > 0;
-}
+static inline int en_plain(const char *s) { return plain_name(s, 46); }
 
 typedef struct {
     char kind;                   // s h p x b k, H for a total

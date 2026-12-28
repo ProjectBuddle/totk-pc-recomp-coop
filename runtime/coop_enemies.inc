@@ -538,10 +538,13 @@ static int ragdoll_slots(uint64_t actor, uint64_t arr, int slot[RAG_BODIES]) {  
         !plausible(g) || !rd64(g + 0x18, &g) || !plausible(g) || !rd64(g + 0x178, &g) || !plausible(g) || !rd64(g, &vt) || vt != kMain + 0x3927348 ||
         !rd(g + 0x150, &n, 4) || !n || n > RAG_BODIES || !rd64(g + 0x158, &e) || !plausible(e))
         return 0;
+    uint8_t all[RAG_BODIES * 0x98];
+    if (!rd(e, all, n * 0x98ull)) return 0;
     for (uint32_t i = 0; i < n; i++) {
         uint64_t rb = 0;
         uint32_t fl = 0;
-        if (!rd64(e + i * 0x98ull + 0x28, &rb) || !plausible(rb) || !rd64(rb, &vt) || vt != kMain + 0x392d8c8 || !rd(rb + 0x68, &fl, 4) || (fl & 0xffff) != 0x9408) continue;
+        memcpy(&rb, all + i * 0x98ull + 0x28, 8);
+        if (!plausible(rb) || !rd(rb + 0x68, &fl, 4) || (fl & 0xffff) != 0x9408 || !rd64(rb, &vt) || vt != kMain + 0x392d8c8) continue;
         if ((slot[k] = rb_slot(rb, arr)) >= 0) k++;
     }
     return k;
@@ -553,8 +556,9 @@ static int ragdoll_move(uint64_t actor, const float here[3], const float at[3]) 
         uint64_t s = arr + (uint64_t)slot[i] * BODY_SLOT + BODY_POS;
         double c[3];
         if (!rd(s, c, 24)) return 0;
-        for (int k = 0; k < 3; k++) c[k] += (double)at[k] - here[k];
-        wr(s, c, 24);
+        int its = 1;   // a part of this figure, not a body that got the slot meanwhile
+        for (int k = 0; k < 3; k++) its &= fabs(c[k] - here[k]) < 10, c[k] += (double)at[k] - here[k];
+        if (its) wr(s, c, 24);
     }
     return n;
 }
@@ -693,11 +697,12 @@ static size_t eshot_lines(char *out, size_t cap);   // coop_shots.inc
 static void eshots_tick(Cpu *c, double t);
 // The frame's part, no lock held. walked: this frame listed the actors anew.
 // ---- hits. The game gathers what touched an actor in one place (coop_hooks.c: gate, fill, list), on job threads.
-// Each enemy's actor and its weapon, written every frame by enemies_actors and read without a lock: two places for each record, so that
+// Each enemy's actor, its weapon, what is fused to that and its shield, written every frame and read without a lock: fixed places, so that
 // an actor never changes its place while it is looked for. The low bit: it shows another's enemy.
-static uint64_t g_en_attackers[EN_MAX * 2];
+enum { ATT_EACH = 4 };
+static uint64_t g_en_attackers[EN_MAX * ATT_EACH];
 static int enemy_attacks(uint64_t att) {   // 0 not an enemy's, 1 of one this game runs (or a boss's), 2 of a copy
-    for (int i = 0; i < EN_MAX * 2; i++) {
+    for (int i = 0; i < EN_MAX * ATT_EACH; i++) {
         uint64_t a = __atomic_load_n(&g_en_attackers[i], __ATOMIC_RELAXED);
         if (a && (a & ~1ull) == att) return 1 + (int)(a & 1);
     }
@@ -706,10 +711,12 @@ static int enemy_attacks(uint64_t att) {   // 0 not an enemy's, 1 of one this ga
 static int enemy_copy_attacks(uint64_t att) { return enemy_attacks(att) == 2; }   // its attack on anything but Link counts in its owner's world
 static void enemies_copies(void) {   // under g_lock
     for (int i = 0; i < EN_MAX; i++) {
-        uint64_t a = g_en.e[i].used ? g_en_actor[i] : 0, comps = 0, eu = 0, w = 0, copy = a && en_theirs(&g_en, &g_en.e[i]) && !g_en.e[i].boss;
-        if (a && rd64(a + 0x228, &comps) && plausible(comps) && rd64(comps + 0x230, &eu) && plausible(eu)) w = eu_dyn_piece(eu, 0);
-        __atomic_store_n(&g_en_attackers[i * 2], a ? a | copy : 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_en_attackers[i * 2 + 1], w ? w | copy : 0, __ATOMIC_RELAXED);
+        uint64_t a = g_en.e[i].used ? g_en_actor[i] : 0, comps = 0, eu = 0, all[ATT_EACH] = {a}, copy = a && en_theirs(&g_en, &g_en.e[i]) && !g_en.e[i].boss;
+        if (a && rd64(a + 0x228, &comps) && plausible(comps) && rd64(comps + 0x230, &eu) && plausible(eu)) {
+            if ((all[1] = eu_dyn_piece(eu, 0))) all[2] = weapon_fused_part(all[1]);
+            all[3] = eu_dyn_piece(eu, 4);
+        }
+        for (int k = 0; k < ATT_EACH; k++) __atomic_store_n(&g_en_attackers[i * ATT_EACH + k], all[k] ? all[k] | copy : 0, __ATOMIC_RELAXED);
     }
 }
 // A hit record's fields (main+0x1a56360 writes them from the attack sensor; the same offsets as Link's, hit_hook.c)
@@ -725,16 +732,14 @@ static int enemy_hit_own(uint64_t att) {
     if (att == g_player || !actor_name(att, nm)) return 1;
     if (enemy_attacks(att) || !strncmp(nm, "Enemy_", 6)) return 0;
     if (!sp_kind_ok(nm) || fused_attached(att) || !p2_key_any(att)) return 1;   // a weapon, an arrow, something thrown, a part on a weapon
-    static uint64_t said[8];
-    static unsigned at;
-    for (int i = 0; i < 8; i++) if (said[i] == att) return 0;
-    said[at++ % 8] = att;
-    rt_log("coop: hits: %s touched an enemy here: it counts in the game that runs the enemy", nm);
+    static uint64_t last;   // (several threads; a line too many is no harm)
+    static int said;
+    if (__atomic_exchange_n(&last, att, __ATOMIC_RELAXED) != att && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 60) rt_log("coop: hits: %s touched an enemy here: it counts in the game that runs the enemy", nm);
     return 0;
 }
 static void enemy_hit_filled(const uint8_t *r, uint64_t att, uint64_t tgt) {   // something of this world hit tgt
     int known = 0;
-    for (int i = 0; i < EN_MAX && !known; i++) known = (__atomic_load_n(&g_en_attackers[i * 2], __ATOMIC_RELAXED) & ~1ull) == tgt;
+    for (int i = 0; i < EN_MAX && !known; i++) known = (__atomic_load_n(&g_en_attackers[i * ATT_EACH], __ATOMIC_RELAXED) & ~1ull) == tgt;
     if (!known || !enemy_hit_own(att)) return;
     plat_mutex_lock(&g_lock);
     for (int i = 0; i < EN_MAX; i++) {

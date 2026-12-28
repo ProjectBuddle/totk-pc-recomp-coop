@@ -567,7 +567,8 @@ int relay_cache_file(const char *path) {
 static int in_world(float v) { return fabsf(v) < 50000; }   // (false for a NaN)
 
 // A cached line type (above): into the cache (the caller holds g_cachelk). 1: it is one (it goes to the players that have
-// their catch-up, not to the others: they get it with the cache), 0: route it as any other line.
+// their catch-up, not to the others: they get it with the cache), 0: route it as any other line, 2: it
+// makes no sense, drop it.
 static int cache_take(const char *s, size_t len) {
     unsigned h = 0, x = 0;
     int v = 0, i = 0;
@@ -591,7 +592,7 @@ static int cache_take(const char *s, size_t len) {
         float sx = 0, sz = 0;
         unsigned stype = 0;
         if (sscanf(s, "M + %x %x %f %f", &x, &stype, &sx, &sz) == 4) {
-            if (!in_world(sx) || !in_world(sz)) return 0;
+            if (!in_world(sx) || !in_world(sz)) return 2;
             // Remove any existing stamp at the same type & position within 1.0 m before inserting
             for (int j = 0; j < g_stamps.n;) {
                 unsigned et = 0; float ex = 0, ez = 0;
@@ -625,12 +626,12 @@ static int cache_take(const char *s, size_t len) {
         return 0;   // still broadcast live to all connected peers via normal ROUTED path
     }
     case 'Q':
-        if (sscanf(s, "Q %d", &i) != 1) return 0;
+        if (sscanf(s, "Q %d", &i) != 1 || i < 0 || i > 5) return 2;   // six pins
         char word[8] = "";
         unsigned colour = 0;
         float at[3] = {0};
         if (sscanf(s, "Q %d %7s", &i, word) == 2 && !strcmp(word, "-")) set_del(&g_pins, (unsigned long long)i);
-        else if (sscanf(s, "Q %d %x %f %f %f", &i, &colour, &at[0], &at[1], &at[2]) != 5 || !in_world(at[0]) || !in_world(at[1]) || !in_world(at[2])) return 0;
+        else if (sscanf(s, "Q %d %x %f %f %f", &i, &colour, &at[0], &at[1], &at[2]) != 5 || !in_world(at[0]) || !in_world(at[1]) || !in_world(at[2])) return 2;
         else set_put(&g_pins, (unsigned long long)i, s, len);
         return 1;
     case 'D':
@@ -1006,6 +1007,7 @@ static void conn_main(void *arg) {
                 else if (ref >= 0 && ref != c->id) memcpy(line, s, len), line[len] = '\n', relay_to(ref, line, len + 1);
             } else if (g_cache_on && !strcmp(s, "G!")) {   // TASK-118: the first player's snapshot is whole
                 cache_seeded(c);
+            } else if (!strncmp(s, "k s", 3) && (g_ref_host || c->id != relay_ref())) {   // the shared battery is the reference's to say
             } else if (*s == 'D' && dead_line_shrine(s)) {   // TASK-157: an older game's D for a shrine enemy: dropped (no cache: a hosting game)
             } else if ((*s == 'g' && cb_line_from(s) != c->id) || (*s == 'y' && cb_pose_from(s) != c->id) || (line_from(s) != -1 && line_from(s) != c->id)) {
                 // glue, holds, clocks: whole, sensible, and its own (coop_build.h); the others: its own. (A game sends as player 1

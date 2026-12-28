@@ -59,6 +59,7 @@
 #include <string.h>
 
 #include "coop_bundles.h"
+#include "coop_math.h"
 #include "cpu.h"
 #include "host.h"
 #include "coop_game.h"
@@ -378,7 +379,9 @@ void coop_rewards_line(const char *line) {
     char src, kind, name[64];
     int n;
     if (!R.on || sscanf(line, "q %x %c %c %63s %d %x", &q, &src, &kind, name, &n, &rid) < 5 || (src != 'e' && src != 't' && src != 'a')) return;
-    if (!strchr("irp-", kind) || n < 0 || n > 100000) return;   // no quest pays that
+    // No quest pays anything else than these; an armour piece of no quest comes one at a time.
+    if (kind == '-' ? n != 0 : n < 1 || !(kind == 'i' ? n <= 999 && plain_name(name, 47) : kind == 'r' ? n <= 100000 : kind == 'p' && n <= 100 && !strcmp(name, "HorseInnMemberPoint"))) return;
+    if (src == 'a' && (q || kind != 'i' || n != 1 || strncmp(name, "Armor_", 6))) return;
     if (src == 't') rid = 0;   // the static list is one record, whoever sends it
     plat_mutex_lock(&rl);
     if (find_known(q, src, rid, kind, name) < 0 && add_known(q, src, rid, kind, name, n) >= 0)

@@ -5308,7 +5308,7 @@ static void breaks_line(const char *line) {
     if (line[1] == ' ' && line[2] == 'o' && line[3] == ' ') {   // TASK-137: another player's mined ores, a copy for this pouch
         char item[48];
         int n = 0;
-        if (breaks_on() && sscanf(line, "b o %llx %47s %d", &ph, item, &n) == 3 && n > 0 && !strncmp(item, "Item_Ore_", 9))
+        if (breaks_on() && sscanf(line, "b o %llx %47s %d", &ph, item, &n) == 3 && n > 0 && !strncmp(item, "Item_Ore_", 9) && en_plain(item))
             coop_rewards_ore(item, n > 99 ? 99 : n, ph);
         return;
     }
@@ -6002,7 +6002,7 @@ static void items_line(const char *line) {
         for (int k = 0; k < ITEMS_MAX; k++)
             if (g_icopy[k].author == author && g_icopy[k].id == id && g_icopy[k].seen > 0)
                 g_icopy[k].pend_why = pwhy > 0 ? pwhy : 9, memcpy(g_icopy[k].pend_pos, p, 12), memcpy(g_icopy[k].pos, p, 12);
-    } else if (op == 'f' && author != me && sscanf(line, "i f %*d %x %39s %d", &fslot, name, &freason) == 3) {   // PROP-010: a fused part triggered
+    } else if (op == 'f' && author != me && sscanf(line, "i f %*d %x %39s %d", &fslot, name, &freason) == 3 && freason >= 0 && freason < 64) {   // PROP-010: a fused part triggered
         if (g_nfburst < 8) g_fburst[g_nfburst].author = author, g_fburst[g_nfburst].slot = fslot, g_fburst[g_nfburst].reason = freason,
                            snprintf(g_fburst[g_nfburst].name, sizeof g_fburst[g_nfburst].name, "%s", name), g_nfburst++;
     } else if ((op == 'o' || op == 'w') && author != me &&
@@ -6565,7 +6565,7 @@ static int snap_has(const uint64_t *v, int n, uint64_t a) {
 int coop_hit_refused(uint64_t att, uint64_t tgt, uint64_t sensor) {
     (void)sensor;
     if (!g_role || !att || tgt == g_player) return 0;   // (what hits Link here hurts him)
-    if (enemy_copy_attacks(att)) return 1;
+    if (enemy_copy_attacks(att) || figure_gear_attacks(att)) return 1;
     if (snap_has(g_eshot_snap, SHOTS_IN, att) || (items_on() && (snap_has(g_copy_snap, ITEMS_MAX, att) || snap_has(g_copy_kids, COPY_KIDS, att)))) {
         static int said;
         if (said < 40) {

@@ -219,7 +219,7 @@ whole (17). All were confirmed; the table now holds 256 enemies, a full one give
 
 - A knocked-down enemy is limp for a moment. Where it is comes from its owner, how it tumbles is each game's own physics.
 - Bosses: place, attacks and target differ between players (above).
-- A fire that burns only in one player's world (grass they lit) does not hurt an enemy another game runs. A burn's first tick within 0.7 s
+- A fire that burns only in one player's world (grass they lit) does not hurt an enemy another game runs. A burn's first tick within 0.25 s
   of an own hit can count in both.
 - An enemy that lost or changed its weapon keeps the old one in games where its own twin was already loaded.
 - What a moved placed thing does when its area is unloaded and loaded again in its owner's game is the game's own: it can go back to its

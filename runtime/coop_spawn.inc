@@ -400,7 +400,7 @@ static void sp_line(const char *line) {
     float p[3] = {0}, q[4] = {0, 0, 0, 1};
     int got = sscanf(line, "w %c %llx %d %47s %f %f %f %f %f %f %f", &op, &key, &author, name, &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3]);
     float qq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-    if (got < 3 || (op != '-' && (got < 11 || !(qq > 0.8f && qq < 1.2f) || !en_plain(name))) || author == my_id() || author < 0 || author >= COOP_PLAYERS || (op != '+' && op != '-' && op != '=') || !sane3(p, 3, WORLD_M) || !sane3(q, 4, 1.1f))
+    if (got < 3 || (op != '-' && (got < 11 || !(qq > 0.8f && qq < 1.2f) || !en_plain(name))) || author == my_id() || author < 0 || author >= COOP_PLAYERS || !cb_key_ok(key) || (op != '+' && op != '-' && op != '=') || !sane3(p, 3, WORLD_M) || !sane3(q, 4, 1.1f))
         return;
     plat_mutex_lock(&g_lock);
     if (op != '-' && (solo_key_skip_locked(key) || solo_pos(p) >= 0)) {   // TASK-169: in an active single-player area / local here
@@ -418,7 +418,7 @@ static void sp_line(const char *line) {
         return;
     }
     int k = 0;
-    while (k < g_sp_nin && !(g_sp_in[k].key == key && g_sp_in[k].op == op)) k++;   // a newer pose for one already waiting
+    while (k < g_sp_nin && !(g_sp_in[k].key == key && g_sp_in[k].op == op && g_sp_in[k].author == author)) k++;   // a newer pose for one already waiting
     if (k == g_sp_nin && g_sp_nin < 64) g_sp_nin++;
     if (k < g_sp_nin) {
         g_sp_in[k].op = op, g_sp_in[k].key = key, g_sp_in[k].author = author;

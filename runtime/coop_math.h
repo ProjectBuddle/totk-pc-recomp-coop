@@ -10,6 +10,13 @@ static inline int sane3(const float *v, int n, float most) {
     for (int i = 0; i < n; i++) if (!(fabsf(v[i]) <= most)) return 0;
     return 1;
 }
+// A plain word, 1 to `most` letters, digits and underlines: nothing else from another player reaches the game as a name.
+static inline int plain_name(const char *s, int most) {
+    int n = 0;
+    for (; s[n]; n++)
+        if (n >= most || !((s[n] >= 'a' && s[n] <= 'z') || (s[n] >= 'A' && s[n] <= 'Z') || (s[n] >= '0' && s[n] <= '9') || s[n] == '_')) return 0;
+    return n > 0;
+}
 #define WORLD_M 50000.0f   // farther out there is no world
 static inline float dist3(const float a[3], const float b[3]) {
     float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];

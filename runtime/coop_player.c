@@ -30,6 +30,7 @@
 #include "char_model.h"
 #include "cfg.h"
 #include "coop_player.h"
+#include "coop_math.h"
 #include "host.h"
 #include "coop_game.h"
 #include "platform/platform.h"
@@ -294,7 +295,9 @@ static void q_slerp(const float a[4], const float b0[4], float u, float out[4]) 
     if (d > 1.0f) d = 1.0f;
     float th = acosf(d), s = sinf(th);
     float wa = sinf((1.0f - u) * th) / s, wb = sinf(u * th) / s;
-    for (int c = 0; c < 4; c++) out[c] = a[c] * wa + b[c] * wb;
+    float l = 0;
+    for (int c = 0; c < 4; c++) out[c] = a[c] * wa + b[c] * wb, l += out[c] * out[c];
+    if (!(l > 1e-6f)) out[0] = out[1] = out[2] = 0, out[3] = 1;   // (from a line of zeros)
 }
 static int64_t adaptive_delay_ms(int k) {
     int64_t d = (int64_t)llround(45.0 + 2.0 * g[k].jitter);
@@ -494,6 +497,32 @@ static void take_sample(int id, const Sample *s) {
     g[id].at_ms = now;
 }
 
+// What a player's figure holds, "<weapon>[+part]|<shield>[+part]|<bow>", each may be empty: names of weapons, or the line says nothing.
+static int equip_ok(const char *e) {
+    for (int i = 0; i < 3; i++) {
+        size_t n = strcspn(e, "|");
+        char one[64];
+        if (n >= sizeof one) return 0;
+        memcpy(one, e, n), one[n] = 0;
+        char *part = strchr(one, '+');
+        if (part) *part++ = 0;
+        if (one[0] ? strncmp(one, "Weapon_", 7) || !plain_name(one, 47) || (part && !plain_name(part, 47)) : part != NULL) return 0;
+        e += n;
+        if (*e == '|' && i < 2) e++;
+        else if (*e) return 0;
+    }
+    return 1;
+}
+static float within(float v, float most) { return v >= 0 && v <= most ? v : 0; }   // (0 for a NaN)
+static int numbers12(const char *s, float out[12]) {   // "a;b;.." twelve numbers of a place on another's skeleton
+    for (int k = 0; k < 12; k++) {
+        char *end;
+        out[k] = strtof(s, &end);
+        if (end == s || !sane3(&out[k], 1, 1000) || (*end && *end != ';')) return 0;
+        s = *end ? end + 1 : end;
+    }
+    return 1;
+}
 static void horse_parse(char *fld, Sample *s);   // TASK-139, below
 static void glider_parse(char *fld, Sample *s);   // TASK-177, below
 void coop_player_line(char *line) {
@@ -511,11 +540,11 @@ void coop_player_line(char *line) {
         clean(g[id].name);
         for (int k = 0; k < 3; k++) {   // zeroed first: compared whole
             memset(g[id].look[k], 0, sizeof g[id].look[k]);
-            snprintf(g[id].look[k], sizeof g[id].look[k], "%s", f[3 + k]);
+            if (!strncmp(f[3 + k], "Armor_", 6) && plain_name(f[3 + k], 47)) snprintf(g[id].look[k], sizeof g[id].look[k], "%s", f[3 + k]);
         }
         memset(g[id].chr, 0, sizeof g[id].chr);
         if (n >= 7 && char_valid(f[6])) snprintf(g[id].chr, sizeof g[id].chr, "%s", f[6]);
-        if (n >= 8) snprintf(g[id].equip, sizeof g[id].equip, "%s", f[7]);
+        if (n >= 8 && equip_ok(f[7])) snprintf(g[id].equip, sizeof g[id].equip, "%s", f[7]);
         if (n >= 9 && f[8][0]) {
             unsigned d0 = 0, d1 = 0, d2 = 0, pat = 0;
             if (sscanf(f[8], "%x,%x,%x,%x", &d0, &d1, &d2, &pat) >= 3) {
@@ -529,6 +558,7 @@ void coop_player_line(char *line) {
     static _Thread_local Sample s;   // the network thread (and the game's, with the echo)
     memset(&s, 0, sizeof s);
     s.t = strtoll(f[2], NULL, 10);
+    if (s.t < 0 || s.t > 1ll << 52) return;
     for (int c = 0; c < 3; c++) {
         s.pos[c] = (float)atof(f[3 + c]);
         if (!isfinite(s.pos[c]) || fabsf(s.pos[c]) > 1e5f) return;
@@ -558,7 +588,7 @@ void coop_player_line(char *line) {
         float lp[3], lq[4];
         if (sscanf(f[9], "%llx,%f,%f,%f,%f,%f,%f,%f", &ck, &lp[0], &lp[1], &lp[2], &lq[0], &lq[1], &lq[2], &lq[3]) == 8 && ck) {
             float ql = sqrtf(lq[0] * lq[0] + lq[1] * lq[1] + lq[2] * lq[2] + lq[3] * lq[3]);
-            if (ql > 0.5f && ql < 1.5f && isfinite(lp[0] + lp[1] + lp[2])) {
+            if (ql > 0.5f && ql < 1.5f && sane3(lp, 3, 1000)) {
                 s.carrier_key = ck;
                 memcpy(s.cpos, lp, 12);
                 for (int c = 0; c < 4; c++) s.cq[c] = lq[c] / ql;
@@ -572,13 +602,13 @@ void coop_player_line(char *line) {
         unsigned bf = 0;
         if (sscanf(f[10], "%llx,%f,%f,%u", &uk, &be, &bi, &bf) >= 1) {
             s.uh_key = uk;
-            if (isfinite(be) && be >= 0) s.batt_extra = be;
-            if (isfinite(bi) && bi >= 0) s.batt_inf = bi;
+            s.batt_extra = within(be, 1e6f), s.batt_inf = within(bi, 1e6f);
             s.batt_flags = bf;
         }
     }
     s.has_gst = n >= 13 && sscanf(f[12], "%d,%d,%d,%f,%d,%d,%d,%f,%f", &s.gst[0], &s.gst[1], &s.gst[2], &s.charge, &s.nocked, &s.zon[0], &s.zon[1],
                                   &s.batt[0], &s.batt[1]) >= 5;   // PROP-010
+    s.charge = within(s.charge, 100), s.batt[0] = within(s.batt[0], 1e6f), s.batt[1] = within(s.batt[1], 1e6f);
     s.has_skel = n >= 12 && f[11][0] && b64_dec(f[11], (uint8_t *)s.skel, sizeof s.skel) == sizeof s.skel;   // PROP-010
     if (n >= 14 && f[13][0]) horse_parse(f[13], &s);   // TASK-139
     if (n >= 15 && f[14][0]) glider_parse(f[14], &s);   // TASK-177
@@ -607,15 +637,7 @@ static void glider_parse(char *fld, Sample *s) {
     for (int c = 0; c < 4; c++) s->gq[c] /= l;
     if (b64_dec(t[8], (uint8_t *)s->gskel, (size_t)nb * 14) != (size_t)nb * 14) return;
     s->gnb = nb, s->has_glider = 1;
-    if (n >= 11 && t[9][0] && strlen(t[9]) < sizeof s->gbone) {   // its bind (bone, 12 numbers)
-        int k = 0;
-        for (char *q = t[10]; *q && k < 12; k++) {
-            s->gbind[k] = strtof(q, &q);
-            if (!isfinite(s->gbind[k])) break;
-            if (*q == ';') q++;
-        }
-        if (k == 12) snprintf(s->gbone, sizeof s->gbone, "%s", t[9]), clean(s->gbone);
-    }
+    if (n >= 11 && plain_name(t[9], sizeof s->gbone - 1) && numbers12(t[10], s->gbind)) snprintf(s->gbone, sizeof s->gbone, "%s", t[9]);   // its bind
 }
 // TASK-139: the horse field (see the header) into a sample; a malformed field leaves it without a horse.
 static void horse_parse(char *fld, Sample *s) {
@@ -629,7 +651,8 @@ static void horse_parse(char *fld, Sample *s) {
     memset(h, 0, sizeof *h);
     snprintf(h->name, sizeof h->name, "%s", t[0]);
     h->color = atoi(t[1]), h->foot = atoi(t[2]), h->nature = atoi(t[3]);
-    for (int i = 0; i < 3; i++) snprintf(h->tack[i], sizeof h->tack[i], "%s", t[4 + i]);
+    if (h->color < -1 || h->color > 255 || h->foot < -1 || h->foot > 255 || h->nature < -1 || h->nature > 255) return;
+    for (int i = 0; i < 3; i++) if (plain_name(t[4 + i], sizeof h->tack[i] - 1)) snprintf(h->tack[i], sizeof h->tack[i], "%s", t[4 + i]);
     h->ridden = atoi(t[7]);
     float l = 0;
     for (int c = 0; c < 3; c++) {
@@ -641,18 +664,9 @@ static void horse_parse(char *fld, Sample *s) {
     if (!(l > 0.5f && l < 1.5f) || atoi(t[15]) != HORSE_BONES) return;
     for (int c = 0; c < 4; c++) s->hq[c] /= l;
     if (b64_dec(t[16], (uint8_t *)s->hskel, sizeof s->hskel) != sizeof s->hskel) return;
-    if (t[17][0]) {   // the rider's bind local (12 numbers)
-        int k = 0;
-        for (char *q = t[17]; *q && k < 12; k++) {
-            h->bind[k] = strtof(q, &q);
-            if (!isfinite(h->bind[k])) break;
-            if (*q == ';') q++;
-        }
-        h->has_bind = k == 12;
-    }
+    h->has_bind = numbers12(t[17], h->bind);   // the rider's bind local
     h->hands = t[18][0] ? atoi(t[18]) : -1;
     clean(h->name);
-    for (int i = 0; i < 3; i++) clean(h->tack[i]);
     s->has_horse = h->name[0] != 0;
 }
 

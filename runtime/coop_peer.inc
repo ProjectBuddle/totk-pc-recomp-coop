@@ -225,9 +225,9 @@ static void peer_fused_bursts(Cpu *c) {
     plat_mutex_unlock(&g_lock);
     for (int i = 0; i < n; i++) {
         int k = peer_slot(q[i].author);
-        if (k < 0 || !g_pa[k].actor) continue;
+        if (k < 0 || !g_pa[k].actor || !actor_ref_valid(&g_pa[k].ref)) continue;
         uint64_t part = weapon_fused_part(eu_dyn_piece(actor_eu(g_pa[k].actor), q[i].slot ? 4 : 0)), comps = 0, life = 0;
-        if (!part || !rd64(part + 0x228, &comps) || !rd64(comps + LIFE_COMP_AT, &life) || !plausible(life)) {
+        if (!part || !rd64(part + 0x228, &comps) || !plausible(comps) || !rd64(comps + LIFE_COMP_AT, &life) || !plausible(life)) {
             rt_log("peer: player %d's fused %s triggered, but the copy's %s has no fused part", q[i].author, q[i].name, q[i].slot ? "shield" : "weapon");
             continue;
         }
@@ -314,13 +314,14 @@ size_t coop_battery_lines(char *out, size_t cap, int my_id, int is_ref) {
     return n;
 }
 void coop_battery_line(const char *line, int my_id, int is_ref) {
-    if (!line || line[0] != 'k' || line[1] != ' ' || !battery_shared_mode()) return;
+    if (!line || line[0] != 'k' || line[1] != ' ' || !line[2] || line[3] != ' ' || !battery_shared_mode()) return;
     int sender = -1;
     if (line[2] == 's') {
         CoopBatteryState st;
         unsigned fl = 0;
         if (sscanf(line + 4, "%f %f %f %f %u %d", &st.amount, &st.capacity, &st.extra, &st.inf_timer, &fl, &sender) == 6 &&
-            sender != my_id && !is_ref && isfinite(st.amount + st.capacity + st.extra + st.inf_timer) && st.capacity > 0) {
+            sender != my_id && !is_ref && 
+            st.capacity > 0 && st.capacity <= 1e6f && st.amount >= 0 && st.amount <= 1e6f && st.extra >= 0 && st.extra <= 1e6f && st.inf_timer >= 0 && st.inf_timer <= 1e4f) {
             st.flags = fl;
             plat_mutex_lock(&g_batt_lock);
             g_batt_shared.pool = st;
@@ -330,11 +331,11 @@ void coop_battery_line(const char *line, int my_id, int is_ref) {
     } else if (line[2] == 'd' && is_ref) {
         float dr = 0, rf = 0, ex = 0, inf = 0;
         if (sscanf(line + 4, "%f %f %f %f %d", &dr, &rf, &ex, &inf, &sender) == 5 &&
-            sender != my_id && isfinite(dr + rf + ex + inf)) {
+            sender != my_id) {
             plat_mutex_lock(&g_batt_lock);
-            if (dr > 0 && dr < 24000.0f) g_batt_shared.pending_drain += dr;
-            if (rf > 0 && rf < 24000.0f) g_batt_shared.pending_refill += rf;
-            if (ex > 0 && ex < 24000.0f) g_batt_shared.pending_extra += ex;
+            if (dr > 0 && dr < 24000.0f) g_batt_shared.pending_drain = fminf(g_batt_shared.pending_drain + dr, 1e6f);
+            if (rf > 0 && rf < 24000.0f) g_batt_shared.pending_refill = fminf(g_batt_shared.pending_refill + rf, 1e6f);
+            if (ex > 0 && ex < 24000.0f) g_batt_shared.pending_extra = fminf(g_batt_shared.pending_extra + ex, 1e6f);
             if (inf > g_batt_shared.pending_inf && inf < 120.0f) g_batt_shared.pending_inf = inf;
             plat_mutex_unlock(&g_batt_lock);
         }
@@ -394,11 +395,22 @@ static void piece_delete(Cpu *c, int k, const ActorRef *r) {
     if (part) actor_delete(c, part);
     if (actor_delete(c, r->actor)) rt_log("peer: player %d: a piece it no longer wears (0x%llx) removed", peer_id(k), (unsigned long long)r->actor);
 }
+// What a figure holds hits nothing here but this game's Link (coop.c coop_hit_refused): a device on its weapon runs in its player's game too.
+static uint64_t g_figure_gear[PEER_N * 6];   // each figure's weapon, shield and bow and what is fused to them; written each frame, read without a lock
+static int figure_gear_attacks(uint64_t att) {
+    for (int i = 0; att && i < PEER_N * 6; i++) if (__atomic_load_n(&g_figure_gear[i], __ATOMIC_RELAXED) == att) return 1;
+    return 0;
+}
 static void peer_pieces_tick(Cpu *c, int k, double t) {
     static const int dyn[3] = {0, 4, 3};
     uint64_t eu = g_pa[k].actor && actor_ref_valid(&g_pa[k].ref) ? actor_eu(g_pa[k].actor) : 0;
     ActorRef cur[3], old;
-    for (int s = 0; s < 3; s++) actor_ref_set(&cur[s], eu ? eu_dyn_piece(eu, dyn[s]) : 0);
+    for (int s = 0; s < 3; s++) {
+        uint64_t piece = eu ? eu_dyn_piece(eu, dyn[s]) : 0;
+        actor_ref_set(&cur[s], piece);
+        __atomic_store_n(&g_figure_gear[k * 6 + s * 2], piece, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_figure_gear[k * 6 + s * 2 + 1], piece ? weapon_fused_part(piece) : 0, __ATOMIC_RELAXED);
+    }
     if (rule_pieces_seen(&g_pieces_of[k], cur, t, &old)) piece_delete(c, k, &old);
     while (rule_piece_due(&g_pieces_of[k], t, &old)) piece_delete(c, k, &old);
 }
@@ -1470,9 +1482,10 @@ static void glider_tick(Cpu *c, double t) {
             if (p->model && mnb != nb) {
                 if (!(p->said & 2)) p->said |= 2, rt_log("peer: player %d's glider copy has %u bones, theirs %d: not posed", id, mnb, nb);
                 p->model = 0;
-            } else if (p->model && !(p->said & 1)) p->said |= 1, rt_log("peer: player %d's glider copy posed (%d bones)", id, nb);
+            } else if (p->model) p->nb = nb;
+            if (p->model && !(p->said & 1)) p->said |= 1, rt_log("peer: player %d's glider copy posed (%d bones)", id, nb);
         }
-        if (p->model && pose_locals(p->model, NULL)) glider_publish(k, p->model, nb, bones);
+        if (p->model && nb == p->nb && pose_locals(p->model, NULL)) glider_publish(k, p->model, nb, bones);
     }
 }
 static void glider_world(uint64_t model) {   // the world-calc hook's part (job threads), triple-buffered with embedded nb

@@ -639,7 +639,7 @@ static void pin_line(const char *line) {   // under lock
         P.pins[i].colour = colour, memcpy(P.pins[i].p, p, 12);
         rt_log("coop: shared progress: map pin %d at %.0f %.0f %.0f from the other player", i, p[0], p[1], p[2]);
         if (P.role == 1 || P.is_ref) stamp_say("Q %d %x %.2f %.2f %.2f\n", i, colour, p[0], p[1], p[2]);   // the host's (TASK-119: the reference's) order is the order
-    } else {
+    } else if (strstr(line, " -")) {
         for (int c = 0; c < 2; c++) {
             uint64_t C = c ? a[0].saved : a[0].live;
             if (C && plat_mem_readable(C + 4ull * (uint64_t)i, 4)) *(volatile uint32_t *)(uintptr_t)(C + 4ull * (uint64_t)i) = STAMP_INVALID;

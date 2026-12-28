@@ -915,11 +915,11 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
     int ngo = 0;
     static P2Follow work[P2_MAX];
     static int done[P2_MAX], fresh[P2_MAX];   // fresh: its actor was found this frame
-    double behind[COOP_PLAYERS];
+    double behind[COOP_PLAYERS], clocks[COOP_PLAYERS];   // clocks: how far theirs is off
     plat_mutex_lock(&g_lock);
     int n = g_np2f;
     memcpy(work, g_p2f, sizeof work[0] * (size_t)n);
-    for (int i = 0; i < COOP_PLAYERS; i++) behind[i] = p2_behind(i);
+    for (int i = 0; i < COOP_PLAYERS; i++) behind[i] = p2_behind(i), clocks[i] = g_en.clock[i].have ? en_clock_off(&g_en.clock[i]) / 1000 : 0;
     plat_mutex_unlock(&g_lock);
     float link_pos[3] = {0, 0, 0};
     int have_link = game_player_pos(link_pos);
@@ -1088,7 +1088,7 @@ static void p2_follow_tick(Cpu *c, double wall, double dt) {
         float e[3] = {p0[0] - cp[0], p0[1] - cp[1], p0[2] - cp[2]};   // how far off it is now: not the step it is about to make
         cb_turn(cq, q0, turn);
         CbDrive way = g->d;
-        *g = (P2Go){.i = i, .rest = rest, .err = cb_len(e), .turn = cb_len(turn), .shown = wall - tt - (g_en.clock[f->sender].have ? en_clock_off(&g_en.clock[f->sender]) / 1000 : 0), .d = way};
+        *g = (P2Go){.i = i, .rest = rest, .err = cb_len(e), .turn = cb_len(turn), .shown = wall - tt - (f->sender >= 0 && f->sender < COOP_PLAYERS ? clocks[f->sender] : 0), .d = way};
         memcpy(g->tp, p0, 12), memcpy(g->tq, q0, 16), memcpy(g->cp, cp, 12), memcpy(g->cq, cq, 16);
         if (g->err > f->err_max) f->err_max = g->err;
         f->frames++;
