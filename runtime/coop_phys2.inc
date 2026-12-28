@@ -313,8 +313,8 @@ static int p2_recall_held(uint64_t a) {
     return __atomic_load_n(&g_death_state, __ATOMIC_ACQUIRE) == DEATH_IDLE && p2_recalled(a);
 }
 static int p2_following(uint64_t ph);
-// Claiming anything placed that moves here (settling, traps) is off (Saito: leave what the game moves by itself alone). TODO
-// (impulse hooks 0x312718 / 0x29ae114 / 0x44be18): a hit, bomb or arrow on a thing nobody owns yet makes this game its owner.
+// Whatever moves here and nobody runs yet is this game's: so a hit, a bomb or an arrow on a thing at rest is claimed by the push it gives,
+// a frame or two later (p2_moving_here), and no hook on the impulse itself is needed.
 static int g_p2_claim_moving = 1;   // Saito (2026-11-28 evening): anything a player sets moving syncs, chain reactions too; things the
                                      // game moves the same in every world are claimed by both, the lower id keeps it, the others mirror it
 // A placed thing this game's physics moves (not a copy of another's): its body reports speed AND it really moved since the last
