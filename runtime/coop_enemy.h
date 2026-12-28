@@ -24,6 +24,9 @@
 //   E p <to> <from> <id> <gen> <epoch> <ms> <jump> <x y z> <qx qy qz qw> <still ms> ;     its place only
 //   E x <to> <from> <id> <gen> <epoch> <k|r|d> <base> <bver> <dealt 0..4> ;
 //                                                                    killed; released (its game no longer has it); or dropped: it is another enemy's twin
+//   E b <to> <from> <id> <gen> <epoch> <base> <bver> <dealt 0..4> ;  its owner took it over with an older base: the later one, from a game that had it
+//   E k <to> <from> <id> <gen> <epoch> <type> <strength> <heavy> <knock-back> <elements> <kind> <two parts> <attributes> <impulse> <direction>
+//       <place, from the enemy's> <speed> <attacker's place> ;      how <from>'s attack landed on it (EnHit)
 //   H <to> <from> <id> <gen> <total> ;                              all the damage <from>'s game has dealt to it
 // <hands>: weapon,bow,shield as actor names, "-" for none, each with "+<actor>" for what is fused to it.
 // <to> is a hex bit mask of the players it is for. <from> must be the connection it came in on (the relay checks).
