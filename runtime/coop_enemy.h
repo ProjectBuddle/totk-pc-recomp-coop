@@ -53,6 +53,7 @@ enum {
     EN_SILENT_MS = 4000,         // an owner that is here but says nothing about it this long has lost it
     EN_SILENT_FAR_MS = 9000,
     EN_GEN_MAX = 1000000, EN_EPOCH_MAX = 100000000,
+    EN_HITS = 16, EN_OWN_HIT_MS = 700, EN_BLOW_MS = 50,
     EN_OFFER_MS = 1000,
     EN_STOPPED_MS = 300,         // a world standing still this long is not a hitch: its enemies go to a game that runs
     EN_HIT_MS = 400,             // an unconfirmed total again after this long
@@ -100,6 +101,14 @@ static inline void en_clock_tick(EnClock *c, double now) {
 // ---- what is known about one enemy
 typedef struct { int brain, tr[3]; char form[48]; } EnAi;
 typedef struct { double ms; float pos[3], q[4]; uint32_t jump; } EnSample;
+// How a player's attack landed on another's enemy: what the game's own damage step needs to play it there (the fields of its hit record).
+// at: from the enemy's place; from: where the attacker stood. The life it took goes by the totals, not by this.
+typedef struct {
+    int type, intensity, heavy, knock, elem;
+    uint32_t tag, part[2];       // the attack's kind; which of the enemy's bodies was touched
+    uint64_t attr;
+    float impulse, dir[3], at[3], vel[3], from[3];
+} EnHit;
 typedef struct {
     uint64_t key;                // the placement hash, or the maker's number
     uint8_t used, placed, made, copy;   // made: by this game; copy: its actor here was made by co-op to show another's
@@ -136,6 +145,7 @@ typedef struct {
     uint32_t jump;
     uint64_t both_at;            // another game's poses for one I run last came
     int resting, offers;
+    uint64_t own_ms, blow_ms;    // an attack of this player's landed on it here; the last one told to the others
 } EnRec;
 
 typedef struct {
@@ -161,6 +171,8 @@ struct EnSession {
     float keep_m;                // EN_KEEP_M (test runs shorten it)
     int hold_ms;
     uint64_t stopped;            // since when this game's world stands still (Game Over, a film, a loading screen); 0: it runs
+    struct { EnRec *r; EnHit h; } hit[EN_HITS];   // others' attacks, for the game (en_hit_next)
+    int nhit;
     void (*send)(void *ctx, uint32_t to, const char *line, size_t n);   // a whole line with its newline
     void *ctx;
 };
@@ -255,6 +267,32 @@ static inline void en_send_total(EnSession *s, EnRec *r, uint64_t ms) {
     r->hit_ms = ms;
 }
 
+static inline uint32_t en_in_range(const EnSession *s, const float pos[3], float range);
+// This player's attack touched it. The others' games are told how, so that it staggers, flies, freezes and burns there too: in its owner's
+// for good, in the rest as they show it.
+static inline void en_own_hit(EnSession *s, EnRec *r, const EnHit *h, uint64_t ms) {
+    r->own_ms = ms;
+    uint32_t to = en_in_range(s, r->pos, EN_RANGE_M) | (en_theirs(s, r) ? 1u << r->owner : 0);
+    if (s->me < 0 || !to || r->end != EN_ALIVE || r->boss || !h || (r->blow_ms && en_ago(ms, r->blow_ms) < EN_BLOW_MS)) return;
+    r->blow_ms = ms;
+    char line[512], id[24];
+    en_id(id, sizeof id, r);
+    int n = snprintf(line, sizeof line, "E k %x %d %s %u %u %d %d %d %d %d %x %x %x %llx %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f ;\n",
+                     to, s->me, id, r->gen, r->epoch, h->type, h->intensity, h->heavy, h->knock, h->elem, h->tag, h->part[0], h->part[1],
+                     (unsigned long long)h->attr, h->impulse, h->dir[0], h->dir[1], h->dir[2], h->at[0], h->at[1], h->at[2], h->vel[0], h->vel[1], h->vel[2],
+                     h->from[0], h->from[1], h->from[2]);
+    en_emit(s, to, line, (size_t)n);
+}
+static inline EnRec *en_hit_next(EnSession *s, EnHit *h) {   // the next attack to hand to the game, NULL: none
+    while (s->nhit > 0) {
+        EnRec *r = s->hit[0].r;
+        *h = s->hit[0].h;
+        memmove(s->hit, s->hit + 1, sizeof s->hit[0] * (size_t)--s->nhit);
+        if (r->used && r->here && r->end == EN_ALIVE) return r;
+    }
+    return NULL;
+}
+
 // ---- ends
 static inline void en_killed(EnSession *s, EnRec *r, uint64_t ms) {
     if (r->end == EN_KILLED) return;
@@ -346,6 +384,9 @@ static inline int en_life(EnSession *s, EnRec *r, int life, uint64_t ms) {
     if (r->shown < 0) r->shown = life;
     if (r->end == EN_KILLED) return r->shown = 0;
     int down = r->shown - life;
+    // Another's enemy: burning, falls and blows between enemies happen in its owner's world as well and are counted there. Only this
+    // player's own attacks count here. (A boss's life may be hit through a part that is another actor, so all of it counts.)
+    if (down > 0 && en_theirs(s, r) && !r->boss && en_ago(ms, r->own_ms) > EN_OWN_HIT_MS) life = r->shown, down = 0;
     if (down > 0) {
         r->fight_ms = ms;
         if (s->me >= 0 && (r->joined || en_mine(s, r))) {
@@ -521,13 +562,14 @@ static inline int en_plain(const char *s) {   // a plain word: only these reach 
 }
 
 typedef struct {
-    char kind;                   // s h p x, H for a total
+    char kind;                   // s h p x b k, H for a total
     uint32_t to, gen, epoch, jump, map, bver;
     int from, placed, base, dealt[EN_PLAYERS], boss, still, why, dropped, total;
     uint64_t key, ms, maker;
     float pos[3], q[4];
     char name[48], hands[EN_HANDS];
     EnAi ai;
+    EnHit hit;
 } EnLine;
 // The k-th of what it holds (0 weapon, 1 bow, 2 shield): its actor's name and what is fused to it ("" none). 0: not such a list.
 static inline int en_hand(const char *hands, int k, char name[48], char fused[48]) {
@@ -555,7 +597,7 @@ static inline int en_parse(const char *line, EnLine *l) {
     l->kind = 'H';
     if (w[0] == 'E') {
         en_word(&r, w, sizeof w);
-        if (w[1] || !strchr("shpxb", w[0]) || !w[0]) return 0;
+        if (w[1] || !strchr("shpxbk", w[0]) || !w[0]) return 0;
         l->kind = w[0];
     }
     l->to = (uint32_t)en_u64(&r, 16, (1u << EN_PLAYERS) - 1), l->from = en_int(&r, 0, EN_PLAYERS - 1);
@@ -575,6 +617,17 @@ static inline int en_parse(const char *line, EnLine *l) {
         if (!(n2 > 0.9f && n2 < 1.1f)) return 0;
         p2_qnorm(l->q);
     }
+    if (l->kind == 'k') {
+        EnHit *h = &l->hit;
+        h->type = en_int(&r, 0, 255), h->intensity = en_int(&r, 0, 255), h->heavy = en_int(&r, 0, 255), h->knock = en_int(&r, 0, 255), h->elem = en_int(&r, 0, 65535);
+        h->tag = (uint32_t)en_u64(&r, 16, UINT32_MAX);
+        for (int i = 0; i < 2; i++) h->part[i] = (uint32_t)en_u64(&r, 16, UINT32_MAX);
+        h->attr = en_u64(&r, 16, UINT64_MAX), h->impulse = en_float(&r, 1e5f);
+        for (int i = 0; i < 3; i++) h->dir[i] = en_float(&r, 1.01f);
+        for (int i = 0; i < 3; i++) h->at[i] = en_float(&r, 100);
+        for (int i = 0; i < 3; i++) h->vel[i] = en_float(&r, 1000);
+        for (int i = 0; i < 3; i++) h->from[i] = en_float(&r, 20000);
+    }
     if (l->kind == 'p') l->still = en_int(&r, 0, 1000000);
     if (l->kind == 'x') {
         en_word(&r, w, sizeof w);
@@ -587,7 +640,7 @@ static inline int en_parse(const char *line, EnLine *l) {
         if (strncmp(l->name, "Enemy_", 6) || !en_plain(l->name)) return 0;
         l->maker = en_u64(&r, 16, UINT64_MAX);
     }
-    if (l->kind != 'H' && l->kind != 'p') {
+    if (l->kind != 'H' && l->kind != 'p' && l->kind != 'k') {
         l->base = en_int(&r, 0, EN_LIFE_MAX), l->bver = (uint32_t)en_u64(&r, 10, UINT32_MAX);
         for (int i = 0; i < EN_PLAYERS; i++) l->dealt[i] = en_int(&r, 0, EN_LIFE_MAX);
     }
@@ -693,6 +746,10 @@ static inline int en_line(EnSession *s, const char *line, int sender, uint64_t m
         if (l.gen != r->gen || r->end != EN_ALIVE) return 1;
         en_merge(s, r, l.dealt);
         if (en_base_in(r, l.base, l.bver, 0)) r->took_ms = ms, r->dirty = 1;
+        return 1;
+    }
+    if (l.kind == 'k') {
+        if (l.gen == r->gen && r->here && r->end == EN_ALIVE && !r->boss && s->nhit < EN_HITS) s->hit[s->nhit].r = r, s->hit[s->nhit++].h = l.hit;
         return 1;
     }
     // x: an end

@@ -654,13 +654,101 @@ static void parts_send(double t);   // below: the enemies' things
 static size_t eshot_lines(char *out, size_t cap);   // coop_shots.inc
 static void eshots_tick(Cpu *c, double t);
 // The frame's part, no lock held. walked: this frame listed the actors anew.
+// ---- hits. The game gathers what touched an actor in one place (coop_hooks.c: gate, fill, list), on job threads.
+static uint64_t g_en_copies[EN_MAX * 2];   // the actors that show another's enemies, and their weapons: written by enemies_actors
+static int g_ncopies;
+static int enemy_copy_attacks(uint64_t att) {   // an attack of theirs on anything but Link counts in their owner's world
+    int n = __atomic_load_n(&g_ncopies, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) if (__atomic_load_n(&g_en_copies[i], __ATOMIC_RELAXED) == att) return 1;
+    return 0;
+}
+static void enemies_copies(void) {   // under g_lock
+    int n = 0;
+    for (int i = 0; i < EN_MAX; i++) {
+        if (!g_en_actor[i] || !g_en.e[i].used || !en_theirs(&g_en, &g_en.e[i]) || g_en.e[i].boss) continue;
+        uint64_t comps = 0, eu = 0, w = 0;
+        __atomic_store_n(&g_en_copies[n++], g_en_actor[i], __ATOMIC_RELAXED);
+        if (rd64(g_en_actor[i] + 0x228, &comps) && plausible(comps) && rd64(comps + 0x230, &eu) && plausible(eu) && (w = eu_dyn_piece(eu, 0)))
+            __atomic_store_n(&g_en_copies[n++], w, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_ncopies, n, __ATOMIC_RELEASE);
+}
+// A hit record's fields (main+0x1a56360 writes them from the attack sensor; the same offsets as Link's, hit_hook.c)
+enum { HR_DIR = 0x0c, HR_PART = 0x18, HR_AT = 0x40, HR_VEL = 0x4c, HR_TYPE = 0x90, HR_ELEM = 0x96, HR_POWER = 0xa0, HR_FACTOR = 0xa4, HR_IMPULSE = 0xa8,
+       HR_FROM = 0xb0, HR_ATTR = 0x1b0, HR_TAG = 0x1b8, HR_SIZE = 0x1c0 };
+static void enemy_hit_filled(const uint8_t *r, uint64_t tgt) {   // something of this world hit tgt
+    plat_mutex_lock(&g_lock);
+    for (int i = 0; i < EN_MAX; i++) {
+        if (g_en_actor[i] != tgt || !g_en.e[i].used) continue;
+        EnRec *e = &g_en.e[i];
+        EnHit h = {.type = r[HR_TYPE], .intensity = r[HR_TYPE + 1], .heavy = r[HR_TYPE + 2], .knock = r[HR_TYPE + 3], .elem = r[HR_ELEM] | r[HR_ELEM + 1] << 8};
+        float at[3], p[3];
+        memcpy(&h.tag, r + HR_TAG, 4), memcpy(&h.attr, r + HR_ATTR, 8), memcpy(&h.impulse, r + HR_IMPULSE, 4);
+        memcpy(&h.part[0], r + HR_PART, 4), memcpy(&h.part[1], r + HR_PART + 8, 4);
+        memcpy(h.dir, r + HR_DIR, 12), memcpy(at, r + HR_AT, 12), memcpy(h.vel, r + HR_VEL, 12), memcpy(h.from, r + HR_FROM, 12);
+        int ok = rd(tgt + POS_AT, p, 12) && sane3(at, 3, WORLD_M) && sane3(h.vel, 3, 1000) && sane3(h.from, 3, WORLD_M) && sane3(h.dir, 3, 1.01f) && sane3(&h.impulse, 1, 1e5f);
+        for (int k = 0; ok && k < 3; k++) h.at[k] = at[k] - p[k], ok = fabsf(h.at[k]) < 50;
+        en_own_hit(&g_en, e, ok ? &h : NULL, plat_now_ms());
+        break;
+    }
+    plat_mutex_unlock(&g_lock);
+}
+static PlatMutex g_hitin_lock = PLAT_MUTEX_INIT;
+static struct { uint64_t actor, ms; EnHit h; } g_hitin[EN_HITS];   // others' attacks on the enemies here, for the damage step
+static int g_nhitin;
+static void enemies_hits_in(uint64_t ms) {   // under g_lock
+    EnHit h;
+    for (EnRec *r; (r = en_hit_next(&g_en, &h)) != NULL;) {
+        uint64_t a = g_en_actor[r - g_en.e];
+        if (!a) continue;
+        plat_mutex_lock(&g_hitin_lock);
+        if (g_nhitin < EN_HITS) g_hitin[g_nhitin].actor = a, g_hitin[g_nhitin].ms = ms, g_hitin[g_nhitin].h = h, __atomic_store_n(&g_nhitin, g_nhitin + 1, __ATOMIC_RELEASE);
+        plat_mutex_unlock(&g_hitin_lock);
+        rt_log("coop: another player's hit on %s: type %d, strength %d, knock-back %d, elements %#x", r->name, h.type, h.intensity, h.knock, h.elem);
+    }
+    plat_mutex_lock(&g_hitin_lock);   // an actor that takes no step any more never fetches its own
+    int n = 0;
+    for (int i = 0; i < g_nhitin; i++) if (en_ago(ms, g_hitin[i].ms) < 500) g_hitin[n++] = g_hitin[i];
+    __atomic_store_n(&g_nhitin, n, __ATOMIC_RELEASE);
+    plat_mutex_unlock(&g_hitin_lock);
+}
+void coop_hits_add(uint64_t actor, uint64_t list) {   // the actor's own damage step, a job thread
+    if (!__atomic_load_n(&g_nhitin, __ATOMIC_ACQUIRE)) return;
+    EnHit h[4];
+    int n = 0;
+    plat_mutex_lock(&g_hitin_lock);
+    for (int i = 0; i < g_nhitin && n < 4;) {
+        if (g_hitin[i].actor != actor) { i++; continue; }
+        h[n++] = g_hitin[i].h;
+        g_hitin[i] = g_hitin[g_nhitin - 1], __atomic_store_n(&g_nhitin, g_nhitin - 1, __ATOMIC_RELEASE);
+    }
+    plat_mutex_unlock(&g_hitin_lock);
+    uint32_t cap = 0, count = 0;
+    uint64_t recs = 0;
+    float p[3];
+    if (!n || !rd(list + 8, &cap, 4) || !rd(list + 0x10, &recs, 8) || !rd(list + 0x18, &count, 4) || !recs || cap > 64 || !rd(actor + POS_AT, p, 12)) return;
+    for (int i = 0; i < n && count < cap; i++) {   // the slot is as the game cleared it after the last step (main+0x1a550d4): no actor, no shape
+        uint8_t *r = (uint8_t *)(uintptr_t)(recs + (uint64_t)count * HR_SIZE);
+        float at[3] = {p[0] + h[i].at[0], p[1] + h[i].at[1], p[2] + h[i].at[2]}, one = 1;
+        int32_t none = 0;   // the life it took comes with the totals
+        r[10] = 0;
+        memcpy(r + HR_PART, &h[i].part[0], 4), memcpy(r + HR_PART + 8, &h[i].part[1], 4);
+        r[HR_TYPE] = (uint8_t)h[i].type, r[HR_TYPE + 1] = (uint8_t)h[i].intensity, r[HR_TYPE + 2] = (uint8_t)h[i].heavy, r[HR_TYPE + 3] = (uint8_t)h[i].knock;
+        r[HR_ELEM] = (uint8_t)h[i].elem, r[HR_ELEM + 1] = (uint8_t)(h[i].elem >> 8);
+        memcpy(r + HR_DIR, h[i].dir, 12), memcpy(r + HR_AT, at, 12), memcpy(r + HR_VEL, h[i].vel, 12), memcpy(r + HR_FROM, h[i].from, 12);
+        memcpy(r + HR_POWER, &none, 4), memcpy(r + HR_FACTOR, &one, 4), memcpy(r + HR_IMPULSE, &h[i].impulse, 4);
+        memcpy(r + HR_ATTR, &h[i].attr, 8), memcpy(r + HR_TAG, &h[i].tag, 4);
+        count++;
+    }
+    wr(list + 0x18, &count, 4);
+}
 static void enemies_tick(Cpu *c, double t, int walked) {
     enemies_made(c, plat_now_ms());
     plat_mutex_lock(&g_lock);
     uint64_t ms = plat_now_ms();
     enemies_reload(t, ms);
     enemies_session(t, ms);
-    enemies_actors(t, ms);
+    enemies_actors(t, ms), enemies_copies(), enemies_hits_in(ms);
     if (walked) enemies_found(ms), enemies_pair(ms);
     en_tick(&g_en, ms);
     enemies_stats();

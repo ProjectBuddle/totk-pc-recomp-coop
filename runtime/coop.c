@@ -6936,6 +6936,8 @@ static void arrow_copy_end(Cpu *c, uint64_t a, const float p[3]) {
 // gate and record fill of the one Tg pass for non-player targets (coop_hooks.c host_hit_gate / host_hit_fill; Fable static read
 // coop/re/task134-hits/report.md). Job threads: no g_lock on the gate's path, only the snapshots items_tick writes.
 static uint64_t g_eshot_snap[SHOTS_IN];   // coop_shots.inc: a copy's shot standing for its owner's
+static int enemy_copy_attacks(uint64_t att);   // coop_enemies.inc
+static void enemy_hit_filled(const uint8_t *r, uint64_t tgt);
 static int snap_has(const uint64_t *v, int n, uint64_t a) {
     for (int k = 0; a && k < n; k++)
         if (__atomic_load_n(&v[k], __ATOMIC_RELAXED) == a) return 1;
@@ -6943,11 +6945,12 @@ static int snap_has(const uint64_t *v, int n, uint64_t a) {
 }
 // A display copy's own attacks (its sensor, its burst when the blast's sensor is its own) touch nothing here that isn't a player:
 // its owner's world made the same hit (on the owner's enemy, or on its copy, whose damage comes here as H/E lines). Hits on this
-// game's Link don't pass this gate (his own pass 0x303a70): a burst still hurts him (friendly fire). Actors a copy creates (its burst's
+// game's Link are let through: a burst still hurts him (friendly fire). Actors a copy creates (its burst's
 // field/blast actors: g_copy_kids, from the create hook) count as the copy.
 int coop_hit_refused(uint64_t att, uint64_t tgt, uint64_t sensor) {
     (void)sensor;
-    if (!g_role || !att) return 0;
+    if (!g_role || !att || tgt == g_player) return 0;   // (what hits Link here hurts him)
+    if (enemy_copy_attacks(att)) return 1;
     if (snap_has(g_eshot_snap, SHOTS_IN, att) || (items_on() && (snap_has(g_copy_snap, ITEMS_MAX, att) || snap_has(g_copy_kids, COPY_KIDS, att)))) {
         static int said;
         if (said < 40) {
@@ -6963,15 +6966,16 @@ int coop_hit_refused(uint64_t att, uint64_t tgt, uint64_t sensor) {
 // puts it in Link's hit list (hit_hook_record): the arrow's damage, type, element bits, knock-back, as an enemy's arrow. Once per
 // arrow and figure. The figure itself has no damage component: nothing happens to it here.
 void coop_hit_filled_by(uint64_t rec, uint64_t att, uint64_t tgt) {
-    if (!g_role || !rec || !att || !tgt || !items_on()) return;
+    uint8_t r[0x1c0];
+    if (!g_role || !rec || !att || !tgt || !rd(rec, r, sizeof r)) return;
+    enemy_hit_filled(r, tgt);
+    if (!items_on()) return;
     int k = 0;
     while (k < PEER_N && __atomic_load_n(&g_pa[k].actor, __ATOMIC_RELAXED) != tgt) k++;
     if (k == PEER_N || !snap_has(g_arrow_snap, ITEMS_MAX, att)) return;
     int victim = peer_id(k);
     static struct { uint64_t a; int v; } done[16];
     static int ndone;
-    uint8_t r[0x1c0];
-    if (!rd(rec, r, sizeof r)) return;
     HitRec h;
     memset(&h, 0, sizeof h);
     h.type = r[0x90], h.intensity = r[0x91], h.knock = r[0x93];

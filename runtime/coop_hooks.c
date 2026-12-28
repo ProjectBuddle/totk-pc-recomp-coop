@@ -142,6 +142,7 @@
 #define HOST_SHOT_WHY (RT_PATCH_PAGE + 0x540)   // the 4 end-reason log calls of ChemicalBallShootModule (`bl 0x408590`)
 #define GUEST_LOG_408590 0x7000408590ull
 #define HOST_BATTERY (RT_PATCH_PAGE + 0x550)   // (TASK-096: was 0x510, TASK-088 holds that) main+0x67a370 `ldr s9, [sp, #0x30]` in the battery display step 0x67a284
+#define HOST_HIT_LIST (RT_PATCH_PAGE + 0x8c0)    // main+0x304264 / 0x84a9a8 `ldr w8, [x8, #0x18]`: an actor's hits of this step are all gathered (coop_enemies.inc)
 #define HOST_HIT (RT_PATCH_PAGE + 0xf20)    // set hithook (duels): main+0x2fa954 `bl 0x315dd4`
 #define GUEST_HIT_CONSUME 0x7000315dd4ull   // turns Link's hit list into damage and reactions
 #define GUEST_EVENT_REQUEST 0x7002b231ccull   // request an event from an actor's event component
@@ -920,8 +921,9 @@ static void host_dragons(Cpu *c) {
 
 int coop_hit_refused(uint64_t attacker, uint64_t target, uint64_t sensor);   // coop.c (TASK-134)
 void coop_hit_filled_by(uint64_t record, uint64_t attacker, uint64_t target);   // coop.c (TASK-134): an arrow of ours on a figure -> its player
-// TASK-134 (Fable static read coop/re/task134-hits/report.md): the Tg pass 0x1a56930 is the one producer of hit records on every
-// non-player target (Link has his own pass 0x303a70). At 0x1a57148 it asks the gate 0x1a52548 (w0 1 = the hit counts): [x2] the
+// The damage step exists twice: 0x303be0 for Link, enemies and animals (found by the calls of the gate and the fill: 0x305514 / 0x305548 and
+// 0x305998 / 0x3059cc), and 0x84a664 with the pass 0x1a56930 for simpler actors (a figure, a crate). Same list, same records, both hooked here.
+// At 0x1a57148 the second one asks the gate 0x1a52548 (w0 1 = the hit counts): [x2] the
 // attacker (the actor owning the attack sensor), x3 the attack sensor, [x5] the target. A display copy's attack on anything here
 // is refused (its owner's world already counted it: no double damage); otherwise the call as it was, and the pair is kept for
 // the fill that follows on this thread (0x1a57178 fill 0x1a56360(x0 the record, ...), then count += 1).
@@ -941,6 +943,19 @@ static void host_hit_fill(Cpu *c) {
     coop_hit_filled_by(rec, t_hit_att, t_hit_tgt);
     t_hit_att = t_hit_tgt = 0;
     c->x[0] = r;
+}
+
+// Once a damage step has gathered its hits, it asks at main+0x304264 / main+0x84a9a8 how many there are (x8 the list: +0x8 its capacity,
+// +0x10 the records, +0x18 the count; x19 the damage component, its actor at +0x18). Another player's hit on an enemy this game
+// runs is added there, so the game itself plays the stagger, the knock-back, the freezing.
+void coop_hits_add(uint64_t actor, uint64_t list);
+static void host_hit_list(Cpu *c) {
+    uint64_t keep[32], nzcv = c->nzcv, list = c->x[8];
+    __uint128_t vkeep[32];
+    memcpy(keep, c->x, sizeof keep), memcpy(vkeep, c->v, sizeof vkeep);
+    coop_hits_add(*(volatile uint64_t *)(uintptr_t)(c->x[19] + 0x18), list);
+    memcpy(c->x, keep, sizeof keep), memcpy(c->v, vkeep, sizeof vkeep), c->nzcv = nzcv;
+    c->x[8] = *(volatile uint32_t *)(uintptr_t)(list + 0x18);
 }
 
 // TASK-134: after a bow shot made it, 0x1b76274 runs 0x1b78bb0(eu): the shot's bookkeeping, which writes the game's own GameData
@@ -1124,6 +1139,7 @@ __attribute__((constructor)) static void coop_hooks_register(void) {
     rt_register_host(HOST_THROWBOX_TIDY, coop_pause_throwbox_tidy);   // TASK-146: the pick isn't tidied away during the strip
     rt_register_host(HOST_AFTER_SHOT, host_after_shot);   // TASK-134: a figure's shot leaves this game's data alone
     rt_register_host(HOST_HIT_GATE, host_hit_gate);   // TASK-134: display copies' attacks refused here
+    rt_register_host(HOST_HIT_LIST, host_hit_list);
     rt_register_host(HOST_HIT_FILL, host_hit_fill);   // TASK-134: our arrow's hit on another player's figure goes to them
     rt_register_host(HOST_STRIP_SIGNALS, coop_pause_strip_signals);   // TASK-146: the strip's signals reach Link after it
     rt_register_host(HOST_GEAR_USER, host_gear_user);

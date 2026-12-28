@@ -222,7 +222,7 @@ static int spawned(Game *g, float x, float z, float speed) {
     actor_load(g, f, g_foe[f].home, FULL);
     return f;
 }
-static void hit(Game *g, int f, int dmg) { if (g->a[f].loaded) g->a[f].life = g->a[f].life > dmg ? g->a[f].life - dmg : 0; }
+static void hit(Game *g, int f, int dmg) { if (g->a[f].loaded && g->a[f].r) en_own_hit(g->s, g->a[f].r, NULL, ms_of(g)); if (g->a[f].loaded) g->a[f].life = g->a[f].life > dmg ? g->a[f].life - dmg : 0; }
 static int owner_seen(int f) {   // the owner every game that has it agrees on; -2 they don't
     int o = -3;
     for (int i = 0; i < g_n; i++)
@@ -389,6 +389,16 @@ static void t_hits_count_once(void) {   // everyone at it, on a bad line, while 
     CHECK(low == FULL, "a life went up again");
     g_g[1].pos[0] = 3, g_stall_every = 0, run(12000);
     same_end(f, FULL - total, "all counted");
+}
+static void t_burns_once(void) {   // it burns, falls and is struck by its like in every game's world: its owner's word on that counts, once
+    int f = foe(0, 5, 2);
+    all_join(), run(6000);
+    for (int k = 0; k < 10; k++) {
+        for (int i = 0; i < g_n; i++) if (g_g[i].a[f].loaded) g_g[i].a[f].life -= 3;
+        run(200);
+    }
+    for (int i = 0; i < g_n; i++) hit(&g_g[i], f, 5);
+    run(1500), same_end(f, FULL - 30 - 5 * g_n, "burnt");
 }
 static void t_killed_by_two(void) {   // the last blow from every game in the same frame
     int f = foe(0, 5, 2), u = spawned(&g_g[g_n - 1], 4, 5, 0);
@@ -590,6 +600,27 @@ static void t_by_hand(void) {
     hear(s, 3, 5, 100, 0, 0, 0, ms), CHECK(r->owner == 1, "the same claim from a higher id: owner %d", r->owner);
     hear(s, 0, 5, 100, 0, 0, 0, ms), CHECK(r->owner == 0, "from a lower id: owner %d", r->owner);
     hear(s, 1, 4, 100, 0, 0, 0, ms), CHECK(r->owner == 0, "an older one: owner %d", r->owner);
+    CHECK(en_life(s, r, 90, ms) == 100 && said("H ") == 0, "it burned here: its owner's to count");
+    EnHit blow = {8, 2, 1, 1, 0x20, 0x1234, {1, 2}, 0x800000000000ull, 5, {1, 0, 0}, {0.1f, 1, 0}, {-10, 0, 0}, {4, 0, 5}}, got;
+    en_own_hit(s, r, &blow, ms);
+    CHECK(said("E k b 2 p00000000000000aa ") == 1, "everyone near is told how it was hit");
+    en_own_hit(s, r, &blow, ms + 10), CHECK(said("E k ") == 1, "not every frame");
+    {   // the other way round: only for what this game runs, and only when it makes sense
+        static EnSession o;
+        o.send = note_line, en_init(&o, 9), en_join(&o, 0, ms);
+        EnRec *mine = en_seen(&o, 1, 0xaa, "Enemy_Test", at, q, 100, 100, ms);
+        char k[EN_LINE], bad[EN_LINE];
+        for (int i = 0; i < g_nsaid; i++) if (!strncmp(g_said[i], "E k", 3)) snprintf(k, sizeof k, "%.*s", (int)strcspn(g_said[i], "\n"), g_said[i]);
+        mine->gen = 2, en_line(&o, k, 2, ms), CHECK(!en_hit_next(&o, &got), "an earlier life");
+        mine->gen = 1, en_line(&o, k, 2, ms);
+        CHECK(en_hit_next(&o, &got) == mine && got.type == 8 && got.elem == 0x20 && got.attr == 0x800000000000ull && got.from[2] == 5 && got.vel[0] == -10, "as it was sent");
+        CHECK(!en_hit_next(&o, &got), "once");
+        snprintf(bad, sizeof bad, "%.*s nan ;", (int)strlen(k) - 8, k), CHECK(!en_line(&o, bad, 2, ms), "%s", bad);
+        for (int i = 0; i < 100; i++) en_line(&o, k, 2, ms);
+        int n = 0;
+        while (en_hit_next(&o, &got)) n++;
+        CHECK(n == EN_HITS, "%d", n);
+    }
     CHECK(en_life(s, r, 90, ms) == 90 && said("H ") == 1, "my hit: said %d times", said("H "));
     en_tick(s, ms + 200), CHECK(said("H ") == 1, "too early to say it again");
     en_tick(s, ms + 500), CHECK(said("H ") == 2, "nobody confirmed it: said %d times", said("H "));
@@ -598,7 +629,7 @@ static void t_by_hand(void) {
     hear(s, 3, 6, 100, 0, 0, 4, ms + 1600);   // a new owner that has heard less: what I know stays, and it is told
     CHECK(r->owner == 3 && en_life(s, r, 83, ms + 1600) == 83, "life %d", en_left(r));
     en_tick(s, ms + 2200), CHECK(said("H ") == 3, "the new owner is told: said %d times", said("H "));
-    hear(s, 3, 6, 100, 0, 7, 10, ms + 2300), CHECK(en_life(s, r, 60, ms + 2300) == 60 && r->dealt[2] == 33, "my total %d", r->dealt[2]);
+    hear(s, 3, 6, 100, 0, 7, 10, ms + 2300), en_own_hit(s, r, NULL, ms + 2300), CHECK(en_life(s, r, 60, ms + 2300) == 60 && r->dealt[2] == 33, "my total %d", r->dealt[2]);
     // An ended one stays ended, and numbers at the limit are still read by the others
     char l[EN_LINE], id[24];
     en_beaten(s, 0xaa, 1, ms + 2400), CHECK(r->end == EN_KILLED, "end %d", r->end);
@@ -748,7 +779,7 @@ static void t_an_hour(void) {   // an hour of everything at random on a changing
 
 #define T(n) {#n, t_##n}
 static const struct { const char *name; void (*fn)(void); } kTests[] = {
-    T(lan_places), T(frame_behind), T(counted_once), T(killed_then_cut), T(boss_phase_at_hand_over), T(bad_places), T(first_claim), T(walk_away), T(owner_leaves), T(owner_loads), T(owner_dies), T(owner_stopped), T(hits_count_once), T(killed_by_two),
+    T(lan_places), T(frame_behind), T(counted_once), T(killed_then_cut), T(boss_phase_at_hand_over), T(bad_places), T(first_claim), T(walk_away), T(owner_leaves), T(owner_loads), T(owner_dies), T(owner_stopped), T(hits_count_once), T(killed_by_two), T(burns_once),
     T(kill_at_hand_over), T(late_join), T(blood_moon), T(reused_place), T(maker_goes), T(table_full), T(bad_lines), T(dead_while_away), T(by_hand), T(stall_is_no_leave), T(twin_given_up), T(life_known_late),
     T(moved_at_once), T(boss_fills_up), T(an_hour) };
 int main(int argc, char **argv) {
