@@ -7518,6 +7518,7 @@ static volatile int g_want_dead[COOP_PLAYERS];   // the beaten placed enemies so
 
 static void host_joined(int id) {   // the relay's threads
     if (id > 0 && id < COOP_PLAYERS) g_want_all[id] = 1, g_want_dead[id] = 1;
+    p2_say_lain();
     coop_player_connected();
     coop_progress_connected();
     if (g_guest_at < 0) g_guest_at = now_s();
@@ -7575,6 +7576,7 @@ static size_t world_lines(char *out, size_t cap, int all) {
 static void ref_line(const char *line) {
     int ref, bm, gen, players = 0;
     if (sscanf(line, "c %d %d %d %d", &ref, &bm, &gen, &players) < 3) return;
+    if (players > g_net_players) p2_say_lain();   // somebody joined, or this game did
     g_net_players = players > 0 ? players : 0;   // TASK-142 (an older relay sends no count: 0, the label shows no number)
     plat_mutex_lock(&g_lock);
     int was = g_ref_id, me = g_have_id ? g_my_id : -2;

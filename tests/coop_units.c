@@ -1159,6 +1159,16 @@ static void build_who_may_end(void) {   // cb_may_end(cur, silent, mover, mine, 
     CbHold h[CB_PLAYERS] = {[1] = {.kind = CB_ULTRAHAND, .key = 1, .since = 10}, [2] = {.kind = CB_DETACH, .key = 2, .since = 5}};
     CHECK(cb_first(h, 1u << 1 | 1u << 2) == 1 && !cb_may_end(-1, 0, cb_first(h, 1u << 1 | 1u << 2), 1, 1, 2));   // they only shake at a part of what is in this hand
 }
+// Two games joined, each with its own idea of where a thing lies ("y s"): whatever each knew, both end up with the same one.
+static void build_said_again(void) {
+    CHECK(cb_said_again(-1, 0, 0, 1) && cb_said_again(-1, 0, 1, 1));            // nothing known here: taken
+    CHECK(!cb_said_again(1, 2, 0, 1) && cb_said_again(0, 0, 1, 1));             // moved in this session beats left from an earlier one, whoever says it
+    for (int a = -1; a <= 1; a++)
+        for (int b = -1; b <= 1; b++) {
+            int one = b >= 0 && cb_said_again(a, 0, b, 1), two = a >= 0 && cb_said_again(b, 1, a, 0);   // who takes the other's
+            CHECK(a < 0 && b < 0 ? !one && !two : one != two);
+        }
+}
 static void build_new_id(void) {   // a player comes back under another id
     static CbTable t;
     memset(&t, 0, sizeof t), t.n = 3;
@@ -1171,6 +1181,7 @@ static void build_new_id(void) {   // a player comes back under another id
 static void build_pose_sender(void) {
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 1 1 2.5 -0.1 4.2 0.0 1.5 0.0 12.1000") == 1);
     CHECK(cb_pose_from("y a001 12.3450 10.0 20.0 30.0 0 0 0 1 0 4\n") == 4 && cb_pose_from("y e a001 7 3") == 3);
+    CHECK(cb_pose_from("y s a001 12.3450 10.0 20.0 30.0 0 0 0 1 1 2") == 2 && cb_pose_from("y s a001 12.3450 10.0 20.0 30.0 0 0 0 1 1") < 0);
     CHECK(cb_pose_from("y a001 12 1 2 3 0 0 0 1 0") < 0 && cb_pose_from("y a001 12 1 2 3 0 0 0 1 0 -1") < 0 && cb_pose_from("y e a001 7") < 0);
     CHECK(cb_pose_from("y e 1234\t13\t0 0 2") < 0 && cb_pose_from("y a001\t12\t1 2 3 0 0 0 1 0 0 1 0 0 2") < 0);   // tabs hide whose line it is
     CHECK(cb_pose_from("y  a001 12 1 2 3 0 0 0 1 0 1") < 0 && cb_pose_from("y a001 12 1 2 3 0 0 0 1 0 99") < 0 && cb_pose_from("y") < 0 && cb_pose_from("g a b") < 0);
@@ -1655,7 +1666,7 @@ static const struct { const char *name; void (*run)(void); } kTests[] = {
     {"gear_placed_is_everyones", gear_placed_is_everyones}, {"gear_not_a_world_thing", gear_not_a_world_thing},
     {"gear_swapped_pieces_go", gear_swapped_pieces_go},
     {"idle_full_menu", idle_full_menu}, {"idle_input_restarts", idle_input_restarts}, {"idle_menu_button", idle_menu_button},
-    {"build_who_may_end", build_who_may_end}, {"build_new_id", build_new_id}, {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
+    {"build_who_may_end", build_who_may_end}, {"build_said_again", build_said_again}, {"build_new_id", build_new_id}, {"idle_strip", idle_strip}, {"idle_waits", idle_waits}, {"idle_popup", idle_popup}, {"popup_protects", popup_protects},
 };
 
 int main(int argc, char **argv) {

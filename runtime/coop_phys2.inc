@@ -25,6 +25,8 @@
 #define RB_SET_ANGVEL 0x700025a1f0ull   // the rigid body's angular velocity request (probe r1c: called right after 0x567750 by Recall)
 #define P2_BUMP_MPS 0.25f       // a resting copy moving faster than this was pushed here; also "moving here" (noise at rest ~0.01 m/s)
 #define P2_MINE_MAX 512
+#define P2_SAY_S 2.0            // after a join: its number and clock are known by then
+#define P2_SAY_LINES 8          // a frame
 
 typedef struct { double t; float p[3], q[4], v[3], w[3]; int rest, have_vel; } P2Sample;
 typedef struct {
@@ -66,6 +68,26 @@ static void p2_mine_add_locked(uint64_t ph) { if (!p2_is_mine_locked(ph) && g_np
 static void p2_mine_add(uint64_t ph) { plat_mutex_lock(&g_lock); p2_mine_add_locked(ph); plat_mutex_unlock(&g_lock); }
 static void p2_mine_drop_locked(uint64_t ph) { for (int i = 0; i < g_np2_mine; i++) if (g_p2_mine[i] == ph) { g_p2_mine[i] = g_p2_mine[--g_np2_mine]; return; } }
 static void p2_mine_drop(uint64_t ph) { plat_mutex_lock(&g_lock); p2_mine_drop_locked(ph); plat_mutex_unlock(&g_lock); }
+
+// Where the things that co-op moved lie now: their last pose at rest, for a player who joins later (p2_say_tick). by: whose game looks
+// after it, -1 one that has left, or an earlier session's. The oldest makes room. Under g_lock.
+typedef struct { uint64_t ph; float p[3], q[4]; int by; } P2Lain;
+static P2Lain g_p2_lain[P2_MINE_MAX];
+static int g_np2_lain, g_p2_lain_next;
+static double g_p2_say_at;                // tell the others at this time (wall s), 0: nothing to tell
+static P2Lain *p2_lain_find(uint64_t ph) { for (int i = 0; i < g_np2_lain; i++) if (g_p2_lain[i].ph == ph) return &g_p2_lain[i]; return NULL; }
+static void p2_lain_drop(uint64_t ph) { P2Lain *l = p2_lain_find(ph); if (l) l->ph = 0; }   // moved, dead or local: no pose to tell
+static void p2_lain_put(uint64_t ph, const float p[3], const float q[4], int by) {
+    P2Lain *l = p2_lain_find(ph);
+    if (!l) l = p2_lain_find(0);
+    if (!l) l = g_np2_lain < P2_MINE_MAX ? &g_p2_lain[g_np2_lain++] : &g_p2_lain[g_p2_lain_next++ % P2_MINE_MAX];
+    l->ph = ph, l->by = by, memcpy(l->p, p, 12), memcpy(l->q, q, 16);
+}
+static void p2_say_lain(void) {   // a player joined (or this game did, or its world was loaded anew): the network threads too
+    plat_mutex_lock(&g_lock);
+    g_p2_say_at = (double)plat_now_ns() / 1e9 + P2_SAY_S;
+    plat_mutex_unlock(&g_lock);
+}
 
 // Thread-safe current-frame pose cache of active synced physics actors (for carrier-relative player positioning & remote Ultrahand beam)
 typedef struct { uint64_t key; float p[3], q[4], v[3]; double at; } P2PoseCache;
@@ -488,7 +510,7 @@ static void p2_own_tick(Cpu *c, double wall) {
                              p[1], p[2], q[0], q[1], q[2], q[3], my_id());
             plat_mutex_lock(&g_lock);
             p2_out(line, n);
-            solo_key_mark_locked(o->ph);
+            solo_key_mark_locked(o->ph), p2_lain_drop(o->ph);
             plat_mutex_unlock(&g_lock);
             rt_log("coop: p2: own placement %016llx is local now (TASK-169): stopped where it is, no longer sent", (unsigned long long)o->ph);
             p2_mine_drop(o->ph);
@@ -497,6 +519,12 @@ static void p2_own_tick(Cpu *c, double wall) {
         }
         if (!gone) {
             memcpy(o->p, p, 12), memcpy(o->q, q, 16);
+            if (rest || !o->sent) {
+                plat_mutex_lock(&g_lock);
+                if (rest) p2_lain_put(o->ph, p, q, my_id());
+                else p2_lain_drop(o->ph);
+                plat_mutex_unlock(&g_lock);
+            }
             char line[280];
             int n = snprintf(line, sizeof line, "y %llx %.4f %.4f %.4f %.4f %.5f %.5f %.5f %.5f %d %d %d %.3f %.3f %.3f %.3f %.3f %.3f %.4f\n",
                              (unsigned long long)o->ph, wall, p[0], p[1], p[2], q[0], q[1], q[2], q[3], rest, my_id(), o->held,
@@ -557,6 +585,7 @@ static P2Follow *p2_follow_slot_locked(uint64_t ph) {
 // The players in set are gone, or the session is: their samples count by a clock nobody keeps any more, so nothing is driven by them (the
 // game thread picks up what they moved: p2_players_left). Under g_lock.
 static void p2_senders_gone_locked(uint32_t set) {
+    for (int i = 0; i < g_np2_lain; i++) if (g_p2_lain[i].by >= 0 && (set >> g_p2_lain[i].by & 1)) g_p2_lain[i].by = -1;
     for (int i = 0; i < COOP_PLAYERS; i++) if (set >> i & 1) g_en.clock[i].have = 0;
     for (int i = 0; i < g_np2f; i++) if (g_p2f[i].sender >= 0 && (set >> g_p2f[i].sender & 1)) g_p2f[i].n = g_p2f[i].head = 0, g_p2f[i].sheld = 0, g_p2f[i].expect_until = 0, g_p2f[i].left = 1;
 }
@@ -567,7 +596,7 @@ static void p2_line(const char *line) {
     unsigned long long ph;
     double t, grab_t = 0;
     float p[3], q[4], v[3] = {0, 0, 0}, w[3] = {0, 0, 0};
-    int rest, id = -1, held = 0;
+    int rest, id = -1, held = 0, again = 0;
     if (line[1] == ' ' && line[2] == 'e' && line[3] == ' ') {   // TASK-164: "y e <key> <reason> <id>": the owner's thing died there
         int reason = -1;
         if (sscanf(line, "y e %llx %d %d", &ph, &reason, &id) < 3 || id == my_id() || !ph || cb_pose_from(line) != id) return;
@@ -576,7 +605,8 @@ static void p2_line(const char *line) {
         plat_mutex_unlock(&g_lock);
         return;
     }
-    int nf = sscanf(line, "y %llx %lf %f %f %f %f %f %f %f %d %d %d %f %f %f %f %f %f %lf",
+    if (line[1] == ' ' && line[2] == 's' && line[3] == ' ') again = 1;   // "y s <key> <time> <pos> <quat> <in this session> <id>": where it lies, for one who joined
+    int nf = sscanf(line + (again ? 4 : 2), "%llx %lf %f %f %f %f %f %f %f %d %d %d %f %f %f %f %f %f %lf",
                     &ph, &t, &p[0], &p[1], &p[2], &q[0], &q[1], &q[2], &q[3], &rest, &id, &held,
                     &v[0], &v[1], &v[2], &w[0], &w[1], &w[2], &grab_t);
     if (nf < 10 || cb_pose_from(line) != id) return;   // (the relay checked the sender by that same reading)
@@ -585,6 +615,8 @@ static void p2_line(const char *line) {
     for (int k = 0; k < 3; k++) if (!(fabsf(p[k]) < 50000) || !(fabsf(v[k]) < 1000) || !(fabsf(w[k]) < 1000)) return;   // no place in the world
     if (!(qq > 0.8f && qq < 1.2f)) return;
     held = held != 0, rest = rest != 0;
+    int theirs = rest;
+    if (again) held = 0, rest = 1, nf = 11;
     double now = p2_wall();
     plat_mutex_lock(&g_lock);
     en_clock_heard(&g_en.clock[id], t * 1000, now * 1000);   // one clock a player, for all their lines (coop_enemy.h)
@@ -594,15 +626,33 @@ static void p2_line(const char *line) {
     if (p2_is_ours_locked(ph, now) && hold_mover(ph, now) != id) { plat_mutex_unlock(&g_lock); return; }
     int d = g_np2_dead ? p2_dead_find(ph) : -1;
     if (d >= 0) { g_p2_dead[d].last_rx = now; plat_mutex_unlock(&g_lock); return; }   // TASK-164: the old life's poses (its twin died here)
+    if (again) {
+        int mine = p2_is_mine_locked(ph) ? 1 : -1, by = my_id(), k = 0;
+        P2Lain *l = p2_lain_find(ph);
+        while (k < g_np2f && !(g_p2f[k].ph == ph && !g_p2f[k].left)) k++;
+        if (k < g_np2f && mine < 0) mine = 1, by = g_p2f[k].sender;   // another's: they tell of it themselves
+        else if (l && mine < 0) mine = l->by >= 0, by = l->by >= 0 ? l->by : by;
+        if (by != id || p2_is_mine_locked(ph))
+            if (!cb_said_again(mine, by, theirs, id)) { plat_mutex_unlock(&g_lock); return; }
+        p2_mine_drop_locked(ph);
+    }
     P2Follow *f = p2_follow_slot_locked(ph);
+    if (f && again) {
+        const P2Sample *o = &f->ring[(f->head + P2_RING - 1) % P2_RING];
+        if (f->sender != id) f->n = f->head = 0;
+        if (!f->n || fabsf(o->p[0] - p[0]) + fabsf(o->p[1] - p[1]) + fabsf(o->p[2] - p[2]) > 0.02f) p2_awake(f);
+        rt_log("coop: p2: player %d says placement %016llx lies at %.1f %.1f %.1f", id, ph, p[0], p[1], p[2]);
+    }
     if (f) {
-        if ((f->n || now < f->expect_until) && f->sender != id) {   // two games send it, or it changed hands
+        if (!again && (f->n || now < f->expect_until) && f->sender != id) {   // two games send it, or it changed hands
             int mover = hold_mover(ph, now);   // just given to sender: the last player's poses still on their way do not count, whatever they say
             if (now < f->expect_until ? mover != id : !cb_follow(f->sender, now - f->last_rx, f->sheld, id, held, mover)) { plat_mutex_unlock(&g_lock); return; }
             f->n = f->head = 0;   // its times are another clock's: none of the last sender's samples stay
             f->expect_until = 0, p2_awake(f);
         }
         if (!rest || f->left) p2_awake(f);   // (another's now: also a pose at rest is a new one)
+        if (rest) p2_lain_put(ph, p, q, id);
+        else if (!f->n || f->ring[(f->head + P2_RING - 1) % P2_RING].rest) p2_lain_drop(ph);
         P2Sample *s = &f->ring[f->head];
         s->t = t, memcpy(s->p, p, 12), memcpy(s->q, q, 16), s->rest = rest;
         s->have_vel = nf >= 18;
@@ -1345,6 +1395,7 @@ static void p2_deaths_tick(Cpu *c, double wall) {
             if (k < g_np2o) g_p2o[k] = g_p2o[--g_np2o];
             p2_mine_drop(ph);
             plat_mutex_lock(&g_lock);
+            p2_lain_drop(ph);
             p2_dead_add(ph, 1, wall);   // not claimed again while its death plays out; its next life (the create hook) is a new thing
             plat_mutex_unlock(&g_lock);
             continue;
@@ -1363,7 +1414,7 @@ static void p2_deaths_tick(Cpu *c, double wall) {
         uint64_t twin = glue_actor(ph, wall, NULL), build = twin ? actor_build(twin) : 0;
         plat_mutex_lock(&g_lock);
         int may = p2_may_end_locked(ph, build, ends[i].id, wall);
-        if (may) p2_not_ours_locked(ph);
+        if (may) p2_not_ours_locked(ph), p2_lain_drop(ph);
         plat_mutex_unlock(&g_lock);
         if (!may) {
             static int said;
@@ -1424,6 +1475,47 @@ static void p2_players_left(Cpu *c, double wall) {
         glue_take(keys[i], acts[i]);
     }
 }
+// Somebody joined: what this game looks after, and what nobody does, is told once more where it lies. Its place in this world now if it is
+// loaded, else the last one known.
+static void p2_say_tick(double wall) {
+    static int at = -1;
+    static double reload;
+    static P2Lain l[P2_SAY_LINES];
+    int n = 0, me = my_id();
+    if (g_reload_t != reload) {   // a death or a loaded save put this game's own things back where they started: the others' follow
+        reload = g_reload_t;
+        if (reload >= 0) p2_say_lain();
+    }
+    plat_mutex_lock(&g_lock);
+    if (g_p2_say_at && wall >= g_p2_say_at) {
+        if (g_player) g_p2_say_at = 0, at = 0;
+        else g_p2_say_at = wall + 1;   // not in a world yet
+    }
+    for (; at >= 0 && n < P2_SAY_LINES; at++) {
+        if (at >= g_np2_lain) { at = -1; break; }
+        if (!g_p2_lain[at].ph || (g_p2_lain[at].by >= 0 && g_p2_lain[at].by != me)) continue;
+        l[n++] = g_p2_lain[at];
+    }
+    plat_mutex_unlock(&g_lock);
+    for (int i = 0; i < n; i++) {
+        int k = 0;
+        while (k < g_np2o && g_p2o[k].ph != l[i].ph) k++;
+        if (k < g_np2o) continue;   // it moves: its poses go out
+        uint64_t rec = sp_known(l[i].ph) ? 0 : p2_record(l[i].ph, wall), a = rec ? 0 : sp_actor(l[i].ph), rb = 0;
+        float p[3], q[4], m[9];
+        if (rec && !(rd(rec + 0x20, &a, 8) && plausible(a) && placement_hash(a) == l[i].ph)) a = 0;
+        if (a && (rb = p2_rb(a)) && p2_pose(rb, p, q)) memcpy(l[i].p, p, 12), memcpy(l[i].q, q, 16);
+        else if (rec && rd(rec + 0x40, p, 12) && rd(rec + 0x4c, m, 36) && sane3(p, 3, 20000)) memcpy(l[i].p, p, 12), mat_quat(m, 0, l[i].q);
+        char line[256];
+        int len = snprintf(line, sizeof line, "y s %llx %.4f %.4f %.4f %.4f %.5f %.5f %.5f %.5f %d %d\n", (unsigned long long)l[i].ph, wall, l[i].p[0], l[i].p[1],
+                           l[i].p[2], l[i].q[0], l[i].q[1], l[i].q[2], l[i].q[3], l[i].by >= 0, me);
+        plat_mutex_lock(&g_lock);
+        P2Lain *o = p2_lain_find(l[i].ph);
+        if (o && o->by == l[i].by) memcpy(o->p, l[i].p, 12), memcpy(o->q, l[i].q, 16), p2_out(line, len);
+        plat_mutex_unlock(&g_lock);
+    }
+    if (n) rt_log("coop: p2: told the others where %d moved things lie", n);
+}
 static void p2_tick(Cpu *c) {
     static unsigned mine_session = 1;   // the session g_p2_mine is of
     plat_mutex_lock(&g_lock);
@@ -1440,6 +1532,7 @@ static void p2_tick(Cpu *c) {
     p2_deaths_tick(c, wall);   // TASK-164: deaths first: a dead thing is neither sent nor driven this frame
     p2_players_left(c, wall);
     p2_own_tick(c, wall);
+    p2_say_tick(wall);
     p2_pushes_tick(c, wall);
     // One owner for each thing: a hold decides (coop_hold.inc), else the game that moves it
     plat_mutex_lock(&g_lock);

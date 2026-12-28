@@ -217,6 +217,10 @@ static inline int cb_follow(int cur, double silent, int cur_held, int id, int he
     if (!cur_held != !held) return held != 0;
     return id < cur;
 }
+// Where a thing lies is said when it comes to rest, and again when a player joins ("y s"). Is that word taken over what this game knows?
+// mine, theirs: 1 moved or followed there in this session, 0 left from an earlier one (or by a player who left), -1 nothing known.
+static inline int cb_said_again(int mine, int me, int theirs, int id) { return theirs > mine || (theirs == mine && id < me); }
+
 // Player id says their game's own of a thing died or is given up ("y e"): is it theirs to end here? cur, silent, mover: as above; mine:
 // this game (player me) looks after it, or did last. What this game holds or moves is not killed by another's word, late or false. A
 // thing nobody moves any more (at rest, no longer followed) is ended by whoever still looks after it.
@@ -431,7 +435,7 @@ static inline int cb_clock_parse(const char *s, int *from, int *to, double *t0, 
 }
 // Who a pose line ("y <key> <time> <3> <4> <rest> <id> ...") or an end line ("y e <key> <reason> <id>") says it is from, -1: no such line
 static inline int cb_pose_from(const char *s) {
-    int skip = s[0] == 'y' && s[1] == ' ' ? (s[2] == 'e' && s[3] == ' ' ? 3 : 10) : -1;
+    int skip = s[0] == 'y' && s[1] == ' ' ? (s[2] == 'e' && s[3] == ' ' ? 3 : s[2] == 's' && s[3] == ' ' ? 11 : 10) : -1;
     if (skip < 0) return -1;
     s += 2;
     for (int i = 0; i < skip; i++) {
