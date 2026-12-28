@@ -34,7 +34,7 @@ UPSTREAM_TAG = 'v0.6.0-rc2'
 UPSTREAM_URL = 'https://github.com/valentderah/totk-pc-recomp/releases/tag/v0.6.0-rc2'
 DEFAULT_UPSTREAM_VERSION = '0.6.0-rc2+233ecfc3'
 DEFAULT_VERSION = '2.2.0-rc1-v0.6.0-rc2'
-CORE_LEVEL = 9
+CORE_LEVEL = 10
 
 # Repo paths that belong to repo-only tooling/tests and do not go into the player add-on payload.
 SKIP_PREFIXES = (
