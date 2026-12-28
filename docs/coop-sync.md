@@ -83,7 +83,7 @@ Read in the review; *sound* means no way was found by which it stays wrong.
 
 | System | Owner and name | Lines | Ends / recovers | Verdict |
 |---|---|---|---|---|
-| Player figures (`coop_player.c`, `coop_peer.inc`) | each player, by id | `P` 60/s, `W` on change and regularly | lines stop: the figure freezes, then goes | sound |
+| Player figures (`coop_player.c`, `coop_peer.inc`) | each player, by id | `P` 60/s, `W` on change and regularly | lines stop: the figure freezes, then goes | **fixed**: names of clothes and weapons, bow charge, battery and a glider's bones were taken unchecked |
 | Moved things (`coop_phys2.inc`) | who holds it, else whose game moved it, else the lower id; placement hash or key | `y` 60/s while it moves, once at rest; `z` a push; `y e` its end; `y s` where it lies | owner leaves: it falls where it is; a joiner is told where everything lies | **fixed**: a joiner kept things that had been moved before in their old place |
 | Things made in play (`coop_spawn.inc`) | its maker; a key | `w +` every 2 s, `w -` | gone with its maker's word | **fixed**: anybody could remove another's |
 | Glue and holds (`coop_glue.inc`, `coop_hold.inc`, `coop_build.h`) | a build has one owner; bonds have versions | `g` | `g l` frees a leaver's holds, bonds are said again | sound; its clock is now the same as the enemies' |
@@ -93,10 +93,10 @@ Read in the review; *sound* means no way was found by which it stays wrong.
 | Breakables | none needed: broken once is broken | `b`; staying ones kept for joiners | Blood Moon for those the game brings back | sound (numbers checked now) |
 | Travelers, clock, weather, Blood Moon, rests | the reference: the hosting game, or on a server the player who is there longest | `C`, `K`, `r`, `c` | the next reference carries on from the last one's numbers | sound (numbers checked now) |
 | Progress, counters, pins, stamps, items of the story (`coop_progress.c`) | the last change; counters are sums | `G N M Q S A` | a snapshot at the join; a reload puts the shared state back | **fixed**: pins and stamps took any number |
-| Quest rewards (`coop_rewards.c`) | who finished the quest | `q`, one id per finish | a ledger: paid once, tried again until it fits | sound |
+| Quest rewards (`coop_rewards.c`) | who finished the quest | `q`, one id per finish | a ledger: paid once, tried again until it fits | **fixed**: any item and amount was paid and written down |
 | Cutscenes, dialogue (`coop_cutscene.c`, `coop_dialogue.c`) | each player | `e`, `d` | `e t` and `d e` from the relay for a leaver | **fixed**: a state just heard could be thrown away as old |
 | Pause, slow motion (`coop_pause.c`, `coop_time.c`) | none: in company the world goes on | none | alone again: the game's own behaviour | sound |
-| Battery (`coop_peer.inc`) | each player, or the reference for the shared pool | `k` | a leaver's share is gone with them | sound |
+| Battery (`coop_peer.inc`) | each player, or the reference for the shared pool | `k` | a leaver's share is gone with them | **fixed**: any guest could set the shared pool, to any number |
 | Death and reloads | each player | none | see "Enemies"; moved things are said again after the reload | **fixed** for enemies and moved things |
 | Single-player areas (`coop_solo.inc`) | the host's or server's list | `a` | local while a player is inside | sound |
 | Beaten placed enemies | whoever beat it | `D` | Blood Moon | **fixed**: what a player had beaten before co-op was gone for them and there for the others, who then fought it invisibly |
@@ -155,7 +155,7 @@ it pile up is disconnected and gets everything anew.
 | `N`, `S`, `A`, `M`, `Q`, `q` | counters, Sage's Wills, story items, stamps, pins, quest rewards | kept | all |
 | `C`, `K`, `r` | clock; weather and travelers; a rest | kept | all; `r` to the reference |
 | `e ..`, `d ..` | cutscenes, films and skip votes; what a character says | kept | all; `d` map |
-| `k` | battery | kept | all |
+| `k` | battery (`k s`, the shared pool: from the reference only) | kept | all |
 | `a` | single-player areas | kept | all |
 
 The fields are written out at the top of the file that owns a line: `coop_enemy.h`, `coop_build.h`, `coop_shots.inc`, `coop_player.c`,
