@@ -900,6 +900,17 @@ static int line_from(const char *s) {
     case 'j': case 'e': k = sscanf(s + 1, " %*c %d%c", &id, &t); break;
     case 'd': k = sscanf(s + 1, " %*c %d", &id); t = '\t'; break;   // ("d e <id>" ends there)
     case 'w': k = sscanf(s + 1, " %*c %*x %d", &id); t = '\t'; break;
+    case 'z': k = sscanf(s + 1, " %*x %*s %*s %*s %d", &id); t = '\t'; break;
+    case 'v': k = sscanf(s + 1, " %*x %*d %d", &id); t = '\t'; break;
+    case 'T': k = sscanf(s + 1, " %*x %*x %*s %*s %*d %d", &id); t = '\t'; break;
+    case 'r': k = sscanf(s + 1, " %*s %*s %*d %d", &id); t = '\t'; break;
+    case 'B': k = sscanf(s + 1, " %d%c", &id, &t); break;
+    case 'f': k = sscanf(s + 1, " %d%c", &id, &t); break;
+    case 'k': k = s[1] == ' ' && s[2] == 's' ? sscanf(s + 3, " %*s %*s %*s %*s %*s %d", &id) : sscanf(s + 1, " %*c %*s %*s %*s %*s %d", &id); t = '\t'; break;
+    case 'i':   // a claim ("c") and the picker's word ("k") name the item's author first and their own last
+        k = s[1] == ' ' && (s[2] == 'c' || s[2] == 'k') ? sscanf(s + 3, " %*d %*x %d", &id) : sscanf(s + 1, " %*c %d", &id);
+        t = '\t';
+        break;
     default: return -1;
     }
     return k >= 1 && id >= 0 && (t == ' ' || t == '\t') ? id : -2;
@@ -982,7 +993,7 @@ static void conn_main(void *arg) {
                 coop_mutex_unlock(&g_maplk);
                 if (rose) cache_blood_moon(bm);
                 if (from_ref && len + 2 < LINE_MAX_) memcpy(line, s, len), line[len] = '\n', relay_broadcast(line, len + 1, c->id);
-            } else if (*s == 'r' && s[1] == ' ' && len + 2 < LINE_MAX_) {   // TASK-117: a rest, for the reference to apply
+            } else if (*s == 'r' && s[1] == ' ' && line_from(s) == c->id && len + 2 < LINE_MAX_) {   // TASK-117: a rest, for the reference to apply
                 int ref = relay_ref();
                 if (g_ref_host && g_h.line) memcpy(line, s, len + 1), g_h.line(c->id, line, len);
                 else if (ref >= 0 && ref != c->id) memcpy(line, s, len), line[len] = '\n', relay_to(ref, line, len + 1);

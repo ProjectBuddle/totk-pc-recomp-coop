@@ -377,6 +377,26 @@ class CoopProtocolTest(unittest.TestCase):
         self.assertEqual(seen[3], [f'H 10 2 {key} 1 25 ;', 'j e 2 a2 12.000 19.000 34.000 3'])
         self.assertEqual(seen[1], [])
 
+    def test_10_a_line_names_the_player_it_comes_from(self):
+        port, _ = self.start_server()
+        c1, c2 = Client(port), Client(port)
+        for c in (c1, c2):
+            self.addCleanup(c.close)
+            c.handshake()
+        c1.send('G!')
+        c2.wait_for(lambda l: l == 'G!')
+        kinds = ['P\t%d\t1.0', 'W\t%d\tx', 'F %d a', 'z a1 0.1 0.2 0.3 %d', 'v a001 0 %d', 'v a001 0 %d g', 'T 1 2 3 a0 1 %d', 'B %d MainField', 'f %d 1',
+                 'k s 1 2 0 0 0 %d', 'k d 1 0 0 0 %d', 'i x %d a1', 'i c 2 a1 %d', 'i k 2 a1 %d', 'i g %d a1 2', 'w - a1 %d']
+        for k in kinds:
+            c1.send(k % 2)   # another's name
+            c1.send(k % 7)   # nobody's
+        for k in kinds:
+            c1.send(k % 1)
+        c1.send('G done 1')
+        c2.wait_for(lambda l: l == 'G done 1')
+        got = [l for l in c2.lines if l[0] in 'PWFzvTBfkiw']
+        self.assertEqual(sorted(got), sorted(k % 1 for k in kinds))
+
     def test_08_dialogue(self):
         port, _ = self.start_server()
         c1, c2, c3 = Client(port), Client(port), Client(port)
