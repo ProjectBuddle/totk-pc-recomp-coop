@@ -24,7 +24,10 @@
 // and logs the spawned enemy every second (coop_target.c); with a real guest the same is logged.
 // Both sides log Link's position every 5 s ("coop: Link at").
 // Each game also sends its own Link 20 times a second, drawn in the other as a figure (coop_player.c).
-// Enemy life is the host's: it rides on the E lines, and damage the guest deals to its copy goes back as H lines.
+// Test switches (either side): TOTK_COOP_TEST_HEARTS=<quarters> keeps Link's life at that, so a scripted fight lasts;
+// TOTK_COOP_OWN_RELEASE=<m> and TOTK_COOP_OWN_HOLD=<s> change when things and enemies are handed to a nearer player;
+// TOTK_COOP_SYNC_LOG and TOTK_COOP_SYNC_TRACK=<ms> log the sync in numbers (coop_sync_stats.inc).
+// Each enemy is run by one game, the nearest player's; the others show a copy and send their hits there (coop_enemy.h).
 //
 // Engine facts (docs/notes/engine-hooks.md of the project's docs, runs 1-5 of 2026-11-21, confirmed there):
 //   actors   [[main+0x3ad7450]+0xf0]+0x170 heads an intrusive list of every live actor, node at actor+0x188 (next at
