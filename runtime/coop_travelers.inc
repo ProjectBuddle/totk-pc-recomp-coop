@@ -14,8 +14,6 @@
 //                              0x1d73f2c(record, index, heading), then the relocation's flag change (f & ~0x100) | 0x2000; the
 //                              probe then shows whether the game makes its actor there
 #define TRV_REC 0x1e0
-static uint64_t g_near[MAX_MIRROR];   // coop.c (defined later): the enemies near this player
-static int g_nnear;
 static char g_trv_pick[48];   // the probe: the traveler the placement test moved (logged every round)
 static uint64_t trv_mgr(void) { uint64_t m = 0; return rd64((kMain + 0x39665b8), &m) && plausible(m) && rd64(m, &m) && plausible(m) ? m : 0; }
 static int trv_name(uint64_t rec, char out[48]) {
@@ -116,10 +114,6 @@ static void travelers_probe(Cpu *c, double t) {
             memcpy(last[k], v, sizeof v);
         }
         last_t = t;
-        for (int i = 0; i < g_nnear; i++) {
-            char an[48];
-            if (actor_name(g_near[i], an) && !strncmp(an, "Enemy_Dragon_", 13)) rt_log("coop: dragons probe:   near as an actor: %s (enemy sync sees it)", an);
-        }
     }
     rt_log("coop: travelers probe: %d records, Link at %.0f %.0f", n, lx, lz);
     for (int i = 0; i < n; i++) {

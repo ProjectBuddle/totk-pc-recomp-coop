@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Integration and stress tests for Protocol v13 coop_relay.c / totk-coop-server.
+"""Integration and stress tests for Protocol v14 coop_relay.c / totk-coop-server.
 
 Builds totk-coop-server into a temporary directory and exercises real TCP sockets
 across 4-player sessions: catch-up snapshots (G..G!), trigger cache & disconnect
@@ -71,7 +71,7 @@ class Client:
                     return l
         raise AssertionError(f'timed out waiting for line; seen={self.lines[-12:]}')
 
-    def handshake(self, proto: int = 13) -> int:
+    def handshake(self, proto: int = 14) -> int:
         self.send(f'~proto {proto}')
         line = self.wait_for(lambda l: l.startswith('I '))
         m = re.match(r'^I (\d+) ', line)
@@ -103,7 +103,7 @@ class CoopProtocolTest(unittest.TestCase):
             text=True,
         )
         ver = subprocess.run([str(cls.bin), '--version'], check=True, capture_output=True, text=True).stdout
-        assert 'version 13' in ver, f'expected protocol v13, got: {ver}'
+        assert 'version 14' in ver, f'expected protocol v14, got: {ver}'
 
     @classmethod
     def tearDownClass(cls):
@@ -201,7 +201,7 @@ class CoopProtocolTest(unittest.TestCase):
         self.addCleanup(c.close)
         with self.assertRaises(RuntimeError) as ctx:
             c.handshake(proto=10)
-        self.assertIn('X version 13', str(ctx.exception))
+        self.assertIn('X version 14', str(ctx.exception))
 
     def test_03_cutscene_vote_skip_and_routing(self):
         port, _ = self.start_server()
@@ -296,9 +296,10 @@ class CoopProtocolTest(unittest.TestCase):
         c1.send('v a001 0 1')
         c2.wait_for(lambda l: l == 'v a001 0 1')
 
-        # 60 Hz burst of extended P lines (velocity + carrier + UH/battery) followed by reliable G line
+        # a second of extended P lines at 60 Hz (velocity + carrier + UH/battery) followed by reliable G line
         for i in range(60):
             c1.send(f'P\t1\t{1000 + i * 16}\t1.0\t2.0\t3.0\t0,0,0,1\tRun:{i}\t1.0,0.0,2.0\ta001,0,1,0,0,0,0,1\ta001,500,0,4\t\t1,2,2,0,0,0,0,6500,8000\t\t')
+            time.sleep(1 / 60)   # (all at once, the newest would take the place of those still waiting)
         c1.send('G ffedccba 1')
         c2.wait_for(lambda l: l == 'G ffedccba 1', timeout=3.0)
         p_count = sum(1 for l in c2.lines if l.startswith('P\t1\t'))
@@ -319,7 +320,7 @@ class CoopProtocolTest(unittest.TestCase):
         c1.close()   # "e t <id> 0" ends its event and its video (coop_cutscene.c)
         c2.wait_for(lambda l: l == 'e t 1 0')
 
-    def test_07_enemy_ai_and_shots(self):
+    def test_07_enemy_shots(self):
         port, _ = self.start_server()
         c1, c2, c3 = Client(port), Client(port), Client(port)
         for c in (c1, c2, c3):
@@ -328,13 +329,12 @@ class CoopProtocolTest(unittest.TestCase):
         c1.send('G!')
         for c in (c2, c3):
             c.wait_for(lambda l: l == 'G!')
-        # any player's enemies: their form (hanging, crawling) and what they shoot, in order and to everyone else, whatever map
+        # what any player's enemies shoot, in order and to everyone else, whatever map
         c1.send('B 1 MainField')
         c2.send('B 2 MainField')
         c3.send('B 3 MinusField')
         pose = '1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0'
-        lines = ['Z 5000001230 HangingUpsideDown -9 -9 -9 2',
-                 'j s 2 a1 5000001230 1 10.0000 20.0000 30.0000 0.50000 -0.25000 9.00000 NormalArrow',
+        lines = ['j s 2 a1 5000001230 1 10.0000 20.0000 30.0000 0.50000 -0.25000 9.00000 NormalArrow',
                  'j s 2 a2 5000001230 1 10.0000 20.0000 30.0000 0.50000 -0.25000 9.00000 Octarock_Bullet',
                  f'j p 2 a2 10.500 20.000 30.000 {pose}',
                  'j e 2 a2 12.000 19.000 34.000 3']
@@ -342,9 +342,40 @@ class CoopProtocolTest(unittest.TestCase):
             c2.send(line)
         for c in (c1, c3):
             c.wait_for(lambda l: l == lines[-1])
-            self.assertEqual([l for l in c.lines if l[0] in 'Zj'], lines)
+            self.assertEqual([l for l in c.lines if l[0] == 'j'], lines)
         c2.pump(0.1)
-        self.assertFalse([l for l in c2.lines if l[0] in 'Zj'])   # never back to its sender
+        self.assertFalse([l for l in c2.lines if l[0] == 'j'])   # never back to its sender
+
+    def test_09_enemies_go_to_the_players_they_name(self):
+        port, _ = self.start_server()
+        cs = [Client(port) for _ in range(4)]
+        for c in cs:
+            self.addCleanup(c.close)
+            c.handshake()
+        cs[0].send('G!')
+        for c in cs[1:]:
+            c.wait_for(lambda l: l == 'G!')
+        key = 'p00112233445566aa'
+        cs[1].send(f'E p a 2 {key} 1 4 1000 0 1 2 3 0 0 0 1 0 ;')      # players 1 and 3
+        cs[1].send(f'H 10 2 {key} 1 25 ;')                             # player 4
+        cs[1].send(f'E p a 3 {key} 1 9 1000 0 1 2 3 0 0 0 1 0 ;')      # not its own name: dropped
+        cs[1].send(f'H 10 4 {key} 1 99 ;')
+        cs[1].send('P\t3\t1\t0\t0\t0\t0,0,0,1\t\t\t\t\t\t\t\t')        # nor another player's Link, look, thing, shot, cutscene
+        cs[1].send('W\t3\tx\t0\t0\t0')
+        cs[1].send(f'F 3 {key[1:]} 0 Obj_X 1 2 3 1 0 0 0 1 0 0 0 1')
+        cs[1].send('j e 3 a2 12.000 19.000 34.000 3')
+        cs[1].send('e t 3 0')
+        cs[1].send('w - aa 3')
+        for bad in ('E', 'H', 'E p', 'E p zz', 'H 10', 'P', 'j', 'j e'):
+            cs[1].send(bad)
+        cs[1].send('j e 2 a2 12.000 19.000 34.000 3')
+        for c in (cs[0], cs[2], cs[3]):
+            c.wait_for(lambda l: l.startswith('j e 2'))
+        seen = [[l for l in c.lines if l[0] in 'EHPWFjew'] for c in cs]
+        self.assertEqual(seen[0], [f'E p a 2 {key} 1 4 1000 0 1 2 3 0 0 0 1 0 ;', 'j e 2 a2 12.000 19.000 34.000 3'])
+        self.assertEqual(seen[2], seen[0])
+        self.assertEqual(seen[3], [f'H 10 2 {key} 1 25 ;', 'j e 2 a2 12.000 19.000 34.000 3'])
+        self.assertEqual(seen[1], [])
 
     def test_08_dialogue(self):
         port, _ = self.start_server()

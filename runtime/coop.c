@@ -54,6 +54,7 @@
 #include "coop_build.h"
 #include "ui/menu.h"   // menu_toast
 #include "ui_text.h"
+#include "coop_enemy.h"
 #include "coop_shots.h"
 #include "coop_talk.h"
 #include "coop_relay.h"
@@ -69,17 +70,10 @@ enum {
     kActorMgr = 0x3ad7450,       // ActorMgr::sInstance (NativeTOTK via actor_spawn.c)
     kRequestCreate = 0x599670,   // ActorMgr::requestCreateActorAsync
     kRequestDelete = 0x63baa8,   // an actor's delete request (2026-11-23, engine-hooks.md "Deleting an actor")
-    LONE_RANGE_M = 50,           // guest: its own enemies this close to the host's Link must match one of the host's
     kFlagsGlobal = 0x3ad66b0,    // GameData manager's bool table - 8 (game_flags.c)
     LIST_NODE = 0x188, NAME_AT = 0x218, POS_AT = 0x2b4, ROT_AT = 0x2c0,
     HOUR_HASH = 0x10bceeac,      // GameData Int: hour of day (run 1)
     BLOCK_AT = 24, BLOCKTIME_AT = 28,   // from the clock float (run 5)
-    ENEMY_RANGE_M = 60,          // the host sends enemies this close to its Link
-    MAX_MIRROR = 64,
-    // guest: a host enemy is bound or spawned only while the guest's own Link is this close to it. Test 18 spawned
-    // mirrors 4,700 m away, far outside the guest's loaded area. 100 m = ENEMY_RANGE_M plus room to walk into a fight.
-    MIRROR_NEAR_M = 100,
-    MIRROR_FAR_M = 150,          // a mirror the guest spawned itself is deleted when its Link is this far (hysteresis)
     CLOCK_SLACK_S = 30,          // in-game seconds the guest's clock may stray from the host's before it is set
 };
 #define CLOCK_RATE 60.0          // in-game seconds per real second (one in-game hour a real minute, run 1)
@@ -132,10 +126,6 @@ static uint64_t each_actor(int (*fn)(uint64_t actor, const char *name, void *ctx
 static int is_player(uint64_t a, const char *name, void *ctx) {
     (void)a, (void)ctx;
     return !strcmp(name, "Player");
-}
-static int is_actor(uint64_t a, const char *name, void *ctx) {
-    (void)name;
-    return a == *(const uint64_t *)ctx;
 }
 static int is_named(uint64_t a, const char *name, void *ctx) {
     (void)a;
@@ -802,57 +792,11 @@ static int actor_ref_valid(const ActorRef *r) {
 
 // ---- shared state between the network thread and the frame tick
 
-enum { MIRROR_RING = 8 };
-#define MIRROR_DELAY_S 0.12      // the guest shows the host's enemies this far behind, between two of the host's samples
-#define MIRROR_JUMP_M 5.0f       // a step longer than this is not walked: jump
-typedef struct { double t; float pos[3], rot[9]; } MirrorSample;   // t: the guest's clock, from the host's
-typedef struct {
-    uint64_t host_id;     // the actor's address in its owner's game: its id on the wire
-    int from;             // TASK-047: the owner's player id (the game that sent it; 0 the host)
-    uint64_t phash;       // TASK-047: its placement hash (0: none), so this game binds its own twin exactly
-    uint64_t ekey;        // TASK-164 (d): unplaced, made by a placed maker (a Gibdo nest): its maker key (g_ekey), 0 none
-    char name[48];
-    float pos[3], rot[9];   // the host's latest
-    MirrorSample ring[MIRROR_RING];
-    int nring, head;
-    float last[3];        // where it was put last, and in how many of the last report's frames that changed
-    int placed;           // it was put somewhere since it was bound (last holds)
-    int frames, moving;
-    double seen;          // world seconds of the last update
-    uint64_t local;       // the guest's actor mirroring it, 0 until bound
-    double spawned_at;    // when the guest asked for it, 0 not yet
-    Body body;            // its physics body slots (body.actor != local: not found yet)
-    int host_life;        // the host's life for it (-1 unknown)
-    int life_set;         // the guest's copy's life as last written or accepted (-1 none yet)
-    int defeat_noted;     // its death was told to coop_progress (the host's defeat, not counted here)
-    double hit_at;        // when the guest last sent a hit on it
-    double body_tried;    // when body_find last failed
-    int ours;             // local was spawned by the guest (not its own world's copy): delete it when the guest is far
-    double near_since;    // when the guest's Link came within MIRROR_NEAR_M of it (0: not near)
-    int far_said;         // "too far" logged for it
-    double bound_at;      // when local was bound (an enemy walk older than this can't judge it gone)
-    double pin_at;        // clinging since (its pose pinned), 0 not; the hook's count for it then; logged
-    uint32_t pin_hits;
-    int pin_said;
-    int ai_have;          // TASK-046: the host's AI state for it came (E line tail "a <brain> <5 slot verbs>")
-    int ai_brain, ai_verb[5];   // the host's brain verb and slot verbs
-    int ai_done[5];       // the slot verbs this copy was last asked for (-2: none yet)
-    int ai_held;          // this copy's own brain set to 0 (it chooses nothing itself)
-    uint8_t ai_req[5][0x60];   // the host's last request per slot (Y lines), pointers replaced on replay
-    const char *ai_str[5];     // its variation string (interned: the game keeps the pointer)
-    int ai_req_have[5];
-    const char *ai_form_set;   // the owner's form last taken here
-    int ai_brain_set;          // the owner's brain verb last taken here (brain mode), -1 none yet
-    double ai_form_off, ai_brain_off;   // since when the copy is in another form / on another brain verb than its owner's (rule_ai_ask)
-    const char *ai_form;       // the host's form key (Giant/UFO/Cube...: a Construct's commands are "<form>_<verb>"), interned
-    int ai_tr[3], ai_tr_have;  // the host's PrevTransformType, NextTransformType, RequestTransformType (blackboard ints)
-} Mirror;
 static PlatMutex g_lock = PLAT_MUTEX_INIT;
 // TASK-164 (d) (Fable t164/fable-B-lone-spawner.md 2.3): an enemy a placed actor made here (a Gibdo nest: the create job's creator at
 // init+0x70 is the nest, whose placement hash is the same in every game) gets a key the other games derive the same way: the maker's
-// placement + the enemy's name (coop_spawn.inc sp_base) + the lowest number not used by that maker's live ones here. Mirrors bind
-// an unplaced enemy's twin by this key before the name-and-distance guess. Ownership stays the maker game's (enemy_owner_ph):
-// the key only pairs, so a nest that made fewer in one game never leaves an enemy nobody simulates. Under g_lock.
+// placement + the enemy's name (coop_spawn.inc sp_base) + the lowest number not used by that maker's live ones here. An
+// unplaced enemy's twin is found by this key before the name-and-distance guess (enemies_pair). It stays the maker game's: the key only pairs, so a nest that made fewer in one game never leaves an enemy nobody simulates. Under g_lock.
 #define EKEY_MAX 64
 static struct { uint64_t a, rec, base, key; int ord; } g_ekey[EKEY_MAX];
 static int g_nekey;
@@ -862,8 +806,6 @@ static uint64_t ekey_of(uint64_t a) {
 }
 static int own_in_use(void);   // TASK-132: owner-table entries in use (below, with g_own)
 #include "coop_stutter.inc"   // the stutter report: frame times and what this game was doing when it stuttered (2026-11-30)
-static Mirror g_mirror[MAX_MIRROR];
-static int g_nmirror;
 static Clock g_host_clock;
 // Guest: when the host's clock seconds last stopped changing between two C lines (-1: moving). The host's clock stands
 // still while its menu is open (coop-tests.md test 29) or after its game over; the guest then leaves its own clock
@@ -1000,10 +942,7 @@ int coop_net_state(int *players) {
     *players = g_net_players;
     return COOP_NET_ONLINE;
 }
-typedef struct { uint64_t id; int damage; } Hit;
-static Hit g_hits[64];   // host: hits from the guest, applied at the next tick
-static int g_nhits;
-static double g_next_report;   // guest: when the mirrors are next logged
+
 
 // ---- host test switches
 
@@ -1385,7 +1324,8 @@ static int reload_old_has(uint64_t a) {
         if (g_reload_old[i] == a) return 1;
     return 0;
 }
-typedef struct { const char *name; float pos[3]; uint64_t avoid[MAX_MIRROR]; int navoid; float radius, best_d2; uint64_t best, ekey; } Bind;
+enum { BIND_AVOID = 64 };
+typedef struct { const char *name; float pos[3]; uint64_t avoid[BIND_AVOID]; int navoid; float radius, best_d2; uint64_t best, ekey; } Bind;
 static int bind_match(uint64_t a, const char *name, void *ctx) {
     Bind *b = ctx;
     if (strcmp(name, b->name) || reload_old_has(a)) return 0;
@@ -1581,7 +1521,7 @@ enum { OWN_MAX = 256 };
 // lines sent before its own game made the same decision, not a dispute (own_heard). vlast/vlast_t: the thing's velocity in
 // this game when last seen moving (impulse_from_here sends a change in velocity, not the velocity itself).
 // pos/have_pos: where the thing was when the rule last ran on it (own_sweep reruns the rule there while it rests).
-static struct { uint64_t key; int owner, cand, from, have_pos, heard; double cand_since, seen, imp_at, vlast_t; uint64_t sent_ms, both_ms; float vlast[3], pos[3]; } g_own[OWN_MAX];   // g_lock
+static struct { uint64_t key; int owner, cand, from, have_pos; double cand_since, seen, imp_at, vlast_t; float vlast[3], pos[3]; } g_own[OWN_MAX];   // g_lock
 static int own_in_use(void) {   // racy read from the stutter line (no g_lock): only a count
     int n = 0;
     for (int k = 0; k < OWN_MAX; k++) n += g_own[k].key != 0;
@@ -3569,7 +3509,7 @@ static void objects_follow_tick(Cpu *c, double t) {
                 Bind bd = {.name = o->name};
                 memcpy(bd.pos, o->pos, 12);
                 for (int j = 0; j < OBJ_MAX; j++)
-                    if (g_robj[j].local && bd.navoid < MAX_MIRROR) bd.avoid[bd.navoid++] = g_robj[j].local;
+                    if (g_robj[j].local && bd.navoid < BIND_AVOID) bd.avoid[bd.navoid++] = g_robj[j].local;
                 o->local = each_actor(bind_match, &bd);
                 if (!o->local) continue;
                 copy_remember(o->local);
@@ -3721,70 +3661,6 @@ static void objects_follow_tick(Cpu *c, double t) {
 
 // ---- the frame tick (nvn_api_obj.c, at every present, on the presenting guest thread)
 
-// Guest: where a mirror is MIRROR_DELAY_S ago, between the host's samples (the latest if there is nothing after it).
-static int enemy_owner_ph(uint64_t ph, const float p[3], double t);   // below (TASK-047)
-static void enemy_line(const char *line);   // below (TASK-047)
-static Mirror *mirror_of(uint64_t a);   // below
-// TASK-047: does this game own enemy `a` (and so simulate and send it, its blocks, parts and hits)? The owner rule by its
-// placement (unplaced: its maker, TASK-164), and it is no copy of another game's enemy here. While the owner isn't decided yet (a player
-// here whose position isn't known), nobody: e47c, the guest sent its Construct's blocks before it knew, both games pinned each other's.
-static int enemy_mine(uint64_t a) {
-    float p[3];
-    if (!a || mirror_of(a) || !rd(a + POS_AT, p, 12)) return 0;
-    plat_mutex_lock(&g_lock);
-    int mine = enemy_owner_ph(placement_hash(a), p, now_s()) == my_id();
-    plat_mutex_unlock(&g_lock);
-    return mine;
-}
-static void mirror_at(const Mirror *m, double t, float pos[3], float rot[9]) {
-    memcpy(pos, m->pos, 12), memcpy(rot, m->rot, 36);
-    t -= MIRROR_DELAY_S;
-    for (int i = 0; i + 1 < m->nring; i++) {   // newest pair first
-        const MirrorSample *b = &m->ring[(m->head + 2 * MIRROR_RING - 1 - i) % MIRROR_RING];
-        const MirrorSample *a = &m->ring[(m->head + 2 * MIRROR_RING - 2 - i) % MIRROR_RING];
-        if (t < a->t && i + 2 < m->nring) continue;
-        if (t >= b->t) return;   // after the newest
-        float dx = b->pos[0] - a->pos[0], dy = b->pos[1] - a->pos[1], dz = b->pos[2] - a->pos[2];
-        float f = b->t > a->t ? (float)((t - a->t) / (b->t - a->t)) : 1;
-        if (f < 0) f = 0;
-        if (dx * dx + dy * dy + dz * dz > MIRROR_JUMP_M * MIRROR_JUMP_M) f = 1;
-        for (int k = 0; k < 3; k++) pos[k] = a->pos[k] + f * (b->pos[k] - a->pos[k]);
-        rot_between(a->rot, b->rot, f, rot);
-        return;
-    }
-}
-
-// Guest: the host owns each enemy's life. Damage the guest's copy took since the last sync goes to the host as a hit
-// ("H <host id> <damage>"); the host's life is then written into the copy (a lower one at once, a higher one only 1 s
-// after our last hit, so a hit on its way doesn't flicker back).
-static void mirror_life(Mirror *m, double t) {
-    uint64_t la = life_addr(m->local);
-    int32_t mine;
-    if (!la || !rd(la, &mine, 4)) return;
-    if (m->life_set >= 0 && mine < m->life_set && (g_joined || g_role == 1)) {
-        // TASK-047: to the enemy's owner ("H <its id there> <damage> <owner>"): a guest sends it to the host, which applies it
-        // (its own enemy) or passes it on to the owning guest; the host sends it straight to that guest
-        char line[96];
-        size_t n = (size_t)snprintf(line, sizeof line, "H %llx %d %d\n", (unsigned long long)m->host_id, m->life_set - mine, m->from);
-        if (g_role == 1) relay_to(m->from, line, n);
-        else guest_put(line, n);
-        if (sy_player(m->from)) g_sy[m->from].hits_sent++;
-        rt_log("coop: hit %s (player %d's) for %d (life here %d)", m->name, m->from, m->life_set - mine, mine);
-        m->life_set = mine, m->hit_at = t;
-    }
-    if (m->host_life >= 0 && m->host_life != mine && (m->host_life < mine || t - m->hit_at > 1.0)) {
-        int32_t v = m->host_life;
-        wr(la, &v, 4);
-        m->life_set = v, mine = v;
-    } else if (m->life_set < 0 && m->host_life >= 0)
-        m->life_set = mine;
-    if (mine <= 0 && m->life_set >= 0 && !m->defeat_noted) {   // our copy dies: the host counts that defeat (J-038)
-        m->defeat_noted = 1;
-        coop_progress_copy_defeated(m->name);
-    }
-}
-
-static void enemy_scan(double t);
 static double flat_angle(const float *from, const float *fwd, const float *to, double *dist) {   // degrees off fwd
     double dx = to[0] - from[0], dz = to[2] - from[2], a = atan2(dx, dz) - atan2(fwd[2], fwd[8]);
     while (a > M_PI) a -= 2 * M_PI;
@@ -3808,8 +3684,6 @@ static void test_ghost(uint64_t link, double t) {
         coop_target_test(g_test_ghost.pos);
         rt_log("coop: test player at %.1f %.1f %.1f", g_test_ghost.pos[0], g_test_ghost.pos[1], g_test_ghost.pos[2]);
     }
-    static double next;
-    if (g_test_ghost.on && t >= next) next = t + 0.25, enemy_scan(t);   // with no guest the network thread makes no passes
     if (t < g_test_ghost.next_log || g_paths_enemy < 2) return;
     g_test_ghost.next_log = t + 1;
     char st[160], nm[48];
@@ -3823,175 +3697,7 @@ static void test_ghost(uint64_t link, double t) {
            dl, al, life, st);
 }
 
-// ---- the enemy walk (TASK-030). Four times a second each game lists every Enemy_ actor in its world (name, place, life,
-// placement hash) into g_walk, under g_lock. Everything that must know whether an actor still exists uses this list, not a
-// name read of an old address: an unloaded actor's memory still reads its name (coop-tests 161, K2b), so a mirror bound
-// to it went on writing place, rotation and life into freed memory. The same walk serves the guest's lone delete (which
-// now binds before it deletes) and the kills shared both ways below.
-#define WALK_S 0.25
-// This game's own death reload (coop_retry, a game thread): the guest lets every copy go before the world unloads, and
-// spawns no copy for RELOAD_SPAWN_WAIT_S after it, so the enemies its own world loads again are found and taken over
-// instead of a copy spawned now and the own one deleted when it loads (coop-tests 168 `f2n`: 10-20 s after the death).
-#define RELOAD_SPAWN_WAIT_S 25.0
-static volatile int32_t g_reload_flag;   // set at the reservation, taken by the guest tick
-static double g_reload_t = -1;           // world seconds of the last death reload here (-1: none)
-enum { WALK_MAX = 256 };
-typedef struct { uint64_t a, phash; char name[48]; float pos[3]; int life; } WalkEnemy;
-static int roaming_dragon(const char *name);   // coop_travelers.inc (TASK-180)
-static WalkEnemy g_walk[WALK_MAX], g_walk_prev[WALK_MAX];
-static int g_nwalk, g_nwalk_prev;
-static double g_walk_at = -1;   // world seconds of the last walk (-1: none yet)
-static int walk_one(uint64_t a, const char *name, void *ctx) {
-    (void)ctx;
-    if (strncmp(name, "Enemy_", 6) || roaming_dragon(name) || g_nwalk >= WALK_MAX) return 0;   // TASK-180: not the dragons
-    WalkEnemy *w = &g_walk[g_nwalk];
-    if (!rd(a + POS_AT, w->pos, 12)) return 0;
-    w->a = a, w->phash = placement_hash(a), w->life = life_get(a);
-    snprintf(w->name, sizeof w->name, "%s", name);
-    g_nwalk++;
-    return 0;
-}
-static const WalkEnemy *walk_find(const WalkEnemy *list, int n, uint64_t a) {
-    for (int i = 0; i < n; i++)
-        if (list[i].a == a) return &list[i];
-    return NULL;
-}
-static Mirror *mirror_of(uint64_t a) {   // the mirror whose copy a is, or NULL
-    for (int j = 0; j < g_nmirror; j++)
-        if (g_mirror[j].local == a) return &g_mirror[j];
-    return NULL;
-}
-
-// The sync's test log (coop_sync_stats.inc): where every enemy near this Link is, on the machine's own clock.
-static void sy_track(void) {
-    static double every = -1;
-    static uint64_t next;
-    if (every < 0) { const char *e = cfg_get("TOTK_COOP_SYNC_TRACK"); every = e && atof(e) > 0 ? atof(e) : 0; }
-    uint64_t ms = plat_now_ms(), pl;
-    float me[3];
-    if (every <= 0 || ms < next || !(pl = player_actor()) || !rd(pl + POS_AT, me, 12)) return;
-    next = ms + (uint64_t)every;
-    rt_log("track %llu link %.3f %.3f %.3f", (unsigned long long)ms, me[0], me[1], me[2]);
-    plat_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nwalk; i++) {
-        const WalkEnemy *w = &g_walk[i];
-        float p[3];
-        if (!rd(w->a + POS_AT, p, 12) || dist3(p, me) > SY_TRACK_M) continue;
-        const Mirror *m = mirror_of(w->a);
-        char id[40];
-        if (w->phash) snprintf(id, sizeof id, "%016llx", (unsigned long long)w->phash);
-        else snprintf(id, sizeof id, "%d:%llx", m ? m->from : my_id(), (unsigned long long)(m ? m->host_id : w->a));
-        rt_log("track %llu enemy %s %s %s%d %.3f %.3f %.3f %d", (unsigned long long)ms, id, w->name, m ? "copy" : "own", m ? m->from : my_id(), p[0],
-               p[1], p[2], life_get(w->a));
-    }
-    plat_mutex_unlock(&g_lock);
-}
-
-// Guest: an enemy here near its owner's Link (within LONE_RANGE_M, less than the ENEMY_RANGE_M the owner sends) that the owner
-// does not send. Four times a second (each walk), under g_lock. Since TASK-164 a placed one is asked about, never deleted on
-// silence, and unplaced ones are their maker's (lone_tick below). (TASK-030's take-over of an own enemy by a host enemy of the
-// same name, bind_lone, went with it: unplaced enemies are bound in mirrors_tick only, placed ones by their placement.)
-#define LONE_WAIT_S 3.0
-enum { MAX_LONE = 64 };
-static struct { uint64_t a; double since, seen; } g_lone[MAX_LONE];
-static int g_nlone;
-
-// A mirror loses its copy (gone, deleted, far, or the host stopped sending it): every field that belonged to that copy
-// goes back to "none", so the next copy starts clean (TASK-030: life_set and defeat_noted used to carry over, so a second
-// copy's death was counted as this game's own and the host counted it twice).
-static void mirror_unbind(Mirror *m) {
-    for (int k = 0; k < g_nlone; k++)
-        if (g_lone[k].a == m->local) g_lone[k] = g_lone[--g_nlone];
-    m->local = 0, m->ours = 0, m->spawned_at = 0, m->near_since = 0, m->far_said = 0, m->bound_at = 0;
-    memset(&m->body, 0, sizeof m->body), m->body_tried = 0, m->placed = 0;
-    m->life_set = -1, m->defeat_noted = 0, m->hit_at = 0, m->frames = m->moving = 0;
-    m->pin_at = 0, m->pin_said = 0;
-    m->ai_form_set = NULL, m->ai_brain_set = -1, m->ai_held = 0, m->ai_form_off = m->ai_brain_off = 0;
-    for (int k = 0; k < 5; k++) m->ai_done[k] = -2;
-}
-static void mirrors_unbind_all(const char *why) {
-    int n = 0;
-    for (int j = 0; j < g_nmirror; j++)
-        if (g_mirror[j].local) mirror_unbind(&g_mirror[j]), n++;
-    g_nlone = 0;
-    if (n) rt_log("coop: %s: %d copies of the host's enemies let go (found again from the actor list)", why, n);
-}
-static void mirror_bind(Mirror *m, uint64_t a, int ours, double t) {
-    mirror_unbind(m);
-    m->local = a, m->ours = ours, m->bound_at = t;
-}
-
-// TASK-119: relative to the enemy's owner, not to player 0 (a server has none). TASK-164 (Saito's choice, 2026-12-04: the full
-// per-class rule, Fable t164/fable-B-lone-spawner.md): this used to delete, after 3 s of silence, any enemy here that another
-// shown player "owned" and did not send. Every unplaced enemy belonged to the world reference, so a non-reference game's own
-// spawner output (AutoPlacement: Keese, Chuchus, Stal, Octoroks...; Gibdo nests; summons) was deleted and its spawner made it
-// again: endless churn and a spawner fighting co-op. Silence is no proof, so now:
-//   - unplaced enemies belong to the game that made them (enemy_owner_ph) and are never "lone": the maker sends them, the
-//     others show copies (or take an own one over as the copy, the lower player id's way: mirrors_tick);
-//   - a placed enemy here that its owner (near, shown) does not send is ASKED about: "D? <placement> <x y z> <me>"; the owner
-//     answers with the usual "D <placement>" only when its own game records it beaten (co-op's list or the game's own save
-//     key, dead_asks_tick), and the D path then records and deletes it in every game (it stays beaten here after a reload,
-//     which the old delete never did). A twin only late to load or asleep there is never deleted;
-//   - co-op's own copy (a mirror's spawned one) whose sender stopped sending near it is deleted as before (it is ours).
-static int dead_has(uint64_t h);   // below (TASK-030)
-static struct { uint64_t ph; float p[3]; } g_lone_ask[16];   // placed enemies to ask their owner about (game thread, under g_lock)
-static int g_nlone_ask;
-static void lone_tick(Cpu *c, double t) {
-    CoopTag tag[COOP_PLAYERS];
-    int n = coop_player_tags(tag, COOP_PLAYERS);
-    if (!g_joined || !n) { g_nlone = 0; return; }
-    uint64_t found[MAX_LONE];
-    int nf = 0;
-    for (int i = 0; i < g_nwalk && nf < MAX_LONE; i++) {
-        const WalkEnemy *w = &g_walk[i];
-        if (w->life == 0) continue;   // dying: its death plays out (and drops its loot, as the host's did)
-        Mirror *was = mirror_of(w->a);
-        int owner;
-        if (!w->phash) {   // unplaced: only co-op's own copy of another game's enemy can be lone here
-            if (!was || !was->ours) continue;
-            owner = was->from;
-        } else owner = enemy_owner_ph(w->phash, w->pos, t);
-        if (owner == my_id()) continue;   // TASK-047: ours: this game sends it
-        const float *hp = NULL;
-        for (int k = 0; k < n && !hp; k++)
-            if (tag[k].id == owner) hp = tag[k].feet;
-        if (!hp) continue;   // its owner isn't shown here: nobody sends it to us yet
-        float dx = w->pos[0] - hp[0], dy = w->pos[1] - hp[1], dz = w->pos[2] - hp[2];
-        if (dx * dx + dy * dy + dz * dz >= LONE_RANGE_M * LONE_RANGE_M) continue;
-        if (was && t - was->seen <= LONE_WAIT_S) continue;   // a copy of an enemy its owner still sends
-        if (w->phash && dead_has(w->phash)) continue;   // beaten elsewhere already: dead_tick deletes it
-        found[nf++] = w->a;
-    }
-    int keep = 0;
-    for (int i = 0; i < nf; i++) {
-        uint64_t a = found[i];
-        int k = 0;
-        while (k < g_nlone && g_lone[k].a != a) k++;
-        if (k == g_nlone) {
-            if (g_nlone == MAX_LONE) continue;
-            g_lone[g_nlone++] = (typeof(g_lone[0])){a, t, t};
-            continue;
-        }
-        g_lone[k].seen = t;
-        if (t - g_lone[k].since < LONE_WAIT_S) continue;
-        const WalkEnemy *w = walk_find(g_walk, g_nwalk, a);
-        g_lone[k].since = t + 60;   // once; again in a minute if it is still here and still not sent
-        if (!w->phash) {   // co-op's own copy, its sender stopped: ours to remove
-            Mirror *m = mirror_of(a);
-            rt_log("coop: %s %#llx at %.1f %.1f %.1f: our copy of player %d's enemy, no longer sent: %s", w->name, (unsigned long long)a,
-                   w->pos[0], w->pos[1], w->pos[2], m ? m->from : -1, actor_delete(c, a) ? "deleted" : "not deleted");
-            if (m && sy_player(m->from)) g_sy[m->from].stale++;
-            if (m) mirror_unbind(m);
-            continue;
-        }
-        if (g_nlone_ask < 16) g_lone_ask[g_nlone_ask].ph = w->phash, memcpy(g_lone_ask[g_nlone_ask].p, w->pos, 12), g_nlone_ask++;
-        rt_log("coop: %s %#llx at %.1f %.1f %.1f (placed %016llx): its owner does not send it: asked whether it is beaten there",
-               w->name, (unsigned long long)a, w->pos[0], w->pos[1], w->pos[2], (unsigned long long)w->phash);
-    }
-    for (int k = 0; k < g_nlone; k++)   // forget the ones not seen now (bound, gone, or away from the host)
-        if (t - g_lone[k].seen < 0.1) g_lone[keep++] = g_lone[k];
-    g_nlone = keep;
-}
+#include "coop_enemies.inc"   // the shared enemies: coop_enemy.h's rules and the game's actors
 
 // ---- enemy kills shared both ways (TASK-030; DECISIONS 2026-11-25 "Enemy kills shared both ways", Josh). A game that sees
 // one of its own *placed* enemies die (life > 0 in the last walk, 0 now; placement hash [[actor+0x370]+0x88] known; no
@@ -4034,6 +3740,9 @@ static const uint32_t kMarkDeadEntry[4] = {0xd10103ff, 0xa9017bfd, 0xf90013f5, 0
 static struct { int32_t idx; uint8_t other, said; double asked; } g_dead_x[DEAD_MAX];
 static int g_dead_replay = -1;   // guest: the next g_dead entry to send after a (re)join (-1: none); under g_lock
 static struct { uint64_t a; double at; } g_dead_asked[32];   // twins asked to go lately (not asked again for DEAD_RETRY_S)
+// The keys to write once g_lock is let go (keys_put): the write is a call into the game.
+static struct { uint64_t key; int value; } g_key_put[B64_SETS_PER_WALK * 2];
+static int g_nkey_put;
 // TASK-174: placed enemies another game killed just now (a live D, not a join's replay "D <h> r"). A twin of one of them alive here
 // within DEAD_KILL_M of this game's Link dies (its life set to 0, as a mirror's copy dies) and so drops its own loot, as every
 // mirror does; before, it was deleted ("vanished, no drops": a fight both games ran as their own). Farther or later: deleted.
@@ -4152,27 +3861,17 @@ static void beaten_file_read(void) {   // at start: the co-op world's list (unde
     if (n) rt_log("coop: %d beaten placed enemies in this save's list (%s): they stay beaten until a Blood Moon", n, path);
 }
 // "D <hash>" from another game (network threads; the host has already passed a guest's on to the other guests)
-static struct { uint64_t ph; float p[3]; int asker; } g_dead_q[16];   // TASK-164: "D?" asks from other games (g_lock)
-static int g_ndead_q;
 static void dead_line(const char *line) {
     unsigned long long h;
-    if (line[1] == '?') {   // TASK-164: "D? <placement> <x y z> <asker>": is this placed enemy beaten in your game (if yours)?
-        float p[3];
-        int asker = -1;
-        if (sscanf(line, "D? %llx %f %f %f %d", &h, &p[0], &p[1], &p[2], &asker) != 5 || !h || asker == my_id()) return;
-        plat_mutex_lock(&g_lock);
-        if (g_ndead_q < 16) g_dead_q[g_ndead_q].ph = h, memcpy(g_dead_q[g_ndead_q].p, p, 12), g_dead_q[g_ndead_q++].asker = asker;
-        plat_mutex_unlock(&g_lock);
-        return;
-    }
     if (sscanf(line, "D %llx", &h) != 1 || !h) return;
     if (shrine_enemy(h)) {   // TASK-157: an older game's or server's
         rt_log("coop: placed enemy %016llx beaten in another game is a shrine's: ignored (shrines are never shared as beaten)", h);
         return;
     }
     plat_mutex_lock(&g_lock);
-    int fresh = dead_add(h, 1);
-    if (fresh && !strstr(line, " r")) {   // TASK-174: a kill just now (not a join's replay): a twin in view here dies with its loot
+    int fresh = dead_add(h, 1), now = !strstr(line, " r");
+    en_beaten(&g_en, h, now, plat_now_ms());
+    if (fresh && now) {   // TASK-174: a kill just now (not a join's replay): a twin in view here dies with its loot
         int k = 0;
         for (int j = 1; j < DEAD_LIVE_MAX; j++)
             if (g_dead_live[j].at < g_dead_live[k].at) k = j;
@@ -4225,9 +3924,25 @@ static int dead_mark_actor(Cpu *c, uint64_t a) {
     rt_call(c, kMain + kMarkDead, 2, a, (uint64_t)1);
     return 1;
 }
+static int key_put(uint64_t key, int value) {   // under g_lock; 0: no more this walk
+    if (g_nkey_put == (int)(sizeof g_key_put / sizeof *g_key_put)) return 0;
+    g_key_put[g_nkey_put].key = key, g_key_put[g_nkey_put++].value = value;
+    return 1;
+}
+static void keys_put(Cpu *c) {   // the game thread, no lock held
+    uint64_t mgr = g_nkey_put ? b64_mgr() : 0;
+    for (int i = 0; mgr && i < g_nkey_put; i++) rt_call(c, kMain + kB64Set, 3, mgr, (uint64_t)g_key_put[i].value, g_key_put[i].key);
+    g_nkey_put = 0;
+}
+// 1: this game's own save has that placed enemy beaten, so its world will not load it.
+static int beaten_in_this_save(uint64_t h) {
+    uint64_t mgr = b64_mgr();
+    int32_t idx = mgr ? b64_index(mgr, h) : -1;
+    return idx >= 0 && b64_value(mgr, idx, h) == 1;
+}
 // Each walk: the keys of the enemies beaten elsewhere whose twin is not loaded here. Not while a Blood Moon runs (the
 // game is resetting them; the list is emptied when it ends), and not past half of the game's own queue of key writes.
-static void dead_keys_tick(Cpu *c, double t, int blood_moon) {
+static void dead_keys_tick(double t, int blood_moon) {
     uint64_t mgr = blood_moon || !g_ndead ? 0 : b64_mgr();
     static uint64_t no_save_at;
     uint32_t qcap = 0, queued = 0;
@@ -4250,8 +3965,7 @@ static void dead_keys_tick(Cpu *c, double t, int blood_moon) {
         if (v || t - g_dead_x[i].asked < DEAD_RETRY_S) continue;
         int loaded = 0;   // its twin (or the owner's copy) is here: recorded when it goes (dead_tick), or by its own death
         for (int k = 0; k < g_nwalk && !loaded; k++) loaded = g_walk[k].phash == g_dead[i];
-        if (loaded || !game_fn_is(kB64Set, kB64SetEntry, "the placement key write")) continue;
-        rt_call(c, kMain + kB64Set, 3, mgr, (uint64_t)1, g_dead[i]);
+        if (loaded || !game_fn_is(kB64Set, kB64SetEntry, "the placement key write") || !key_put(g_dead[i], 1)) continue;
         g_dead_x[i].asked = t, sets++;
         if (!g_dead_x[i].said)
             g_dead_x[i].said = 1,
@@ -4263,7 +3977,7 @@ static void dead_keys_tick(Cpu *c, double t, int blood_moon) {
 // TASK-157: each walk (under g_lock): every key in g_unset that reads 1 is cleared (the same queued key write as
 // dead_keys_tick, value 0); once a save is loaded and the game has saved while every one of them read 0, they are done
 // and the file goes. A key the game does not have (no save flag) needs nothing. Not while a Blood Moon runs.
-static void unset_tick(Cpu *c, int busy) {
+static void unset_tick(int busy) {
     static uint32_t clear_at = UINT32_MAX;   // the save commits when every key last read 0 (UINT32_MAX: not all clear)
     static int said;
     uint64_t mgr = !g_nunset || busy || !fs_save_load_count() ? 0 : b64_mgr();
@@ -4281,9 +3995,8 @@ static void unset_tick(Cpu *c, int busy) {
         int v = b64_value(mgr, idx, h);
         if (v == 0) continue;
         all_clear = 0;
-        if (v < 0 || sets >= B64_SETS_PER_WALK || (queued + (uint32_t)sets) * 2 >= qcap || !game_fn_is(kB64Set, kB64SetEntry, "the placement key write"))
+        if (v < 0 || sets >= B64_SETS_PER_WALK || (queued + (uint32_t)sets) * 2 >= qcap || !game_fn_is(kB64Set, kB64SetEntry, "the placement key write") || !key_put(h, 0))
             continue;
-        rt_call(c, kMain + kB64Set, 3, mgr, (uint64_t)0, h);
         sets++;
         if (said < 64) said++, rt_log("coop: placement %016llx: its key cleared (%s)", (unsigned long long)h,
                                       g_unset_break[i]     ? "a staying break that comes back, forgotten by co-op; TASK-171"
@@ -4300,11 +4013,10 @@ static void unset_tick(Cpu *c, int busy) {
     if (!g_nunset) unset_save();
 }
 
-// Each walk (both roles, under g_lock): report this game's own deaths, delete twins beaten elsewhere, forget at a Blood Moon.
-// Returns the bytes of D lines put in out (the host broadcasts them after unlocking).
+// Each walk (every game, under g_lock): tell the others of placed enemies beaten here, let twins beaten elsewhere go, forget at a Blood
+// Moon. What calls into the game waits in g_en_go and g_key_put until the lock is let go.
 static void broken_blood_moon_locked(const char *why);   // TASK-171 (the breaks section)
-static size_t dead_tick(Cpu *c, double t, char *out, size_t cap) {
-    size_t len = 0;
+static void dead_tick(double t) {
     static int blood_was, seq_was;
     uint32_t fl = 0;
     int blood = g_clock && rd(g_clock - FLAGS_BEFORE, &fl, 4) && (fl & F_BLOOD_NOW);
@@ -4321,6 +4033,7 @@ static size_t dead_tick(Cpu *c, double t, char *out, size_t cap) {
     seq_was = seq;
     if ((blood && !blood_was) || ended) kb_clear_locked(ended ? "Blood Moon over" : "Blood Moon (the clock)");   // TASK-097 (dead_tick runs under g_lock)
     if ((blood && !blood_was) || ended) broken_blood_moon_locked(ended ? "Blood Moon over" : "Blood Moon (the clock)");   // TASK-171
+    if ((blood && !blood_was) || ended) en_blood_moon(&g_en);
     if (((blood && !blood_was) || ended) && g_ndead) {
         for (int i = 0; i < g_ndead; i++) unset_add(g_dead[i]);   // TASK-157: their keys too (constructs: no Blood Moon bit)
         unset_save();
@@ -4330,37 +4043,9 @@ static size_t dead_tick(Cpu *c, double t, char *out, size_t cap) {
         beaten_file_restart(path);
     }
     blood_was = blood;
-    // TASK-164: the lone asks this walk made, out; the asks of others, answered when the enemy is ours and our game has it beaten
-    // (co-op's list, or the game's own save key: beaten before this session). A "D" answer goes through every game's D path.
-    for (int i = 0; i < g_nlone_ask; i++) {
-        char line[96];
-        int n = snprintf(line, sizeof line, "D? %llx %.2f %.2f %.2f %d\n", (unsigned long long)g_lone_ask[i].ph, g_lone_ask[i].p[0],
-                         g_lone_ask[i].p[1], g_lone_ask[i].p[2], my_id());
-        if (g_role == 1 && len + (size_t)n < cap) memcpy(out + len, line, (size_t)n), len += (size_t)n;
-        else if (g_role == 2) guest_put(line, (size_t)n);
-    }
-    g_nlone_ask = 0;
-    uint64_t amgr = g_ndead_q ? b64_mgr() : 0;
-    for (int i = 0; i < g_ndead_q; i++) {
-        uint64_t h = g_dead_q[i].ph;
-        if (shrine_enemy(h) || enemy_owner_ph(h, g_dead_q[i].p, t) != my_id()) continue;   // not ours to answer
-        int listed = dead_has(h), key = amgr ? b64_value(amgr, b64_index(amgr, h), h) : -1;
-        if (!listed && key != 1) {
-            rt_log("coop: player %d asked about placed enemy %016llx: not beaten here (no answer: it stays)", g_dead_q[i].asker, (unsigned long long)h);
-            continue;
-        }
-        if (!listed) dead_add(h, 1);   // beaten here before this session: shared now like any kill
-        rt_log("coop: player %d asked about placed enemy %016llx: beaten here (%s): told the others", g_dead_q[i].asker, (unsigned long long)h,
-               listed ? "co-op's list" : "this save's key");
-        char line[40];
-        int n = snprintf(line, sizeof line, "D %llx\n", (unsigned long long)h);
-        if (g_role == 1 && len + (size_t)n < cap) memcpy(out + len, line, (size_t)n), len += (size_t)n;
-        else if (g_role == 2) guest_put(line, (size_t)n);
-    }
-    g_ndead_q = 0;
     for (int i = 0; i < g_nwalk; i++) {
         const WalkEnemy *w = &g_walk[i];
-        if (!w->phash || mirror_of(w->a)) continue;   // spawned (no placement), or a copy of a host enemy here
+        if (!w->phash) continue;   // made during play: known by the shared enemies only
         if (w->life == 0) {
             const WalkEnemy *was = walk_find(g_walk_prev, g_nwalk_prev, w->a);
             if (!was || was->phash != w->phash || was->life <= 0) continue;
@@ -4379,9 +4064,7 @@ static size_t dead_tick(Cpu *c, double t, char *out, size_t cap) {
                    (unsigned long long)w->phash);
             if (g_role == 1 || g_joined) {
                 char line[40];
-                int n = snprintf(line, sizeof line, "D %llx\n", (unsigned long long)w->phash);
-                if (g_role == 1 && len + (size_t)n < cap) memcpy(out + len, line, (size_t)n), len += (size_t)n;
-                else if (g_role == 2) guest_put(line, (size_t)n);
+                line_send(line, (size_t)snprintf(line, sizeof line, "D %llx\n", (unsigned long long)w->phash));
             }
         } else if (w->life > 0 && dead_has(w->phash)) {
             int k = 0, free_k = -1;
@@ -4402,27 +4085,22 @@ static size_t dead_tick(Cpu *c, double t, char *out, size_t cap) {
                        (unsigned long long)w->a, (unsigned long long)w->phash);
                 continue;
             }
-            int marked = dead_mark_actor(c, w->a);   // TASK-087: the game's own record first, so its camp counts it
-            rt_log("coop: %s %#llx at %.1f %.1f %.1f (placed %016llx) was beaten in another game: %s, %s", w->name,
-                   (unsigned long long)w->a, w->pos[0], w->pos[1], w->pos[2], (unsigned long long)w->phash,
-                   marked ? "recorded beaten here (state, camp logic, key)" : "not recorded", actor_delete(c, w->a) ? "deleted" : "not deleted");
+            enemy_go(w->a, w->name, 1, "beaten in another game");   // the game's own record of a death first, so its camp counts it
         }
     }
-    dead_keys_tick(c, t, blood || seq);   // TASK-087: the ones not loaded here
-    unset_tick(c, seq);   // TASK-157/171: keys co-op had set that the game will not reset itself. Not while the respawn runs; on the
+    dead_keys_tick(t, blood || seq);   // TASK-087: the ones not loaded here
+    unset_tick(seq);   // TASK-157/171: keys co-op had set that the game will not reset itself. Not while the respawn runs; on the
                           // Blood Moon's evening (the clock's flag) yes, so a key cleared then is clear for the respawn's reload
-    return len;
 }
 
-// The walk, both roles, from coop_tick: every WALK_S, then the guest's lone delete and both roles' shared kills.
 // ---- TASK-024 investigation switches (logging and test only; not for play): ranged hits that go through enemies
 // TOTK_COOP_LIFE_LOG=<metres>: at every enemy walk (WALK_S), each enemy within <metres> of this game's Link whose life
 //   changed since the walk before ("lifelog ... a -> b"), tagged as TOTK_COOP_ENEMY_LOG tags it: counts the hits that land
 //   in this game, the player's own and (host) the guest's applied ones alike. An arrow that goes through changes nothing.
 // TOTK_COOP_BODY_LOG=<metres>[@<period s>]: every period (default 2 s), for each enemy within <metres> of this Link, the
 //   physics body slots (the array body_find searches) whose centre is within BODY_LOG_R of the actor's place, nearest
-//   first, and on a guest which of them its mirror writes ("held"). "0 slot(s)" for a copy = drawn where no body is.
-// TOTK_COOP_NO_ENEMY_BODY=1 (guest): mirrors never look for their copies' bodies, as if body_find always failed.
+//   first, and which of them the sync writes ("held", another game's enemy). "0 slot(s)" for a copy = drawn where no body is.
+// TOTK_COOP_NO_ENEMY_BODY=1 copies are placed without looking for their bodies, as if body_find always failed.
 #define BODY_LOG_R 4.0
 static float g_life_log_r = -1;   // -1 not read yet, 0 off
 static void life_log_walk(void) {   // under g_lock, right after a walk
@@ -4438,12 +4116,8 @@ static void life_log_walk(void) {   // under g_lock, right after a walk
         if (!p || p->life == w->life || strcmp(p->name, w->name)) continue;
         float dx = w->pos[0] - me[0], dy = w->pos[1] - me[1], dz = w->pos[2] - me[2], d = sqrtf(dx * dx + dy * dy + dz * dz);
         if (d >= g_life_log_r) continue;
-        const Mirror *m = mirror_of(w->a);
-        char tag[96];
-        if (!m) snprintf(tag, sizeof tag, "own");
-        else snprintf(tag, sizeof tag, "%s of host %#llx", m->ours ? "our copy" : "own, bound", (unsigned long long)m->host_id);
         rt_log("coop: lifelog %s %#llx life %d -> %d at %.1f %.1f %.1f, %.1f m: %s", w->name, (unsigned long long)w->a, p->life,
-               w->life, w->pos[0], w->pos[1], w->pos[2], d, tag);
+               w->life, w->pos[0], w->pos[1], w->pos[2], d, enemy_tag(enemy_rec(w->a)));
     }
 }
 typedef struct { float me[3], r2; } BodyLog;
@@ -4473,19 +4147,20 @@ static int body_log_one(uint64_t a, const char *name, void *ctx) {
         while (k > 0 && dist[k - 1] > d) idx[k] = idx[k - 1], dist[k] = dist[k - 1], memcpy(off[k], off[k - 1], 24), k--;
         idx[k] = i, dist[k] = d, memcpy(off[k], o, 24);
     }
-    const Mirror *m = mirror_of(a);
+    const EnRec *m = enemy_rec(a);
+    const Body *held = m && en_theirs(&g_en, m) ? &enemy_here(m)->body : NULL;
     char line[720];
     int at = snprintf(line, sizeof line, "coop: bodylog %s %#llx at %.1f %.1f %.1f (%s, life %d): %d slot(s) within %.0f m", name,
-                      (unsigned long long)a, p[0], p[1], p[2], !m ? "own" : m->ours ? "our copy" : "own, bound", life_get(a), total,
+                      (unsigned long long)a, p[0], p[1], p[2], enemy_tag(m), life_get(a), total,
                       BODY_LOG_R);
     for (int k = 0; k < n && at < (int)sizeof line - 80; k++)
         at += snprintf(line + at, sizeof line - (size_t)at, "%s #%d %.2f m (%.2f %.2f %.2f)", k ? "," : ":", idx[k], dist[k], off[k][0],
                        off[k][1], off[k][2]);
-    if (m && at < (int)sizeof line - 60) {
+    if (held && at < (int)sizeof line - 60) {
         at += snprintf(line + at, sizeof line - (size_t)at, "; held:");
-        if (m->body.actor != a) at += snprintf(line + at, sizeof line - (size_t)at, " none (no slot found)");
-        for (int k = 0; m->body.actor == a && k < m->body.n && at < (int)sizeof line - 20; k++)
-            at += snprintf(line + at, sizeof line - (size_t)at, " #%d", m->body.slot[k]);
+        if (held->actor != a) at += snprintf(line + at, sizeof line - (size_t)at, " none (no slot found)");
+        for (int k = 0; held->actor == a && k < held->n && at < (int)sizeof line - 20; k++)
+            at += snprintf(line + at, sizeof line - (size_t)at, " #%d", held->slot[k]);
     }
     rt_log("%s", line);
     // its own parts: the slots within BODY_LOG_R the first time it was logged with full life, alone on its spot (a
@@ -4546,10 +4221,8 @@ static int no_enemy_body(void) {
     return v;
 }
 
-// ---- TASK-047 step 1 (research, no behaviour change): who would own each enemy, and how the game links enemies together (for
-// "a camp as one unit"). TOTK_COOP_ENEMY_OWNER_LOG=<s>: every <s> world seconds, each enemy of this game's walk with its placement,
-// the owner the objects' rule gives it (unheld_owner_at: nearest player, latched 60 m / 5 s, the same in every game) and every
-// actor it is linked with in the game's link table ([[a+0x168]+0x2c8], {parent, child} 16-byte entries), both directions.
+// TOTK_COOP_ENEMY_OWNER_LOG=<s>: every <s> world seconds, each enemy of this game's walk with its placement, its owner (-1 nobody yet, -2
+// not shared) and every actor it is linked with in the game's link table ([[a+0x168]+0x2c8], {parent, child} 16-byte entries).
 static void enemy_owner_log_tick(double t) {
     static double every = -2, next;
     if (every == -2) { const char *e = cfg_get("TOTK_COOP_ENEMY_OWNER_LOG"); every = e && *e ? atof(e) : -1; }
@@ -4560,7 +4233,8 @@ static void enemy_owner_log_tick(double t) {
     rt_log("coop: enemy owners at %.0f s: %d enemies in this world", t, g_nwalk);
     for (int i = 0; i < g_nwalk && i < 40; i++) {
         const WalkEnemy *w = &g_walk[i];
-        int owner = w->phash ? unheld_owner_at(w->phash, w->pos, t, 0) : -2;
+        const EnRec *r = enemy_rec(w->a);
+        int owner = r ? r->owner : -2;
         char links[400] = "";
         size_t len = 0;
         uint64_t c1 = 0, T = 0;
@@ -4579,10 +4253,8 @@ static void enemy_owner_log_tick(double t) {
     plat_mutex_unlock(&g_lock);
 }
 
-static void enemy_walk_tick(Cpu *c, double t) {
-    if (t - g_walk_at < WALK_S && g_walk_at >= 0) return;
-    char out[1024];
-    size_t n = 0;
+static int enemy_walk_tick(Cpu *c, double t) {   // 1: this frame listed the enemies anew
+    if (t - g_walk_at < WALK_S && t >= g_walk_at && g_walk_at >= 0) return 0;
     plat_mutex_lock(&g_lock);
     memcpy(g_walk_prev, g_walk, sizeof g_walk[0] * (size_t)g_nwalk), g_nwalk_prev = g_nwalk;
     g_nwalk = 0;
@@ -4598,11 +4270,12 @@ static void enemy_walk_tick(Cpu *c, double t) {
         if (walk_find(g_walk, g_nwalk, g_ekey[i].a) && rd(g_ekey[i].a + 0x370, &rec, 8) && rec == g_ekey[i].rec) g_ekey[keep++] = g_ekey[i];
     }
     g_nekey = keep;
+    target_scan(t);
     life_log_walk();   // TASK-024 switch
-    if (g_role == 2) lone_tick(c, t);
-    n = dead_tick(c, t, out, sizeof out);
+    dead_tick(t);
     plat_mutex_unlock(&g_lock);
-    if (n) relay_broadcast(out, n, -1);
+    keys_put(c);
+    return 1;
 }
 
 // GameData bool the Sequence's BeforeGameOver sets through SeqOneShotSetFootprintIsDead (its run function
@@ -5000,7 +4673,7 @@ static void respawn_tick(void) {
 // ("our copy"), this world's own enemy bound to a host enemy ("own, bound") or this world's own only ("own"). Both roles,
 // so a test can count the enemies in each game at the same moment.
 // TOTK_COOP_KILL=<metres>@<world s>[,<world s>...]: at each time, life 0 (engine-hooks.md "Enemy life": writing 0 kills)
-// into every enemy of this world's own (no mirror's copy) within <metres> of this Link: stands in for the guest winning
+// into every enemy this game runs within <metres> of this Link: stands in for the guest winning
 // part of its fight before the host comes near (TASK-022). Up to 4 times.
 typedef struct { float me[3], r2; int kill, n, own, bound, copies; } EnemyLog;
 static int enemy_log_one(uint64_t a, const char *name, void *ctx) {
@@ -5009,9 +4682,7 @@ static int enemy_log_one(uint64_t a, const char *name, void *ctx) {
     if (strncmp(name, "Enemy_", 6) || !rd(a + POS_AT, p, 12)) return 0;
     float dx = p[0] - el->me[0], dy = p[1] - el->me[1], dz = p[2] - el->me[2], d2 = dx * dx + dy * dy + dz * dz;
     if (d2 >= el->r2) return 0;
-    const Mirror *m = NULL;
-    for (int j = 0; j < g_nmirror && !m; j++)
-        if (g_mirror[j].local == a) m = &g_mirror[j];
+    const EnRec *m = enemy_copy(a);
     int life = life_get(a);
     if (el->kill) {
         uint64_t la = life_addr(a);
@@ -5026,9 +4697,8 @@ static int enemy_log_one(uint64_t a, const char *name, void *ctx) {
     char tag[96];
     if (!m) snprintf(tag, sizeof tag, "own"), el->own++;
     else {
-        snprintf(tag, sizeof tag, "%s of host %#llx (host life %d)", m->ours ? "our copy" : "own, bound", (unsigned long long)m->host_id,
-                 m->host_life);
-        if (m->ours) el->copies++;
+        snprintf(tag, sizeof tag, "%s of player %d's %016llx (life %d)", enemy_tag(m), m->owner, (unsigned long long)m->key, en_left(m));
+        if (m->copy) el->copies++;
         else el->bound++;
     }
     rt_log("coop: enemylog  %s %#llx at %.1f %.1f %.1f, %.0f m, life %d, placed %016llx: %s", name, (unsigned long long)a, p[0],
@@ -5130,32 +4800,6 @@ static void kill_self_tick(double t) {
            ok ? "sent to the game's damage step" : "the hit hook is off");
     again = ok ? t + KILL_SELF_AGAIN_S : -1;
 }
-
-static void flux_follow_tick(double t);   // below (PROP-005)
-static void eshots_tick(Cpu *c, double t);
-// The other players' hits on enemies this game owns ("H", queued by the network threads in g_hits; TASK-047: on every game, a
-// guest too, for the enemies its player reached first).
-static void hits_apply(void) {
-    plat_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nhits; i++) {
-        // the id is an address the host sent: use it only if it is still a live enemy in the actor list
-        Hit h = g_hits[i];
-        uint64_t a = each_actor(is_actor, &h.id);
-        char nm[48];
-        uint64_t la = a && actor_name(a, nm) && !strncmp(nm, "Enemy_", 6) ? life_addr(a) : 0;
-        int32_t v;
-        if (!la || !rd(la, &v, 4)) {
-            rt_log("coop: another player's hit on %#llx for %d: not a live enemy here", (unsigned long long)h.id, h.damage);
-            continue;
-        }
-        int32_t nv = v > h.damage ? v - h.damage : 0;
-        wr(la, &nv, 4);
-        rt_log("coop: another player's hit on %s %#llx for %d: life %d -> %d", nm, (unsigned long long)a, h.damage, v, nv);
-    }
-    g_nhits = 0;
-    plat_mutex_unlock(&g_lock);
-}
-static void mirrors_tick(Cpu *c, double t);   // below (TASK-047)
 
 // ---- TASK-057: shared dropped items (item-sharing.md section 3; TASK-056's calls, coop-tests 193). Josh's decision (DECISIONS
 // 2026-11-25 20:10): an item one player drops is in every world, and whoever picks it up takes it from the dropper, never twice.
@@ -5895,7 +5539,10 @@ static void break_noted(uint64_t actor, uint64_t life, int reason) {
     if (!ph || !rd(actor + 0x228, &comps, 8) || !comps) return;
     if (rd(comps + 0x158, &bsa, 8) && bsa) return;          // an AI (enemy, NPC, animal): their deaths are TASK-030's
     if (rd(comps + ITEM_COMP_AT, &ic, 8) && ic) return;      // a pick-up-able item
-    if (mirror_of(actor) || is_copy(actor)) return;
+    plat_mutex_lock(&g_lock);
+    int shown = enemy_rec(actor) != NULL;
+    plat_mutex_unlock(&g_lock);
+    if (shown || is_copy(actor)) return;
     if (solo_actor_why(actor, "(break)")) return;   // TASK-169: broken in an active single-player area: this game's own
     plat_mutex_lock(&g_lock);
     {   // TASK-174: a thing another game owns now (Physics v2 follower or v1 g_own) breaks only by its owner's word
@@ -7643,7 +7290,8 @@ static void coop_tick_body(Cpu *c) {
     test_event_tick(c, t);
     enemy_test_tick(t);   // TASK-022 switches
     kill_self_tick(t);   // TASK-034 switch
-    ST_PART(STP_WALK, enemy_walk_tick(c, t));   // TASK-030: the enemy list, lone deletes (guest), kills shared both ways
+    int walked = 0;
+    ST_PART(STP_WALK, walked = enemy_walk_tick(c, t));   // the enemy list, and the kills shared both ways
     enemy_owner_log_tick(t);   // TASK-047 step 1 (research switch)
     body_log_tick(t);   // TASK-024 switch
     coop_duel_tick(g_role == 1 ? 0 : g_my_id);
@@ -7663,7 +7311,8 @@ static void coop_tick_body(Cpu *c) {
     if (old_moves) objects_send_tick(t), objects_follow_tick(c, t);
     if (objects_on && !dev2_on()) devices_send_tick(t), devices_follow_tick(c);   // the old V lines (without v2 / TOTK_COOP_DEVICES2=0)
     if (objects_on) eshots_tick(c, t);   // the others' enemies' shots
-    if (objects_on) flux_follow_tick(t);   // TASK-045: ordinary enemies' things (Flux Constructs are bosses: fought locally, PROP-008)
+    enemies_tick(c, t, walked);   // coop_enemies.inc
+    if (objects_on) parts_follow(t);
     plat_mutex_lock(&g_session_gate);   // (coop_hold.inc)
     ST_PART(STP_P2, p2_tick(c));   // PROP-008 / TASK-076: physics sync v2, default on (TOTK_COOP_P2=0: the old movement sync)
     glue_tick(c);   // PROP-011: glue made by a player, the same bond in every game
@@ -7768,12 +7417,10 @@ static void coop_tick_body(Cpu *c) {
             int ok = actor_delete(c, g_paths_enemy);
             rt_log("coop: test delete of %s %#llx: %s", g_test_spawn.name, (unsigned long long)g_paths_enemy, ok ? "asked" : "refused");
         }
-        hits_apply();   // the other players' hits on this game's enemies (TASK-047: every game)
         world_ref_tick(t, blood_rise);   // TASK-117: the host is the world reference
-        mirrors_tick(c, t);   // TASK-047: the enemies a guest owns, shown here
         return;
     }
-    // guest: the reference's clock and weather (unless this game is the reference, TASK-117), and the enemies it sees
+    // guest: the reference's clock and weather (unless this game is the reference, TASK-117)
     int ref = world_ref();
     if (ref) world_ref_tick(t, blood_rise);
     else coop_weather_tick(t);
@@ -7817,323 +7464,9 @@ static void coop_tick_body(Cpu *c) {
         }
     }
     plat_mutex_unlock(&g_lock);
-    hits_apply();   // TASK-047: the others' hits on the enemies this guest owns
-    mirrors_tick(c, t);   // TASK-047: the others' enemies shown here (every game, not only a guest)
 }
 
-// TASK-047: the other games' enemies shown in this one (until TASK-047 only a guest ran this, for the host's enemies): bind or
-// spawn each mirror's copy, follow its owner's pose and life. Every game runs it: a game mirrors the enemies another game owns.
-// PROP-008 (Saito, 2026-11-28, after the Flux tests fx1-fx8): bosses are fought locally, in every game, as in single player; only
-// their life is shared (mirror_life: damage here goes to the owner as "H", the owner's life comes back), so a boss dies everywhere
-// together (confirmed bl1). A boss copy is not placed at its owner's pose, its AI is not synced, its owner decides no hits on others
-// and a Flux Construct boss sends no block lines. Default on; TOTK_COOP_BOSS_LOCAL=0 turns it off. The bosses are the actors whose
-// pack has the boss life gauge (Blackboard Life_Boss) or the boss battle presentation (BattlePresentationParam/Boss*): game data,
-// made by work/physics-v2/tools (bosslist.txt, 82 actors in 1.4.3).
-static const char *const kBossActors[] = {
-    "Enemy_Army_Manager_005",
-    "Enemy_Army_Manager_005_Uncleared",
-    "Enemy_Army_Manager_100",
-    "Enemy_Army_Manager_101",
-    "Enemy_Army_Manager_102",
-    "Enemy_Army_Manager_105",
-    "Enemy_Army_Manager_107",
-    "Enemy_Army_Manager_108",
-    "Enemy_Army_Manager_110",
-    "Enemy_Army_Manager_111",
-    "Enemy_Army_Manager_112",
-    "Enemy_Army_Manager_113",
-    "Enemy_Army_Manager_115",
-    "Enemy_Army_Manager_116",
-    "Enemy_Army_Manager_117",
-    "Enemy_Army_Manager_118",
-    "Enemy_Army_Manager_119",
-    "Enemy_Army_Manager_120",
-    "Enemy_Army_Manager_121",
-    "Enemy_Army_Manager_122",
-    "Enemy_Army_Manager_123",
-    "Enemy_Assassin_Senior",
-    "Enemy_Dragon_Darkness",
-    "Enemy_Dragon_Darkness_SecretStone",
-    "Enemy_Dragon_Darkness_WeakPoint",
-    "Enemy_Drake",
-    "Enemy_Drake_Electric",
-    "Enemy_Drake_Fire",
-    "Enemy_Drake_Ice",
-    "Enemy_Drake_Mix",
-    "Enemy_DungeonBoss_Gerudo",
-    "Enemy_DungeonBoss_Gerudo_Uncleared",
-    "Enemy_DungeonBoss_Gerudo_Underground",
-    "Enemy_DungeonBoss_Goron",
-    "Enemy_DungeonBoss_Goron_Uncleared",
-    "Enemy_DungeonBoss_Goron_Underground",
-    "Enemy_DungeonBoss_Rito",
-    "Enemy_DungeonBoss_Rito_Uncleared",
-    "Enemy_DungeonBoss_Rito_Underground",
-    "Enemy_DungeonBoss_Zonau",
-    "Enemy_DungeonBoss_Zonau_Uncleared",
-    "Enemy_DungeonBoss_Zora",
-    "Enemy_DungeonBoss_Zora_Uncleared",
-    "Enemy_DungeonBoss_Zora_Underground",
-    "Enemy_Ganondorf",
-    "Enemy_Ganondorf_Miasma",
-    "Enemy_Giant_Bone",
-    "Enemy_Giant_Bone_AllDay",
-    "Enemy_Giant_Bone_Eye",
-    "Enemy_Giant_Bone_Eye_AllDay",
-    "Enemy_Giant_Junior",
-    "Enemy_Giant_Junior_KeyCrystal",
-    "Enemy_Giant_Middle",
-    "Enemy_Giant_Senior",
-    "Enemy_Golem_Fire",
-    "Enemy_Golem_Fire_KeyCrystal",
-    "Enemy_Golem_Fort_A",
-    "Enemy_Golem_Fort_A_Wander",
-    "Enemy_Golem_Ice",
-    "Enemy_Golem_Ice_KeyCrystal",
-    "Enemy_Golem_Junior",
-    "Enemy_Golem_Junior_KeyCrystal",
-    "Enemy_Golem_Middle",
-    "Enemy_Golem_Senior",
-    "Enemy_Kohga_Golem",
-    "Enemy_Kohga_GolemRider",
-    "Enemy_LikeLike_Tar",
-    "Enemy_MiddleBoss_Goron",
-    "Enemy_Mogurudo_Junior",
-    "Enemy_Mogurudo_Middle",
-    "Enemy_Mogurudo_Senior",
-    "Enemy_PhantomGanon",
-    "Enemy_Sandworm",
-    "Enemy_Zonau_BlockMaster_Junior",
-    "Enemy_Zonau_BlockMaster_Junior_Beginning",
-    "Enemy_Zonau_BlockMaster_Middle",
-    "Enemy_Zonau_BlockMaster_Senior",
-    "Ganondorf_Miasma_Parturition",
-    "MiasmaSwarm",
-    "MiasmaSwarm_DekuTree",
-    "MiasmaSwarm_LastDungeon",
-    "Npc_Goron_Yunbo_Sage_Puppet"
-};
-static int boss_local(const char *name) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = cfg_get("TOTK_COOP_BOSS_LOCAL");
-        on = !(e && !strcmp(e, "0"));
-        rt_log("coop: bosses %s", on ? "fought locally in each game, life shared (TOTK_COOP_BOSS_LOCAL=0 turns it off)" : "synced like other enemies");
-    }
-    if (!on || !name) return 0;
-    for (size_t i = 0; i < sizeof kBossActors / sizeof kBossActors[0]; i++)
-        if (!strcmp(name, kBossActors[i])) return 1;
-    return 0;
-}
-// fix/coop-boss-parts, second rule: an unplaced enemy named after a listed boss ("<boss>_...", e.g. Enemy_DungeonBoss_Zora_Bullet_Shark:
-// the game's own naming of a boss's parts). The creator rule (coop_spawn.inc boss_kid_note) is the primary one; the log says which
-// matched, so this can go once the creator rule is seen catching every part.
-static int boss_part_name(const char *name) {
-    if (!boss_local(name) && name) {
-        for (size_t i = 0; i < sizeof kBossActors / sizeof kBossActors[0]; i++) {
-            size_t n = strlen(kBossActors[i]);
-            if (!strncmp(name, kBossActors[i], n) && name[n] == '_') return boss_local(kBossActors[i]);
-        }
-    }
-    return 0;
-}
-static void mirrors_tick(Cpu *c, double t) {
-    plat_mutex_lock(&g_lock);
-    float me[3];
-    uint64_t pl = player_actor();
-    int have_me = pl && rd(pl + POS_AT, me, 12);
-    // A reload (this game's death warp, a save loaded) unloads the world and loads it again at new addresses; Link's actor
-    // goes and comes back. Let every copy go at once, before the old actors' memory is written again (TASK-030).
-    if (__atomic_exchange_n(&g_reload_flag, 0, __ATOMIC_ACQ_REL)) {
-        mirrors_unbind_all("this game's death reload"), g_reload_t = t;
-        g_nreload_old = 0;
-        for (int i = 0; i < g_nwalk && g_nreload_old < (int)(sizeof g_reload_old / sizeof g_reload_old[0]); i++)
-            g_reload_old[g_nreload_old++] = g_walk[i].a;
-    }
-    static uint64_t link_was;
-    if (pl != link_was) {
-        if (link_was) mirrors_unbind_all(pl ? "Link's actor changed (a reload)" : "no Link (a reload)");
-        link_was = pl;
-    }
-    for (int i = 0; i < g_nmirror && pl; i++) {
-        Mirror *m = &g_mirror[i];
-        // TASK-047: this game owns that enemy now (its player came nearest and stayed): not a mirror here any more, its own AI
-        // runs and this game sends it (the hand-over: its last life and pose were written while it was a mirror)
-        if (m->phash && enemy_owner_ph(m->phash, m->pos, t) == my_id()) {
-            if (m->local) {
-                rt_log("coop: %s (player %d's, placement %016llx) is ours now: its own AI from here", m->name, m->from,
-                       (unsigned long long)m->phash);
-                mirror_unbind(m);
-            }
-            m->seen = 0;
-            continue;
-        }
-        // how far the guest's own Link is from where the host has it
-        float d = have_me ? sqrtf((me[0] - m->pos[0]) * (me[0] - m->pos[0]) + (me[1] - m->pos[1]) * (me[1] - m->pos[1]) +
-                                  (me[2] - m->pos[2]) * (me[2] - m->pos[2]))
-                          : 0;
-        if (m->local) {
-            // gone: not in an enemy walk made after it was bound (not a name read: freed memory still reads the name)
-            const WalkEnemy *w = g_walk_at > m->bound_at ? walk_find(g_walk, g_nwalk, m->local) : NULL;
-            if (g_walk_at > m->bound_at && (!w || strcmp(w->name, m->name))) {
-                rt_log("coop: %s (host %#llx): its copy %#llx is gone here", m->name, (unsigned long long)m->host_id,
-                       (unsigned long long)m->local);
-                mirror_unbind(m);
-                continue;
-            }
-            if (m->ours && have_me && d > MIRROR_FAR_M) {
-                // one we spawned for an enemy the guest has walked away from: the guest's world would not have it loaded
-                rt_log("coop: %s (host %#llx) is %.0f m from this Link: our copy %#llx %s", m->name, (unsigned long long)m->host_id,
-                       d, (unsigned long long)m->local, actor_delete(c, m->local) ? "deleted" : "not deleted");
-                mirror_unbind(m);
-                continue;
-            }
-            if (t - m->seen > 3) continue;   // the host no longer sends it (dead or out of its range): leave it be
-            float here[3], hr[9];
-            if (t >= g_next_report && rd(m->local + POS_AT, here, 12) && rd(m->local + ROT_AT, hr, 36)) {
-                // heading = the forward axis (third column) on the ground plane, as the test spawn uses it
-                double turn = fabs(atan2(hr[2], hr[8]) - atan2(m->rot[2], m->rot[8])) * 180 / M_PI;
-                if (turn > 180) turn = 360 - turn;
-                rt_log("coop: %s mirror %.2f m and %.0f deg from the host's latest (before this frame's write), %.2f s since an update, "
-                       "moved in %d of %d frames", m->name,
-                       sqrtf((here[0] - m->pos[0]) * (here[0] - m->pos[0]) + (here[1] - m->pos[1]) * (here[1] - m->pos[1]) +
-                             (here[2] - m->pos[2]) * (here[2] - m->pos[2])), turn, t - m->seen, m->moving, m->frames);
-                m->frames = m->moving = 0;
-            }
-            if (m->body.actor != m->local && t - m->body_tried > 2 && !no_enemy_body()) {
-                if (!body_find(m->local, &m->body, m->name)) m->body_tried = t;
-            }
-            if (boss_local(m->name)) {   // fought locally: only the shared life
-                mirror_life(m, t);
-                continue;
-            }
-            float at[3], turn[9];
-            mirror_at(m, t, at, turn);
-            if (m->placed && sy_player(m->from) && rd(m->local + POS_AT, here, 12)) {
-                sy_error(m->from, dist3(here, m->last));
-                if (dist3(at, m->last) > SY_SNAP_M) g_sy[m->from].snaps++;
-            }
-            m->placed = 1;
-            m->frames++;
-            if (fabsf(at[0] - m->last[0]) + fabsf(at[1] - m->last[1]) + fabsf(at[2] - m->last[2]) > 1e-3f) m->moving++;
-            memcpy(m->last, at, 12);
-            // Enemy copies stay on body_place (TASK-053, coop-tests 190 g53cmp vs b53cmp): an enemy copy's own AI and character
-            // controller drive its body every step, so it is never asleep and the slot write holds it (0.0-1.0 m from the host's
-            // pose); placed through the engine's set-transform instead, its AI's velocity carried it 10-16 m off between frames.
-            if (m->body.actor == m->local && !body_place(&m->body, at, turn)) {   // find again
-                m->body.actor = 0;
-                // a multi-body kind's capsule goes back to where its own parts are at the next physics step when they are
-                // elsewhere (coop-tests 177 c2): look again after the usual wait, not every frame (each look reads the body array)
-                if (multi_body(m->name)) m->body_tried = t;
-            }
-            place(m->local, at);
-            wr(m->local + ROT_AT, turn, 36);
-            if (rot_tipped(turn)) {   // on a ceiling or a wall: drawn there after the physics step too, whatever its controller did
-                pin_set(m->local, at, turn);
-                if (!m->pin_at) m->pin_at = t, m->pin_hits = pin_hits(m->local);
-                else if (!m->pin_said && t - m->pin_at > 2)
-                    m->pin_said = 1, rt_log("coop: %s's copy %#llx clings: its pose held %u times in %.1f s by the pose hook%s", m->name,
-                                            (unsigned long long)m->local, pin_hits(m->local) - m->pin_hits, t - m->pin_at,
-                                            pin_hits(m->local) == m->pin_hits ? " (this kind does not pass it: only its body is held)" : "");
-            } else m->pin_at = 0;
-            mirror_life(m, t);
-            continue;
-        }
-        if (!have_me || d > MIRROR_NEAR_M) {
-            m->near_since = 0;
-            if (!m->far_said && t - m->seen < 1 && have_me)
-                rt_log("coop: %s (host %#llx) is %.0f m from this Link: no copy until it is within %d m", m->name,
-                       (unsigned long long)m->host_id, d, MIRROR_NEAR_M), m->far_said = 1;
-            continue;
-        }
-        if (!m->near_since) m->near_since = t;
-        m->far_said = 0;
-        if (m->host_life == 0) continue;   // dying at the host: nothing to bind or spawn (its copy would only die again)
-        if (!m->spawned_at && t - m->seen < 1) {
-            // TASK-047: a placed enemy is this world's own twin with the same placement hash (identity by placement, not by name
-            // and place); taken at once when it is in this game's walk
-            if (m->phash) {
-                const WalkEnemy *tw = NULL;
-                for (int j = 0; j < g_nwalk && !tw; j++)
-                    if (g_walk[j].phash == m->phash && !mirror_of(g_walk[j].a)) tw = &g_walk[j];
-                if (tw) {
-                    mirror_bind(m, tw->a, 0, t);
-                    rt_log("coop: %s (player %d's) is %#llx here: its twin (placement %016llx)", m->name, m->from, (unsigned long long)tw->a,
-                           (unsigned long long)m->phash);
-                    continue;
-                }
-            }
-            if (m->phash) {   // TASK-047 (185 r161: the host arrived by teleport, its own twins weren't streamed in yet, copies were
-                // spawned, then its twins loaded too): a placed enemy exists in every world at its placement, so its twin is waited
-                // for (bound above once this game's walk lists it), never replaced by a spawned copy (one beaten here stays beaten)
-                if (!m->far_said) rt_log("coop: %s (player %d's, placement %016llx): waiting for its twin here to load (no copy for a placed enemy)",
-                                         m->name, m->from, (unsigned long long)m->phash), m->far_said = 1;
-                continue;
-            }
-            // the guest's world usually has the same enemy already (same map, same placement): use the nearest of that
-            // name within bind_radius() not bound yet; spawn one only if none
-            if (m->ekey) {   // TASK-164 (d): made by a placed maker: its twin here by the maker's key
-                uint64_t tw = 0;
-                for (int j = 0; j < g_nekey && !tw; j++)
-                    if (g_ekey[j].key == m->ekey && !mirror_of(g_ekey[j].a)) tw = g_ekey[j].a;
-                if (tw && m->from < my_id()) {   // the higher id takes its own over (as below)
-                    mirror_bind(m, tw, 0, t);
-                    rt_log("coop: %s (player %d's) is %#llx here: its twin by its maker's key %016llx", m->name, m->from, (unsigned long long)tw,
-                           (unsigned long long)m->ekey);
-                    continue;
-                }
-                if (tw) continue;   // ours has the same key: that player's game takes ours over as its copy; no copy of theirs here
-            }
-            Bind nb = {.name = m->name, .radius = bind_radius(m->name), .ekey = m->ekey};
-            memcpy(nb.pos, m->pos, 12);
-            for (int j = 0; j < g_nmirror; j++)
-                if (g_mirror[j].local) nb.avoid[nb.navoid++] = g_mirror[j].local;
-            // TASK-164: own unplaced enemies are this game's and sent too, so only one side may take its own over as the other's
-            // copy: the game with the higher player id (else both would turn theirs into copies of each other and nobody sends)
-            if (m->from < my_id()) each_actor(bind_match, &nb);
-            uint64_t own = nb.best;
-            if (own) {
-                mirror_bind(m, own, 0, t);
-                rt_log("coop: %s (host %#llx) is %#llx here, already in this world (%.1f m off)", m->name,
-                       (unsigned long long)m->host_id, (unsigned long long)own, sqrtf(nb.best_d2));
-            } else if (t - m->near_since < 2 || (g_reload_t >= 0 && t - g_reload_t < RELOAD_SPAWN_WAIT_S)) {
-                // just came near, or just reloaded: the guest's world may still be loading its own copy, so wait before
-                // spawning one
-            } else {
-                // TASK-022: why no own one matched: the nearest unbound one of that name within 300 m, and how far (flat)
-                Bind wb = nb;
-                wb.radius = 300, wb.best = 0, wb.best_d2 = 0;
-                each_actor(bind_match, &wb);
-                if (wb.best)
-                    rt_log("coop: %s (host %#llx): no own one within %.0f m; the nearest own one is %#llx, %.1f m off (life %d)",
-                           m->name, (unsigned long long)m->host_id, nb.radius, (unsigned long long)wb.best, sqrtf(wb.best_d2),
-                           life_get(wb.best));
-                else
-                    rt_log("coop: %s (host %#llx): no own one within 300 m (host life %d)", m->name, (unsigned long long)m->host_id,
-                           m->host_life);
-                if (spawn(c, m->name, m->pos) != 0) m->spawned_at = t;
-            }
-        } else if (m->spawned_at) {
-            Bind b = {.name = m->name};
-            memcpy(b.pos, m->pos, 12);
-            for (int j = 0; j < g_nmirror; j++)
-                if (g_mirror[j].local) b.avoid[b.navoid++] = g_mirror[j].local;
-            uint64_t a = each_actor(bind_match, &b);
-            if (a) {
-                double asked = m->spawned_at;
-                mirror_bind(m, a, 1, t);
-                rt_log("coop: %s (host %#llx) is %#llx here, %.1f s after the spawn", m->name,
-                       (unsigned long long)m->host_id, (unsigned long long)a, t - asked);
-            } else if (t - m->spawned_at > 5) m->spawned_at = 0;   // ask again
-        }
-    }
-    if (t >= g_next_report) g_next_report = t + 5;
-    plat_mutex_unlock(&g_lock);
-}
-
-// ---- network: text lines over TCP. Host -> guest: "C secs block block_time flags bloodmoons" each second, "E id name x y z r0..r8 life ms" for
-// each enemy near the host's Link every COOP_SEND_MS (r = rotation; life -1 if not found; ms the host's clock). Guest -> host: "H id damage"
-// when the guest's copy of a host enemy took damage (mirror_life).
+// ---- network: text lines over TCP (docs/coop-sync.md lists them).
 
 static int send_all(coop_sock fd, const char *s) {
     size_t n = strlen(s);
@@ -8145,645 +7478,7 @@ static int send_all(coop_sock fd, const char *s) {
     return 1;
 }
 
-// The host's enemies near its Link: looked for four times a second (the whole actor list), sent with each player update.
-enum { ENEMY_SCAN_MS = 250 };
-static uint64_t g_near[MAX_MIRROR];
-static int g_nnear;
-static int scan_enemy(uint64_t a, const char *name, void *ctx) {
-    const float *me = ctx;
-    float p[3];
-    if (strncmp(name, "Enemy_", 6) || roaming_dragon(name) || !rd(a + POS_AT, p, 12)) return 0;   // TASK-180: not the dragons
-    float dx = p[0] - me[0], dy = p[1] - me[1], dz = p[2] - me[2];
-    if (dx * dx + dy * dy + dz * dz >= ENEMY_RANGE_M * ENEMY_RANGE_M) return 0;
-    coop_target_enemy(a, name, p);
-    if (g_nnear < MAX_MIRROR) g_near[g_nnear++] = a;
-    return 0;
-}
-static void enemy_scan(double t) {
-    uint64_t pl = player_actor();
-    float me[3];
-    g_nnear = 0;
-    if (!pl || !rd(pl + POS_AT, me, 12)) return;
-    coop_target_begin(me, t);
-    each_actor(scan_enemy, me);
-    coop_target_end();
-}
-// ---- enemy AI synced to the copies (TASK-046; PROP-005 "behaviour is state too"). An enemy's AI ("BSA", found by a static
-// read of the code, confirmed live on a Flux Construct: coop-tests 184) has three layers: a brain picks a BrainVerb
-// (u32 bsa+0x58; bsa = [[actor+0x228]+0x158]), a scheduler runs an action sequence for it, and five action slots each run an
-// ActionVerb (Link's verb list; u32 [bsa+0x1f0+slot*8]+0x4c, 0x11c = none). The host sends its enemy's brain verb and slot
-// verbs with each E line; a copy in slots mode (coop_ai_step) has its own brain held at 0 (the scheduler then picks
-// nothing: main+0xad9844(bsa, 0, force 1)) and is asked for each host slot verb when it changes, through the game's own
-// request (main+0x50ad74(bsa, ActionVerbArgs*, force 1), as the AI nodes ExecuteBSASetActionVerb* do; args as the native
-// example main+0x185d22c). Copying the AI's memory is not possible (process-local pointers, timers); requests are. Brain mode (the default) sends less far: the copy takes the owner's brain verb and form, and its own scheduler
-// picks the same kind of action.
-#define BSA_BRAIN_SET 0x7000ad9844ull
-#define BSA_VERB_SET 0x700050ad74ull
-#define FORM_SET 0x700088d524ull     // (bsa+0x1a88, const char **key, 1): the game's form change
-#define FORM_APPLY 0x700088d794ull   // (bsa): the form's brain/action verb attributes
-#define VERB_TRANSFORM 117   // ActionVerb Transform (Flux Constructs)
-#define VERB_NONE 0x11c
-#define BRAIN_VERBS 1024     // above every brain verb: a number past it is no verb
-static uint64_t ai_bsa(uint64_t a) {
-    uint64_t comps = 0, bsa = 0;
-    return rd(a + 0x228, &comps, 8) && comps && rd(comps + 0x158, &bsa, 8) ? bsa : 0;
-}
-// The form key an AI is in ([bsa+0x2628], a string), "" when it can't be read. A Horriblin's are Creeping, Hanging and
-// HangingUpsideDown, with the game's own default (cReservedDefaultFormChangeKey) for on its feet: the FormChangeActionSeqContainers
-// of its BSA/SchedulerParam. So the form is also whether it clings, and its copy gets the ceiling's actions with it.
-static void ai_form_key(uint64_t bsa, char out[48]) {
-    uint64_t kp = 0;
-    char tmp[48];
-    out[0] = 0;
-    if (!rd(bsa + 0x2628, &kp, 8) || !kp || !rd(kp, tmp, sizeof tmp)) return;
-    tmp[47] = 0;
-    if (rule_ai_key(tmp)) memcpy(out, tmp, 48);
-}
-static int ai_state(uint64_t a, int *brain, int verb[5]) {
-    uint64_t bsa = ai_bsa(a);
-    uint32_t v;
-    if (!bsa || !rd(bsa + 0x58, &v, 4)) return 0;
-    *brain = (int)v;
-    for (int i = 0; i < 5; i++) {
-        uint64_t slot = 0;
-        verb[i] = rd(bsa + 0x1f0 + (uint64_t)i * 8, &slot, 8) && slot && rd(slot + 0x4c, &v, 4) ? (int)v : -1;
-    }
-    return 1;
-}
-static int ai_sync_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = cfg_get("TOTK_COOP_AI_SYNC");
-        on = !(e && *e == '0');
-        rt_log("coop: AI sync %s", on ? "on: another player's enemies here do what their owner's do (TOTK_COOP_AI_SYNC=0 turns it off)"
-                                      : "off (TOTK_COOP_AI_SYNC=0): each game's enemies choose for themselves");
-    }
-    return on;
-}
-
-// An int of an actor's AI blackboard by name: bb = [[[actor+0x228]+0]+0x10], ints: count u32 [bb+0x98], names char*[] at
-// [bb+0xa0], values i32[] at [bb+0xb0] (TASK-046, coop-tests 184; TASK-014's bool layout one section on). Address of the
-// value (0 when not there), and the value into *v.
-static uint64_t ai_bb_int(uint64_t a, const char *name, int *v) {
-    uint64_t comps = 0, ai = 0, bb = 0, names = 0, vals = 0;
-    uint32_t n = 0;
-    if (!rd(a + 0x228, &comps, 8) || !comps || !rd(comps, &ai, 8) || !ai || !rd(ai + 0x10, &bb, 8) || !bb || !rd(bb + 0x98, &n, 4) ||
-        n > 256 || !rd(bb + 0xa0, &names, 8) || !names || !rd(bb + 0xb0, &vals, 8) || !vals)
-        return 0;
-    for (uint32_t i = 0; i < n; i++) {
-        uint64_t sp = 0;
-        char nm[40] = "";
-        if (!rd(names + 8 * i, &sp, 8) || !sp || !rd(sp, nm, sizeof nm - 1)) continue;
-        nm[39] = 0;
-        if (strcmp(nm, name)) continue;
-        uint64_t at = vals + 4 * i;
-        int32_t x;
-        if (!rd(at, &x, 4)) return 0;
-        if (v) *v = x;
-        return at;
-    }
-    return 0;
-}
-
-// Host: "Y <enemy> <slot> <0x60 bytes of the slot's last request as hex> <variation string or ->" for every slot whose verb
-// changed (or once a second): a bare verb isn't enough, a Flux Construct's commands carry a variation string and target
-// positions (ai46a: asking a Construct copy for verb 117 with default args crashed the guest in game code).
-static int slots_mode(void);   // below
-static size_t ai_request_lines(uint64_t a, char *out, size_t cap) {
-    static struct { uint64_t a; int verb[5]; double at[5]; } seen[64];
-    static int next;
-    uint64_t bsa = ai_bsa(a);
-    if (!bsa) return 0;
-    int k = 0;
-    while (k < 64 && seen[k].a != a) k++;
-    if (k == 64) k = next, next = (next + 1) % 64, memset(&seen[k], 0, sizeof seen[k]), seen[k].a = a, seen[k].verb[0] = seen[k].verb[1] = seen[k].verb[2] = seen[k].verb[3] = seen[k].verb[4] = -2;
-    double t = now_s();
-    size_t len = 0;
-    for (int i = 0; i < 5 && len + 300 < cap && slots_mode(); i++) {   // of use to slots mode only, and not passed on by the relay
-        uint64_t slot = 0;
-        uint8_t req[0x60];
-        uint32_t v;
-        if (!rd(bsa + 0x1f0 + (uint64_t)i * 8, &slot, 8) || !slot || !rd(slot + 0x4c, &v, 4) || !rd(slot, req, sizeof req)) continue;
-        if ((int)v == seen[k].verb[i] && t - seen[k].at[i] < 1.0) continue;
-        seen[k].verb[i] = (int)v, seen[k].at[i] = t;
-        char hex[0x60 * 2 + 1], str[64] = "-";
-        for (int j = 0; j < 0x60; j++) snprintf(hex + j * 2, 3, "%02x", req[j]);
-        uint64_t sp = 0;
-        uint8_t has = 0;
-        if (rd(slot + 0x40, &has, 1) && has && rd(slot + 0x38, &sp, 8) && sp) {
-            char tmp[64] = "";
-            if (rd(sp, tmp, sizeof tmp - 1)) {
-                tmp[63] = 0;
-                int ok = tmp[0] != 0;
-                for (int q = 0; tmp[q]; q++) ok &= tmp[q] > 32 && tmp[q] < 127;
-                if (ok) snprintf(str, sizeof str, "%s", tmp);
-            }
-        }
-        len += (size_t)snprintf(out + len, cap - len, "Y %llx %d %s %s\n", (unsigned long long)a, i, hex, str);
-    }
-    {   // the form key and the transform ints (TASK-046: a Construct copy's Transform needs them; its other commands the key)
-        static const char *const tr_names[3] = {"PrevTransformType", "NextTransformType", "RequestTransformType"};
-        int tr[3] = {-9, -9, -9};
-        for (int q = 0; q < 3; q++) ai_bb_int(a, tr_names[q], &tr[q]);
-        char key[48];
-        ai_form_key(bsa, key);
-        if (!key[0]) snprintf(key, sizeof key, "-");
-        static struct { uint64_t a; int tr[3]; char key[48]; double at; } zs[64];
-        static int zn;
-        int z = 0;
-        while (z < 64 && zs[z].a != a) z++;
-        if (z == 64) z = zn, zn = (zn + 1) % 64, memset(&zs[z], 0, sizeof zs[z]), zs[z].a = a;
-        if (memcmp(zs[z].tr, tr, sizeof tr) || strcmp(zs[z].key, key) || t - zs[z].at >= 1.0) {
-            memcpy(zs[z].tr, tr, sizeof tr), snprintf(zs[z].key, sizeof zs[z].key, "%s", key), zs[z].at = t;
-            if (len + 120 < cap)
-                len += (size_t)snprintf(out + len, cap - len, "Z %llx %s %d %d %d %d\n", (unsigned long long)a, key, tr[0], tr[1], tr[2], my_id());
-        }
-    }
-    return len;
-}
-static const char *ai_intern(const char *s) {   // a string the game may keep a pointer to: never freed
-    static char *pool[256];
-    static int n;
-    for (int i = 0; i < n; i++)
-        if (!strcmp(pool[i], s)) return pool[i];
-    if (n == 256) return NULL;
-    pool[n] = strdup(s);
-    return pool[n++];
-}
-// Guest (the network thread): a host slot request.
-static void ai_request_line(const char *line) {
-    unsigned long long id = 0;
-    int slot = -1;
-    char hex[0x60 * 2 + 2], str[64];
-    if (sscanf(line, "Y %llx %d %193s %63s", &id, &slot, hex, str) != 4 || slot < 0 || slot > 4 || strlen(hex) != 0x60 * 2) return;
-    uint8_t req[0x60];
-    for (int j = 0; j < 0x60; j++) {
-        unsigned b;
-        if (sscanf(hex + j * 2, "%2x", &b) != 1) return;
-        req[j] = (uint8_t)b;
-    }
-    const char *is = strcmp(str, "-") ? ai_intern(str) : NULL;
-    plat_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nmirror; i++)
-        if (g_mirror[i].host_id == id) {
-            memcpy(g_mirror[i].ai_req[slot], req, sizeof req), g_mirror[i].ai_str[slot] = is, g_mirror[i].ai_req_have[slot] = 1;
-            break;
-        }
-    plat_mutex_unlock(&g_lock);
-}
-
-// Guest (the network thread): the host's form key and transform ints.
-static void ai_form_line(const char *line) {
-    unsigned long long id = 0;
-    char key[48];
-    int tr[3], from = -1;
-    if (sscanf(line, "Z %llx %47s %d %d %d %d", &id, key, &tr[0], &tr[1], &tr[2], &from) != 6) return;   // from: two games' addresses can be the same
-    for (int q = 0; q < 3; q++) if (tr[q] < -9 || tr[q] > 63) return;   // no transform type
-    const char *k = strcmp(key, "-") && rule_ai_key(key) ? ai_intern(key) : NULL;
-    plat_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nmirror; i++)
-        if (g_mirror[i].host_id == id && g_mirror[i].from == from) {
-            g_mirror[i].ai_form = k, memcpy(g_mirror[i].ai_tr, tr, sizeof tr), g_mirror[i].ai_tr_have = 1;
-            break;
-        }
-    plat_mutex_unlock(&g_lock);
-}
-
-// The copy's own AI step (coop_hooks.c host_ai_step, main+0x43c7d4, x0 = its BSA): unless TOTK_COOP_AI_SYNC=0, a copy of
-// another game's enemy takes its owner's form key, transform ints and brain verb, and its own brain picks the actions for them.
-// With TOTK_COOP_AI_MODE=slots (a test switch: it crashed Flux Construct copies) its brain is held at none and it is asked for
-// each of the owner's slot requests. Here, inside its own AI step, as the game's own nodes ask (from the frame hook the
-// requests raced its AI tick: the copy's Transform crashed the guest, ai46a/ai46b, a freed node).
-// A boss is fought locally in every game (boss_local), so its copy's AI is left alone: a Flux Construct's Transform is what crashed.
-
-static void eshot_ai_step(Cpu *c, uint64_t actor);   // coop_shots.inc
-static size_t eshot_lines(char *out, size_t cap);
-static int slots_mode(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("TOTK_COOP_AI_MODE");
-        on = e && !strcmp(e, "slots");
-        if (on) rt_log("coop: AI sync: slots mode (TOTK_COOP_AI_MODE): copies are asked for each of the owner's actions");
-    }
-    return on;
-}
-void coop_ai_step(Cpu *c, uint64_t bsa) {
-    uint64_t actor = 0;
-    if (!g_role || !rd(bsa + 0x18, &actor, 8) || !actor) return;
-    eshot_ai_step(c, actor);
-    if (!ai_sync_on()) return;   // TASK-047: any game's copies (a mirror's local), not only a guest's
-    struct { int slot, verb; uint8_t raw[0x60]; const char *str; } todo[5];
-    int ntodo = 0, have_tr = 0, tr[3], held_said = 0, host_brain = 0, transforming = 0, ask_form = 0, ask_brain = 0;
-    const char *form = NULL;
-    char name[48] = "", key[48];
-    uint32_t brain = 0;
-    int brain_mode = !slots_mode();   // copies run their own brain on the owner's brain verb, no slot requests (the per-form action
-                                      // sequences then ask for the actions themselves)
-    ai_form_key(bsa, key);
-    if (!rd(bsa + 0x58, &brain, 4)) return;
-    double t = now_s();
-    plat_mutex_lock(&g_lock);
-    Mirror *m = NULL;
-    for (int i = 0; i < g_nmirror && !m; i++)
-        if (g_mirror[i].local == actor && g_mirror[i].ai_have) m = &g_mirror[i];
-    if (m && (boss_local(m->name) || t - m->seen > 3 || m->host_life == 0)) m = NULL;   // mirrors_tick lets it be too; a beaten one dies its own way
-    if (m) {
-        snprintf(name, sizeof name, "%s", m->name);
-        form = m->ai_form, have_tr = m->ai_tr_have, memcpy(tr, m->ai_tr, sizeof tr);
-        held_said = m->ai_held, m->ai_held = 1;
-        host_brain = m->ai_brain, transforming = m->ai_verb[0] == VERB_TRANSFORM;
-        ask_form = form && key[0] && rule_ai_ask(!strcmp(form, key), form != m->ai_form_set, &m->ai_form_off, t);
-        if (form) m->ai_form_set = form;
-        // In slots mode the copy's brain is only let run for a Transform (below)
-        if ((brain_mode || transforming) && host_brain >= 0 && host_brain < BRAIN_VERBS) {
-            ask_brain = rule_ai_ask(brain == (uint32_t)host_brain, host_brain != m->ai_brain_set, &m->ai_brain_off, t);
-            m->ai_brain_set = host_brain;
-        }
-        for (int i = 0; i < 5 && !brain_mode; i++) {
-            int v = m->ai_verb[i];
-            uint32_t rv = 0;
-            if (v <= 0 || v == VERB_NONE || v == m->ai_done[i] || !m->ai_req_have[i]) continue;
-            if (v == VERB_TRANSFORM) { m->ai_done[i] = v; continue; }   // never asked for directly: see below
-            memcpy(&rv, m->ai_req[i] + 0x4c, 4);
-            if ((int)rv != v) continue;
-            todo[ntodo].slot = i, todo[ntodo].verb = v, todo[ntodo].str = m->ai_str[i];
-            memcpy(todo[ntodo].raw, m->ai_req[i], 0x60), ntodo++;
-            m->ai_done[i] = v;
-        }
-    }
-    plat_mutex_unlock(&g_lock);
-    if (!m) return;
-    if (ask_form) {
-        // The form through the game's own setter (Fable static read, TASK-046 notes): 0x88d524(bsa+0x1a88, &key, 1) sets the key
-        // (+0x2628, compared by pointer with the default literal, then by content: our interned string is fine), the
-        // form-changed flag and each brain verb's per-form ActionSeq container; 0x88d794(bsa) applies the form's verb
-        // attributes; then [bsa+0x24] |= 0x4000, as the game's callers do (0x1860e08..). Poking +0x2628 alone (ai46a..e)
-        // left the old form's containers: every real Construct command crashed the copy.
-        static const char *keyslot;
-        keyslot = form;
-        rt_call(c, FORM_SET, 3, bsa + 0x1a88, (uint64_t)(uintptr_t)&keyslot, (uint64_t)1);
-        rt_call(c, FORM_APPLY, 1, bsa);
-        uint32_t f24 = 0;
-        if (rd(bsa + 0x24, &f24, 4)) f24 |= 0x4000, wr(bsa + 0x24, &f24, 4);
-        static unsigned said;
-        if (said++ < 60) rt_log("coop: AI sync: %s %#llx: form %s, was %s (the game's form change)", name, (unsigned long long)actor, form, key);
-    }
-    if (have_tr) {
-        static const char *const tr_names[3] = {"PrevTransformType", "NextTransformType", "RequestTransformType"};
-        for (int q = 0; q < 3; q++) {
-            int cur;
-            uint64_t at = ai_bb_int(actor, tr_names[q], &cur);
-            if (at && cur != tr[q] && tr[q] != -9) wr(at, &tr[q], 4);
-        }
-    }
-    if (brain_mode || transforming) {
-        // Transform (verb 117) asked for directly crashed the copy every time (ai46a/b/d: the AINB node update on a null
-        // child, x30 main+0x1ddc, also from inside its own AI step). So while the host's enemy transforms, the copy runs
-        // its own brain on the host's brain verb with the host's transform ints set above: its brain asks for Transform
-        // itself (ToArms/Hide run the container Zonau_BlockMaster_Transform). Held at none again once slot 0 moves on.
-        if (ask_brain) {
-            rt_call(c, BSA_BRAIN_SET, 3, bsa, (uint64_t)(uint32_t)host_brain, (uint64_t)1);
-            static int said;
-            if (said++ < 40) rt_log("coop: AI sync: %s %#llx: its own brain on the owner's (verb %d, was %u)",
-                                    name, (unsigned long long)actor, host_brain, brain);
-        }
-        return;
-    }
-    if (brain != 0) {
-        rt_call(c, BSA_BRAIN_SET, 3, bsa, (uint64_t)0, (uint64_t)1);
-        if (!held_said) rt_log("coop: AI sync: %s %#llx: its own brain (verb %u) held at none: it follows the host's actions", name,
-                               (unsigned long long)actor, brain);
-    }
-    for (int k = 0; k < ntodo; k++) {
-        static struct { uint8_t raw[0x60]; } args;
-        memcpy(args.raw, todo[k].raw, sizeof args.raw);
-        uint64_t sp = (uint64_t)(uintptr_t)todo[k].str, zero = 0;
-        uint8_t has = sp != 0;
-        uint32_t w = (uint32_t)todo[k].slot;
-        memcpy(args.raw + 0x38, &sp, 8), memcpy(args.raw + 0x40, &has, 1), memcpy(args.raw + 0x58, &zero, 8), memcpy(args.raw + 0x48, &w, 4);
-        rt_call(c, BSA_VERB_SET, 3, bsa, (uint64_t)(uintptr_t)&args, (uint64_t)1);
-        static int said;
-        if (said++ < 60) rt_log("coop: AI sync: %s %#llx slot %d: the host's verb %d asked for in its AI step (form %s)", name,
-                                (unsigned long long)actor, todo[k].slot, todo[k].verb, form ? form : "-");
-    }
-}
-
-// ---- TASK-045: an ordinary enemy's things (what it holds, throws or fires) follow the owner's ("F" lines, part_lines and
-// flux_follow_tick below). The Flux Construct block sync that lived here (PROP-005 step 3, TASK-045/046 beams, block attacks
-// and strikes) was removed 2026-12-01: every Flux Construct is a boss, fought locally in each game with only its life shared
-// (PROP-008), and the leftover sync pinned Saito's own Flux Construct I to Dani's and broke the fight. The names below keep
-// their old "flux" prefix.
-#define FLUX_DELAY_S MIRROR_DELAY_S   // a thing is shown as far behind as its enemy (its copy), between the owner's last two poses
-enum { FLUX_BLOCKS = 96 };
-typedef struct { uint64_t enemy, id; float pos[3], rot[9], prev_pos[3], prev_rot[9]; double seen, prev_seen; int have_prev; uint64_t local; Body body; double body_tried;
-                 char part[40]; } FluxBlock;   // part: the enemy's thing (TASK-045)
-static FluxBlock g_flux[FLUX_BLOCKS];   // the owners' things (g_lock)
-// The Construct's own parts in their own order: the game keeps {parent, child} links (16 bytes each) in a table reached as
-// [[core+0x168]+0x2c8]; the core's links, in table order, are its blocks (27 for a Flux Construct I, the same order in
-// every game; a slot keeps its index when the Construct makes that block again). Found live 2026-11-26 (fluxlinks.py):
-// stable over time, exactly the Construct's blocks. FLUX_LINKS_SPAN bytes of the table are read.
-#define FLUX_LINKS_SPAN 0x4000
-static int flux_children(uint64_t core, uint64_t *out, int max) {
-    uint64_t c1 = 0, P = 0;
-    if (!rd(core + 0x168, &c1, 8) || !c1 || !rd(c1 + 0x2c8, &P, 8) || !P) return 0;
-    static __thread uint64_t buf[FLUX_LINKS_SPAN / 8];
-    if (!rd(P, buf, sizeof buf)) return 0;
-    int n = 0;
-    for (int i = 0; i + 1 < FLUX_LINKS_SPAN / 8 && n < max; i++)
-        if (buf[i] == core && buf[i + 1] > 0x100000000ull && buf[i + 1] < 0x800000000000ull) out[n++] = buf[i + 1], i++;
-    return n;
-}
-
-
-// Host (the send thread): the F lines of the enemies it sends (their things).
-static size_t part_lines(char *out, size_t cap);   // below (TASK-045)
-static size_t flux_lines(char *out, size_t cap, double t) {   // TASK-045: ordinary enemies' things only; a Flux Construct sends
-    (void)t;                                                       // nothing (a boss, fought locally in each game, PROP-008)
-    size_t n = part_lines(out, cap);
-    plat_mutex_lock(&g_lock);
-    n += eshot_lines(out + n, cap - n);
-    plat_mutex_unlock(&g_lock);
-    return n;
-}
-// ---- TASK-045 (PROP-005 stage 3, rest): an ordinary enemy's own things, what it holds, throws or fires (a Bokoblin's rock,
-// a Construct's rocket), found by the game's own links: the enemy's {parent, child} entries in the link table
-// (flux_children), kept for the thing's lifetime by address + name (a thrown rock leaves the link list when it is let go:
-// soak44), so each enemy has its things in the order first seen. The owner sends each thing while it is let go (out of the
-// enemy's live links: in flight, lying, burning) as "F <enemy> <n> pose <name>", n = its number among the enemy's things of
-// that name; the other games pin the same-numbered thing of that name of their copy of the enemy to it (flux_follow_tick),
-// so the copy's own rock leaves its hand and flies where the owner's does. Never a loose copy: a game whose copy has no
-// such thing shows none (counted: "no thing of its own"). Things held in the hand follow the hand (both games' enemy
-// bodies already match), so they are not sent. Enemies (a Moblin's thrown Bokoblin) and placed things are not parts.
-// TOTK_COOP_PARTS=0 turns it off.
-#define PARTS_ENEMIES 32
-#define PARTS_PER 16
-static struct { uint64_t enemy; uint64_t a[PARTS_PER]; char nm[PARTS_PER][40]; int n; double seen; } g_ekids[PARTS_ENEMIES];
-static int parts_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = cfg_get("TOTK_COOP_PARTS");
-        on = !(e && *e == '0');
-    }
-    return on;
-}
-// An enemy's things, kept (sticky); returns the entry, or -1. live/nlive: its links now.
-static int parts_kept(uint64_t enemy, uint64_t *live, int *nlive) {
-    double t = now_s();
-    int k = -1, fr = -1;
-    for (int i = 0; i < PARTS_ENEMIES && k < 0; i++) {
-        if (g_ekids[i].enemy == enemy) k = i;
-        else if (fr < 0 && (!g_ekids[i].enemy || t - g_ekids[i].seen > 10)) fr = i;
-    }
-    *nlive = flux_children(enemy, live, PARTS_PER * 2);
-    if (k < 0) {
-        if (fr < 0 || *nlive <= 0) return -1;
-        k = fr, memset(&g_ekids[k], 0, sizeof g_ekids[k]), g_ekids[k].enemy = enemy;
-    }
-    g_ekids[k].seen = t;
-    for (int i = 0; i < g_ekids[k].n; i++) {   // a thing gone (freed, the address reused by another) leaves its number empty
-        char nm[48];
-        if (g_ekids[k].a[i] && !(actor_name(g_ekids[k].a[i], nm) && !strncmp(nm, g_ekids[k].nm[i], sizeof g_ekids[k].nm[i] - 1)))
-            g_ekids[k].a[i] = 0;
-    }
-    for (int j = 0; j < *nlive; j++) {
-        int dup = 0;
-        for (int q = 0; q < g_ekids[k].n && !dup; q++) dup = g_ekids[k].a[q] == live[j];
-        char nm[48];
-        if (dup || !actor_name(live[j], nm) || !strncmp(nm, "Enemy_", 6) || !strcmp(nm, "Player") || placement_hash(live[j])) continue;
-        if (g_ekids[k].n < PARTS_PER) {
-            g_ekids[k].a[g_ekids[k].n] = live[j], snprintf(g_ekids[k].nm[g_ekids[k].n], sizeof g_ekids[k].nm[0], "%s", nm);
-            g_ekids[k].n++;
-        }
-    }
-    return k;
-}
-// The n-th (0-based) kept thing named nm of an enemy, or 0.
-static uint64_t part_by_number(uint64_t enemy, const char *nm, int n) {
-    uint64_t live[PARTS_PER * 2];
-    int nl = 0, k = parts_kept(enemy, live, &nl);
-    if (k < 0) return 0;
-    for (int i = 0, c = 0; i < g_ekids[k].n; i++)
-        if (!strcmp(g_ekids[k].nm[i], nm) && c++ == n) return g_ekids[k].a[i];
-    return 0;
-}
-static size_t part_lines(char *out, size_t cap) {
-    if (!parts_on()) return 0;
-    size_t len = 0;
-    static unsigned long nsent;
-    for (int i = 0; i < g_nnear; i++) {
-        uint64_t e = g_near[i], live[PARTS_PER * 2];
-        char name[48];
-        int nl = 0;
-        if (!enemy_mine(e)) continue;   // TASK-047: only the things of enemies this game owns are sent
-        if (!actor_name(e, name) || strncmp(name, "Enemy_", 6) || !strncmp(name, "Enemy_Zonau_BlockMaster", 23)) continue;
-        int k = parts_kept(e, live, &nl);
-        if (k < 0) continue;
-        for (int j = 0; j < g_ekids[k].n && len + 240 < cap; j++) {
-            uint64_t a = g_ekids[k].a[j];
-            float p[3], r[9];
-            if (shot_kind(g_ekids[k].nm[j]) == SHOT_ARROW) continue;   // an arrow: coop_shots.inc
-            if (!a || in_set(live, nl, a) || !rd(a + POS_AT, p, 12) || !rd(a + ROT_AT, r, 36)) continue;   // still held: follows the hand
-            int num = 0;
-            for (int q = 0; q < j; q++) num += !strcmp(g_ekids[k].nm[q], g_ekids[k].nm[j]);
-            len += (size_t)snprintf(out + len, cap - len, "F %llx %d %.3f %.3f %.3f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %s\n",
-                                    (unsigned long long)e, num, p[0], p[1], p[2], r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
-                                    g_ekids[k].nm[j]);
-            if (nsent++ % 600 == 0) rt_log("coop: parts: %s %#llx: its %s #%d let go: sent to the others", name, (unsigned long long)e,
-                                          g_ekids[k].nm[j], num);
-        }
-    }
-    return len;
-}
-
-// Guest (the network thread): a host block's pose (or an ordinary enemy's thing: a name after the pose, TASK-045).
-static void flux_line(const char *line) {
-    unsigned long long e = 0, id = 0;
-    int idx = -1;
-    float p[3], r[9];
-    if (sscanf(line, "F %llx %d %f %f %f %f %f %f %f %f %f %f %f %f", &e, &idx, &p[0], &p[1], &p[2], &r[0], &r[1], &r[2], &r[3], &r[4],
-               &r[5], &r[6], &r[7], &r[8]) != 14 || !e || idx < 0 || idx >= FLUX_BLOCKS)
-        return;
-    char part[40] = "";
-    {   // the 15th field: the thing's name (TASK-045)
-        const char *q = line;
-        for (int f = 0; f < 15 && q; f++) q = strchr(q + 1, ' ');
-        if (q && *++q) sscanf(q, "%39s", part);
-        // the number is then within that name: the entry is keyed by (enemy, name, number)
-    }
-    if (!part[0]) return;   // an older game's Flux Construct block line: Constructs are bosses, fought locally (PROP-008)
-    id = (unsigned long long)idx + 1;   // the slot in the Construct's link list (+1: 0 is an empty entry)
-    double t = now_s();
-    plat_mutex_lock(&g_lock);
-    int k = 0, free_k = -1;
-    for (; k < FLUX_BLOCKS && !(g_flux[k].enemy == e && g_flux[k].id == id && !strcmp(g_flux[k].part, part)); k++)
-        if (free_k < 0 && (!g_flux[k].id || t - g_flux[k].seen > 5)) free_k = k;
-    if (k == FLUX_BLOCKS && free_k >= 0)
-        k = free_k, memset(&g_flux[k], 0, sizeof g_flux[k]), g_flux[k].enemy = e, g_flux[k].id = id, snprintf(g_flux[k].part, sizeof g_flux[k].part, "%s", part);
-    if (k < FLUX_BLOCKS) {
-        FluxBlock *b = &g_flux[k];
-        if (b->seen > 0 && t > b->seen) memcpy(b->prev_pos, b->pos, 12), memcpy(b->prev_rot, b->rot, 36), b->prev_seen = b->seen, b->have_prev = 1;
-        memcpy(b->pos, p, 12), memcpy(b->rot, r, 36), b->seen = t;
-    }
-    plat_mutex_unlock(&g_lock);
-}
-
-// Pinned actors' poses for the body -> actor sync hook (coop_hooks.c host_pose_sync, job worker threads): the game thread
-// writes, the workers read; a worker only takes the lock for an actor that is listed (27-ish per Construct copy).
-enum { PIN_MAX = 128 };
-static struct { uint64_t actor; float m[12]; double at; } g_pin[PIN_MAX];
-static volatile uint64_t g_pin_actor[PIN_MAX];
-static volatile uint32_t g_pin_hits[PIN_MAX];   // how often the hook drew it at its pinned pose
-static uint32_t pin_hits(uint64_t actor) {
-    for (int i = 0; i < PIN_MAX; i++)
-        if (g_pin_actor[i] == actor) return __atomic_load_n(&g_pin_hits[i], __ATOMIC_RELAXED);
-    return 0;
-}
-static int g_npin;   // entries ever filled (atomic): 0 = nothing pinned in this game, the hook's whole cost is this load
-static PlatMutex g_pin_lock = PLAT_MUTEX_INIT;
-static void pin_set(uint64_t actor, const float p[3], const float r[9]) {   // under g_lock (game thread)
-    if (!actor) return;
-    double t = now_s();
-    plat_mutex_lock(&g_pin_lock);
-    int k = -1, fr = -1;
-    for (int i = 0; i < PIN_MAX && k < 0; i++) {
-        if (g_pin[i].actor == actor) k = i;
-        else if (fr < 0 && (!g_pin[i].actor || t - g_pin[i].at > 0.5)) fr = i;
-    }
-    if (k < 0) k = fr;
-    if (k >= 0) {
-        for (int i = 0; i < 3; i++) g_pin[k].m[i * 4] = r[i * 3], g_pin[k].m[i * 4 + 1] = r[i * 3 + 1], g_pin[k].m[i * 4 + 2] = r[i * 3 + 2],
-                                     g_pin[k].m[i * 4 + 3] = p[i];
-        g_pin[k].actor = actor, g_pin[k].at = t, g_pin_actor[k] = actor;
-        if (k + 1 > __atomic_load_n(&g_npin, __ATOMIC_RELAXED)) __atomic_store_n(&g_npin, k + 1, __ATOMIC_RELEASE);
-    }
-    plat_mutex_unlock(&g_pin_lock);
-}
-int coop_pose_pinned(uint64_t actor) {
-    int n = __atomic_load_n(&g_npin, __ATOMIC_ACQUIRE);
-    if (!n || !actor) return 0;
-    for (int i = 0; i < n; i++)
-        if (g_pin_actor[i] == actor) return 1;
-    return 0;
-}
-void coop_pose_override(uint64_t actor, uint64_t m34) {
-    if (!g_role || !actor || !m34) return;   // TASK-047: pinned actors are copies, in any game
-    int hit = -1, n = __atomic_load_n(&g_npin, __ATOMIC_ACQUIRE);
-    for (int i = 0; i < n && hit < 0; i++)
-        if (g_pin_actor[i] == actor) hit = i;
-    if (hit < 0) return;
-    float m[12];
-    int ok = 0;
-    plat_mutex_lock(&g_pin_lock);
-    if (g_pin[hit].actor == actor && now_s() - g_pin[hit].at < 0.25) memcpy(m, g_pin[hit].m, sizeof m), ok = 1;
-    plat_mutex_unlock(&g_pin_lock);
-    if (ok) wr(m34, m, sizeof m), __atomic_add_fetch(&g_pin_hits[hit], 1, __ATOMIC_RELAXED);
-}
-
-// Guest (the game thread, every frame): each thing of another game's enemy seen lately (TASK-045 parts) is bound to the
-// same-numbered thing of this game's copy, then pinned to the owner's pose: actor place, rotation, body.
-static void flux_follow_tick(double t) {
-    if (!g_role) return;   // TASK-047: another game's enemies, in any game
-    plat_mutex_lock(&g_lock);
-    for (int k = 0; k < FLUX_BLOCKS; k++) {
-        FluxBlock *b = &g_flux[k];
-        if (!b->part[0] || !b->id || t - b->seen > 0.5) continue;
-        const Mirror *m = NULL;
-        for (int j = 0; j < g_nmirror && !m; j++)
-            if (g_mirror[j].host_id == b->enemy && g_mirror[j].local) m = &g_mirror[j];
-        if (!m) continue;
-        char nm[48];
-        if (b->part[0]) {   // an ordinary enemy's thing (TASK-045): the same-numbered thing of that name of this game's copy
-            uint64_t want = part_by_number(m->local, b->part, (int)b->id - 1);
-            static int said_none, said_part;
-            if (!want && said_none++ < 20)
-                rt_log("coop: parts: the host's %s #%d of %#llx: no thing of its own here (shown as none)", b->part, (int)b->id - 1,
-                       (unsigned long long)b->enemy);
-            if (want != b->local) {
-                if (want && said_part++ < 40) rt_log("coop: parts: the host's %s #%d is %#llx here", b->part, (int)b->id - 1, (unsigned long long)want);
-                b->local = want, b->body.actor = 0, b->body.near = 0;
-            }
-            if (!b->local) continue;
-        }
-        if (b->body.actor != b->local && t - b->body_tried > 1) {
-            actor_name(b->local, nm);
-            if (!body_find_near(b->local, &b->body, nm, 1.5, NULL)) b->body_tried = t;
-        }
-        float sp[3], sr[9];   // between the last two poses, FLUX_DELAY_S behind (no jump interpolated over 5 m)
-        memcpy(sp, b->pos, 12), memcpy(sr, b->rot, 36);
-        if (b->have_prev && b->seen > b->prev_seen) {
-            double f = (t - FLUX_DELAY_S - b->prev_seen) / (b->seen - b->prev_seen);
-            float dx = b->pos[0] - b->prev_pos[0], dy = b->pos[1] - b->prev_pos[1], dz = b->pos[2] - b->prev_pos[2];
-            if (f < 1 && dx * dx + dy * dy + dz * dz < 25) {
-                if (f < 0) f = 0;
-                for (int i = 0; i < 3; i++) sp[i] = b->prev_pos[i] + (float)f * (b->pos[i] - b->prev_pos[i]);
-                rot_between(b->prev_rot, b->rot, (float)f, sr);
-            }
-        }
-        pin_set(b->local, sp, sr);   // drawn at this pose after the physics step too (coop_pose_override)
-        b->body.turn = 1;
-        if (b->body.actor == b->local && !body_place(&b->body, sp, sr)) b->body.actor = 0;
-        place(b->local, sp);
-        wr(b->local + ROT_AT, sr, 36);
-    }
-    plat_mutex_unlock(&g_lock);
-}
-
 #include "coop_shots.inc"   // enemies' shots
-
-// TASK-047: the owner of placed enemy `ph` at p (unheld_owner_at's rule, the same in every game). TASK-119 gave unplaced ones to
-// the world reference; TASK-164 to their maker (below).
-// Under g_lock.
-// TASK-164: unplaced: the game that made it (every caller also checks it is no mirror's copy here). Spawner output (AutoPlacement,
-// nests, summons) is made by each game on its own player and random numbers; giving it all to the reference made the others delete
-// theirs and their spawners refill (Fable t164/fable-B-lone-spawner.md).
-static int enemy_owner_ph(uint64_t ph, const float p[3], double t) {
-    if (solo_pos(p) >= 0) return my_id();   // TASK-169: in an active single-player area every game runs its own (no E lines, no hits sent)
-    if (ph) return unheld_owner_at(ph, p, t, 1);
-    return my_id();
-}
-static size_t enemy_lines(char *out, size_t cap) {
-    size_t len = 0;
-    unsigned long long ms = plat_now_ms();
-    for (int i = 0; i < g_nnear && len + 256 < cap; i++) {
-        uint64_t a = g_near[i];
-        char name[48];
-        float p[3], r[9];
-        if (!actor_name(a, name) || strncmp(name, "Enemy_", 6) || !rd(a + POS_AT, p, 12) || !rd(a + ROT_AT, r, 36)) continue;
-        // TASK-047: only the enemies this game owns (a placed enemy: the objects' rule, nearest player latched 60 m / 5 s, the same in
-        // every game; an unplaced one: its maker's, TASK-164); another game's enemy shown here (a mirror's copy) never
-        uint64_t ph = placement_hash(a);
-        plat_mutex_lock(&g_lock);
-        int mine = enemy_owner_ph(ph, p, now_s()) == my_id() && !mirror_of(a);
-        int part = !ph && boss_kid_locked(a) ? 1 : !ph && boss_part_name(name) ? 2 : 0;   // fix/coop-boss-parts: a local boss's own part: never sent
-        uint64_t ek = ph ? 0 : ekey_of(a);   // TASK-164 (d)
-        plat_mutex_unlock(&g_lock);
-        if (part) {
-            static uint64_t said[16];
-            static int sn;
-            int k = 0;
-            while (k < 16 && said[k] != a) k++;
-            if (k == 16) said[sn++ & 15] = a, rt_log("coop: %s %#llx: a part of a boss fought here (%s): this game's own, not sent", name, (unsigned long long)a,
-                                                     part == 1 ? "made by the boss" : "named after the boss");
-            continue;
-        }
-        if (!mine || solo_pos(p) >= 0) continue;   // TASK-169: in an active single-player area: this game's own, not sent
-        int brain = -1, verb[5] = {-1, -1, -1, -1, -1};
-        ai_state(a, &brain, verb);   // TASK-046: what its AI is doing (a tail older guests ignore)
-        len += (size_t)snprintf(out + len, cap - len,
-                                "E %llx %s %.3f %.3f %.3f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %d %llu a %d %d %d %d %d %d o %d p %llx\n",
-                                (unsigned long long)a, name, p[0], p[1], p[2], r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
-                                life_get(a), ms, brain, verb[0], verb[1], verb[2], verb[3], verb[4], my_id(), (unsigned long long)ph);
-        if (ek && len > 0 && len + 24 < cap) len--, len += (size_t)snprintf(out + len, cap - len, " k %llx\n", (unsigned long long)ek);   // TASK-164 (d)
-        len += ai_request_lines(a, out + len, cap - len);   // TASK-046: each slot's whole request when it changes
-        if (ph && sy_every() > 0) {   // when it was last sent from here (enemy_line: another game sending it too)
-            plat_mutex_lock(&g_lock);
-            int k = own_find(ph, now_s());
-            g_own[k].sent_ms = ms;
-            plat_mutex_unlock(&g_lock);
-        }
-    }
-    return len;
-}
 
 // ---- the host and its guests (up to COOP_MAX_PLAYERS - 1; milestone 5)
 // The connections, version check, ids and routing are the relay's (coop_relay.c, TASK-116: the same code runs as the
@@ -8804,6 +7499,7 @@ static void host_joined(int id) {   // the relay's threads
 
 static void host_left(int id, int alive) {
     map_forget(id);
+    enemy_player_left(id);
     char gone[24];
     snprintf(gone, sizeof gone, "g l %d", id), hold_line(gone);   // as the relay tells the others
     coop_trg_player_left(id);
@@ -8873,24 +7569,14 @@ static void ref_line(const char *line) {
 static void host_line(int id, char *line, size_t len) {
     sy_in(line, len);
     char c = line[0];
+    enemy_heard(id);
     if (c == 'r') { rest_request(id, line); return; }   // TASK-117: a guest's rest (the host is the reference)
-    if (c == 'H') {   // TASK-047: a hit on one of this game's enemies (the relay checked the damage and owner 0)
-        unsigned long long eid;
-        int dmg;
-        if (sscanf(line, "H %llx %d", &eid, &dmg) == 2) {
-            plat_mutex_lock(&g_lock);
-            if (g_nhits < (int)(sizeof g_hits / sizeof g_hits[0])) g_hits[g_nhits++] = (Hit){eid, dmg};
-            plat_mutex_unlock(&g_lock);
-        }
-        return;
-    }
     st_line(c);   // the stutter report's count
     if (c == 'G' || c == 'A' || c == 'M' || c == 'S' || c == 'Q' || c == 'N' || c == 'q') coop_progress_line(line);   // q: TASK-121
     else if (c == 'O' || c == 'U' || c == 'R' || c == 'J') objects_line(line);
-    else if (c == 'E') enemy_line(line);   // TASK-047: a guest's own enemies, mirrored here too
-    else if (c == 'F') flux_line(line);   // TASK-047: a guest's Constructs
+    else if (c == 'E' || c == 'H') enemy_line(line, id);
+    else if (c == 'F') part_line(line);
     else if (c == 'j') eshot_line(line);
-    else if (c == 'Z') ai_form_line(line);
     else if (c == 'i') items_line(line);   // TASK-057
     else if (c == 'b') breaks_line(line);   // TASK-058
     else if (c == 'y') p2_line(line);   // PROP-008 S1
@@ -8939,7 +7625,7 @@ static void host_send_objects(const char *s, size_t n) { sy_out(s, n), relay_bro
 static void host_send_thread(void *arg) {
     (void)arg;
     static char buf[65536], sky[65536];
-    double next_clock = 0, next_enemies = 0;
+    double next_clock = 0;
     for (;;) {
         double t = now_s();
         if (!relay_count()) {
@@ -8968,13 +7654,7 @@ static void host_send_thread(void *arg) {
                 n = breaks_list_lines(buf, sizeof buf - 1);   // TASK-058: the staying breaks so far
                 if (n) relay_to(id, buf, n), rt_log("coop: guest %d told of the broken things so far", id);
             }
-        if (t >= next_enemies) {
-            enemy_scan(t);
-            next_enemies = t + ENEMY_SCAN_MS / 1000.0;
-        }
-        host_send(buf, enemy_lines(buf, sizeof buf - 1));
         host_send(buf, breaks_take_lines(buf, sizeof buf - 1));   // TASK-058: this game's breaks
-        host_send(buf, flux_lines(buf, sizeof buf - 1, t));   // TASK-045: enemies' things
         host_send(buf, coop_player_lines(buf, sizeof buf - 1, 0));   // the host is player 0
         host_send(buf, coop_progress_lines(buf, sizeof buf - 1));    // a snapshot after a join, then changes
         host_send(buf, coop_cutscene_lines(buf, sizeof buf - 1));
@@ -8992,17 +7672,23 @@ static void guest_line(char *line) {
     st_line(line[0]);   // the stutter report's count
     sy_in(line, strlen(line));
     if (line[0] == 'P' || line[0] == 'W') {
-        if (atoi(line + 2) != g_my_id) coop_player_line(line);   // never this game's own Link (lines from before its id)
+        int id = atoi(line + 2);
+        if (id != g_my_id) enemy_heard(id), coop_player_line(line);   // never this game's own Link (lines from before its id)
     } else if (line[0] == 'G' || line[0] == 'A' || line[0] == 'M' || line[0] == 'S' || line[0] == 'Q' || line[0] == 'N' || line[0] == 'q')
         coop_progress_line(line);   // q: TASK-121's quest rewards
-    else if (line[0] == 'F') flux_line(line);   // PROP-005
+    else if (line[0] == 'E' || line[0] == 'H') enemy_line(line, -1);
+    else if (line[0] == 'F') part_line(line);
     else if (line[0] == 'O' || line[0] == 'U' || line[0] == 'R' || line[0] == 'J') objects_line(line);   // J: TASK-043
     else if (line[0] == 'i') items_line(line);   // TASK-057
     else if (line[0] == 'b') breaks_line(line);   // TASK-058
     else if (line[0] == 'y') p2_line(line);   // PROP-008 S1
     else if (line[0] == 'z') p2_push_line(line);
     else if (line[0] == 'w') sp_line(line);   // TASK-088
-    else if (line[0] == 'g') glue_line(line);   // PROP-011
+    else if (line[0] == 'g') {
+        int id = -1;
+        if (sscanf(line, "g l %d", &id) == 1 && id != g_my_id) map_forget(id), enemy_player_left(id);   // that player left
+        glue_line(line);   // PROP-011
+    }
     else if (line[0] == 'v') dev2_line(line);   // devices on/off by key
     else if (line[0] == 'T') trg_line(line);   // TASK-175: shared triggers
     else if (line[0] == 'e') coop_cutscene_line(line);
@@ -9063,99 +7749,7 @@ static void guest_line(char *line) {
             g_host_clock = k, g_host_clock_at = t, g_have_host_clock = 1;
             plat_mutex_unlock(&g_lock);
         }
-    } else if (line[0] == 'Y') {
-        ai_request_line(line);   // TASK-046
-    } else if (line[0] == 'Z') {
-        ai_form_line(line);   // TASK-046
-    } else if (line[0] == 'j') {
-        eshot_line(line);   // enemies' shots
-    } else if (line[0] == 'E') enemy_line(line);   // TASK-047: shared with the host (guests' enemies)
-    else if (line[0] == 'H') {   // TASK-047: another player's hit on an enemy this game owns
-        unsigned long long id = 0;
-        int dmg = 0, owner = -1;
-        if (sscanf(line, "H %llx %d %d", &id, &dmg, &owner) >= 2 && dmg > 0 && dmg <= LIFE_MAX && (owner < 0 || owner == g_my_id)) {
-            plat_mutex_lock(&g_lock);
-            if (g_nhits < (int)(sizeof g_hits / sizeof g_hits[0])) g_hits[g_nhits++] = (Hit){id, dmg};
-            plat_mutex_unlock(&g_lock);
-        }
-    }
-}
-
-// An enemy another game owns ("E", from its owner; TASK-047: the host passes guests' lines on): a mirror here, keyed by owner + id.
-static void enemy_line(const char *line) {
-    double t = now_s();
-    unsigned long long id;
-    char name[48];
-    float p[3], r[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-    int life = -1;
-    unsigned long long ms = 0;
-    int ai_brain = -1, ai_verb[5] = {-1, -1, -1, -1, -1};
-    int got = sscanf(line, "E %llx %47s %f %f %f %f %f %f %f %f %f %f %f %f %d %llu a %d %d %d %d %d %d", &id, name, &p[0], &p[1],
-                     &p[2], &r[0], &r[1], &r[2], &r[3], &r[4], &r[5], &r[6], &r[7], &r[8], &life, &ms, &ai_brain, &ai_verb[0],
-                     &ai_verb[1], &ai_verb[2], &ai_verb[3], &ai_verb[4]);
-    if (got < 5) return;
-    // TASK-047: who sent it and its placement (" o <owner> p <placement>", after the AI tail; an older game sends neither: the host's)
-    int from = 0;
-    unsigned long long ph = 0;
-    const char *ot = strstr(line, " o ");
-    if (ot) sscanf(ot, " o %d p %llx", &from, &ph);
-    unsigned long long ek = 0;   // TASK-164 (d): " k <maker key>" (an older game sends none)
-    const char *kt = ot ? strstr(ot, " k ") : NULL;
-    if (kt) sscanf(kt, " k %llx", &ek);
-    if (from == my_id()) return;   // our own (a line passed back): never a mirror of ourselves
-    if (solo_pos(p) >= 0) return;   // TASK-169: in an active single-player area here: no mirror made or driven (every game runs its own)
-    if (ph) {   // TASK-174: two games owning one placed enemy (each took it at first sight): the lower id keeps it, as objects do
-        plat_mutex_lock(&g_lock);
-        if (sy_player(from)) {   // sent from here within the last quarter second too: two owners
-            int k = own_find(ph, t);
-            uint64_t now = plat_now_ms();
-            if (g_own[k].sent_ms && now - g_own[k].sent_ms < 250) {
-                if (now - g_own[k].both_ms < 250) g_sy[from].double_ms += (double)(now - g_own[k].both_ms);
-                g_own[k].both_ms = now;
-            }
-            if (g_own[k].heard != from + 1) g_sy[from].owner_changes += g_own[k].heard != 0, g_own[k].heard = from + 1;
-        }
-        own_heard(ph, from, t);
-        plat_mutex_unlock(&g_lock);
-    }
-    if (!ph && boss_part_name(name)) return;   // fix/coop-boss-parts: another game's boss part (an older sender): this game's boss makes its own
-    // the host's clock to ours: the fastest delivery so far, creeping back up (as coop_player.c does)
-    static double off;
-    static int have_off;
-    double o = t - (double)ms / 1000.0;
-    off = !have_off || o < off || o - off > 5 ? o : off + 0.00005;
-    have_off = 1;
-    plat_mutex_lock(&g_lock);
-    int i = 0;
-    while (i < g_nmirror && (g_mirror[i].host_id != id || g_mirror[i].from != from || strcmp(g_mirror[i].name, name))) i++;
-    if (i == g_nmirror) {   // a new one: a free place, or that of one not heard of for a while
-        int k = 0;
-        while (k < g_nmirror && t - g_mirror[k].seen < 30) k++;
-        if (k < MAX_MIRROR) {
-            memset(&g_mirror[k], 0, sizeof g_mirror[0]);
-            g_mirror[k].ai_brain_set = -1;
-            g_mirror[k].host_id = id, g_mirror[k].from = from, g_mirror[k].phash = ph;
-            g_mirror[k].host_life = g_mirror[k].life_set = -1;
-            snprintf(g_mirror[k].name, sizeof g_mirror[0].name, "%s", name);
-            if (k == g_nmirror) g_nmirror++;
-            i = k;
-        }
-        rt_log("coop: player %d's %s (%#llx, placement %016llx) at %.1f %.1f %.1f", from, name, id, ph, p[0], p[1], p[2]);
-    }
-    if (i < g_nmirror) {
-        Mirror *m = &g_mirror[i];
-        memcpy(m->pos, p, 12), memcpy(m->rot, r, 36), m->seen = t, m->host_life = life, m->ekey = ek;
-        if (got == 22) {   // TASK-046: the host's AI state
-            if (!m->ai_have) for (int k = 0; k < 5; k++) m->ai_done[k] = -2;
-            m->ai_have = 1, m->ai_brain = ai_brain, memcpy(m->ai_verb, ai_verb, sizeof ai_verb);
-        }
-        MirrorSample *q = &m->ring[m->head];
-        q->t = ms ? off + (double)ms / 1000.0 : t;
-        memcpy(q->pos, p, 12), memcpy(q->rot, r, 36);
-        m->head = (m->head + 1) % MIRROR_RING;
-        if (m->nring < MIRROR_RING) m->nring++;
-    }
-    plat_mutex_unlock(&g_lock);
+    } else if (line[0] == 'j') eshot_line(line);   // enemies' shots
 }
 
 static void net_thread(void *arg) {
@@ -9165,7 +7759,7 @@ static void net_thread(void *arg) {
     if (g_role == 1) {
         int port = atoi(e + 5);
         RelayHooks h = {.log = host_log, .spawn = host_spawn, .joined = host_joined, .left = host_left, .line = host_line};
-        if (!relay_init(&h, 1, MAX_GUESTS, LIFE_MAX, map_send_all(), RELAY_HOST_REF)) { rt_log("coop: no memory for the relay"); return; }
+        if (!relay_init(&h, 1, MAX_GUESTS, map_send_all(), RELAY_HOST_REF)) { rt_log("coop: no memory for the relay"); return; }
         if (!plat_thread_spawn(host_send_thread, NULL, "coop send", 0)) rt_log("coop: no sending thread");
         {   // TASK-169: the single-player areas this hosting game gives its guests (and itself)
             const char *sf = cfg_get("TOTK_COOP_SOLO_FILE");
@@ -9204,6 +7798,7 @@ static void net_thread(void *arg) {
         plat_mutex_unlock(&g_outlk);
         coop_sock_session(fd);
         plat_mutex_lock(&g_lock);
+        g_enemy_session++;
         g_dead_replay = 0;   // TASK-030: the host gets every placed enemy beaten here so far (before this join too)
         g_breaks_replay = 1;   // TASK-058: and every staying break made here
         plat_mutex_unlock(&g_lock);
@@ -9236,13 +7831,6 @@ static void net_thread(void *arg) {
                 n += objects_take_lines(out + n, sizeof out - n - 1);
                 n += p2_take_lines(out + n, sizeof out - n - 1);   // PROP-008 S1
                 n += breaks_take_lines(out + n, sizeof out - n - 1);   // TASK-058
-                {   // TASK-047: the enemies this game owns (a guest owns the ones its player reached first)
-                    static double next_enemies;
-                    double tn = now_s();
-                    if (tn >= next_enemies) enemy_scan(tn), next_enemies = tn + ENEMY_SCAN_MS / 1000.0;
-                    n += enemy_lines(out + n, sizeof out - n - 1);
-                    n += flux_lines(out + n, sizeof out - n - 1, tn);         // its enemies' things (TASK-045)
-                }
                 out[n] = 0;
                 sy_out(out, n);
                 if (n) guest_put(out, n);

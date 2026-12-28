@@ -100,16 +100,16 @@ class CoopNetTest(unittest.TestCase):
         a, b = Player(self.port), Player(self.port, rcvbuf=8192)
         pad = 'x' * 600
         for i in range(8000):   # over two minutes of poses while b reads nothing, with lines that must arrive between them
-            a.send(f'P {a.id} {i} {pad}\n' + (f'j e {a.id} {i}\n' if i % 10 == 0 else ''))
+            a.send(f'P\t{a.id}\t{i}\t{pad}\n' + (f'j e {a.id} {i}\n' if i % 10 == 0 else ''))
         a.send(f'j e {a.id} 99999\n')
         time.sleep(0.3)
         t0 = time.monotonic()
         b.until(lambda l: l == f'j e {a.id} 99999')
         got = [int(l.split()[3]) for _, l in b.lines if l.startswith('j e')][:-1]
         self.assertEqual(got, list(range(0, 8000, 10)))
-        poses = [int(l.split()[2]) for _, l in b.lines if l.startswith('P ')]
+        poses = [int(l.split()[2]) for _, l in b.lines if l.startswith('P\t')]
         b.read(0.2)
-        poses = [int(l.split()[2]) for _, l in b.lines if l.startswith('P ')]
+        poses = [int(l.split()[2]) for _, l in b.lines if l.startswith('P\t')]
         self.assertEqual(poses[-1], 7999)
         self.assertLess(len(poses), 1500, 'old poses were delivered')   # only what was in the system's buffers before the queue
         self.assertLess(time.monotonic() - t0, 3)
@@ -121,7 +121,7 @@ class CoopNetTest(unittest.TestCase):
 
         def flood(p):
             for i in range(9000):
-                p.send(f'P {p.id} {i} {"y" * 2500}\nj e {p.id} {i}\n')
+                p.send(f'P\t{p.id}\t{i}\t{"y" * 2500}\nj e {p.id} {i}\n')
             done.append(p.id)
         ts = [threading.Thread(target=flood, args=(p,)) for p in (a, b)]
         t0 = time.monotonic()
@@ -152,9 +152,9 @@ class CoopNetTest(unittest.TestCase):
         b = Player(line.port, rcvbuf=8192)
         t0 = time.monotonic()
         while (t := time.monotonic() - t0) < 9:
-            a.send(f'P {a.id} {t:.4f} {"0" * 1500}\n')
+            a.send(f'P\t{a.id}\t{t:.4f}\t{"0" * 1500}\n')
             b.read(0.016)
-        late = [(w - t0, w - t0 - float(l.split()[2])) for w, l in b.lines if l.startswith('P ')]
+        late = [(w - t0, w - t0 - float(l.split()[2])) for w, l in b.lines if l.startswith('P\t')]
         early, last = (max(d for w, d in late if x <= w < x + 1.5) for x in (4, 7.5))
         self.assertLess(last, early + 0.5, 'the queue grew')
         self.assertLess(last, 3.5)   # about 2.5 s of that is what the proxy's and the system's buffers hold at this rate

@@ -91,13 +91,15 @@ def main(paths):
                 if not theirs:
                     continue
                 own, copy = [r for r in mine['at'] if r[2]], [r for r in theirs['at'] if not r[2]]
+                ends = own[-1:] and copy[-1:] and (own[-1][4], copy[-1][4])
+                own, copy = [r for r in own if r[4]], [r for r in copy if r[4]]   # a body falls its own way in every game
                 got = pair(own, copy) if len(own) > 5 and len(copy) > 5 else None
                 if not got:
                     continue
                 delay, moving, still, snaps = got
                 print(f"{mine['name']} {ident}: game {a}'s, seen in game {b}: {delay} ms behind; moving {len(moving)} rows: "
                       f"{share(moving, .5):.2f} m middle, {share(moving, .95):.2f} 95%, {max(moving, default=0):.2f} worst; still {len(still)} rows: "
-                      f"{share(still, .5):.2f} middle, {share(still, .95):.2f} 95%; {snaps} snaps; last life {own[-1][4]} / {copy[-1][4]}")
+                      f"{share(still, .5):.2f} middle, {share(still, .95):.2f} 95%; {snaps} snaps; last life {ends[0]} / {ends[1]}")
     for ident in sorted(set().union(*games)):   # who ran it as its own, over the time every game that knows it had it near
         have = [(k, g[ident]['at']) for k, g in enumerate(games) if ident in g]
         if len(have) < 2:
@@ -105,11 +107,14 @@ def main(paths):
         t0, t1 = max(r[0][0] for _, r in have), min(r[-1][0] for _, r in have)
         both = none = total = 0
         for ms in range(t0, t1, 50):
-            owns = 0
+            owns = dead = 0
             for _, rows in have:
-                i = bisect_right([r[0] for r in rows], ms) if len(rows) < 50 else bisect_right(rows, (ms, 99))
+                i = bisect_right(rows, (ms, 99))
+                dead += i and rows[i - 1][4] == 0
                 if i and ms - rows[i - 1][0] < 300:
-                    owns += rows[i - 1][2]
+                    owns += rows[i - 1][2] and rows[i - 1][4] != 0
+            if dead:
+                continue
             total += 50
             both += 50 * (owns > 1)
             none += 50 * (owns == 0)

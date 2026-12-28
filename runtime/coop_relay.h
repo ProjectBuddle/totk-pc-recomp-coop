@@ -33,7 +33,11 @@
 // A version-11 game would read none of the new glue lines, and its own would bring removed bonds back.
 // 13: "g s": the glue strings a player sees between a part in the hand and one near it (coop_build.h). A version-12 relay would drop the
 // line, and its players would see none.
-#define COOP_PROTO 13
+// 14: the enemies (docs/coop-sync.md, coop_enemy.h). "E" and "H" lines name an enemy by its placement or its maker's number instead of an
+// address, carry a generation and a claim number, damage in all instead of single hits, and the players they are for; the relay sends
+// them to those only. "Y" and "Z" (its AI) are gone: "E s" has it. "F" and "j s" name the enemy the same way. The relay drops a line that
+// names another player as its sender. A version-13 game would take none of the new lines, and its own would be refused.
+#define COOP_PROTO 14
 #define COOP_PROTO_LINE "~proto "   // a joining game's first line: "~proto <COOP_PROTO>"
 #define COOP_SAVE_LINE "~save "     // an older guest's save-id line (TASK-086), skipped
 #define COOP_WORLD_LINE "~world "   // TASK-128: a server's world id (8 hex digits) to a joining game, before its catch-up; a hosting game sends none
@@ -47,7 +51,7 @@ typedef struct {
     void (*joined)(int id);
     void (*left)(int id, int alive);
     // a line from player id for the hosting game (NUL-terminated, no newline, writable): the routed line types, own-id
-    // B/f only, and H lines for player 0's enemies. NULL on a server (nobody is player 0: those H lines are dropped).
+    // B/f only, and of the enemies' lines (E, H) those that are for player 0 too. NULL on a server (nobody is player 0).
     void (*line)(int id, char *line, size_t len);
 } RelayHooks;
 
@@ -65,10 +69,10 @@ typedef struct {
 #define RELAY_ELECT_REF -1  // the relay names one (a server)
 
 // first_id: the first player id handed out (1); max_conns: how many players may connect (3 in a hosting game, 4 on a
-// server); hit_max: the largest damage an H line may carry (LIFE_MAX); map_send_all: object lines go to everyone (the
+// server); map_send_all: object lines go to everyone (the
 // TOTK_COOP_MAP_SEND_ALL test switch). 0 when it cannot allocate.
 // ref: RELAY_HOST_REF or RELAY_ELECT_REF (TASK-117).
-int relay_init(const RelayHooks *hooks, int first_id, int max_conns, int hit_max, int map_send_all, int ref);
+int relay_init(const RelayHooks *hooks, int first_id, int max_conns, int map_send_all, int ref);
 // Listen on port and give every connection a free id and a thread (or "X full" and closed); returns only when it cannot
 // listen (-1).
 int relay_serve(int port);

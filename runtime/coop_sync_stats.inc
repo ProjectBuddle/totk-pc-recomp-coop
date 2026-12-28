@@ -6,6 +6,7 @@
 //       owners   how often an enemy's owner changed here; double: how long an enemy was sent from here while another game sent it too
 //       stale    copies removed because their owner said nothing any more
 //       hits     sent, confirmed by the owner, sent again
+//       refused  enemy lines of theirs that made no sense (cut, a number out of range, another player's name)
 //       out / in bytes a second by line letter; out, dropped and waiting: the lines of this game to the others
 //   TOTK_COOP_SYNC_TRACK=<ms>  every <ms>, each enemy within SY_TRACK_M of this Link as "track <monotonic ms> <identity> <own|copy of
 //       player> x y z life". Two games on one machine share the monotonic clock, so tests/coop_track.py can lay their logs side by
@@ -17,7 +18,7 @@
 enum { SY_BINS = 256 };                    // 2 cm each; the last one holds everything farther
 #define SY_BIN_M 0.02f
 typedef struct {
-    uint32_t bin[SY_BINS], n, snaps, owner_changes, stale, hits_sent, hits_ok, hits_again;
+    uint32_t bin[SY_BINS], n, snaps, owner_changes, stale, hits_sent, hits_ok, hits_again, bad;
     float worst;
     double double_ms;
 } SyPlayer;
@@ -86,9 +87,9 @@ static void sy_tick(void) {   // the game thread, once a frame
         SyPlayer s = g_sy[id];
         memset(&g_sy[id], 0, sizeof g_sy[id]);
         plat_mutex_unlock(&g_lock);
-        if (s.n + s.owner_changes + s.stale + s.hits_sent + s.hits_ok + s.hits_again + (s.double_ms > 0))
+        if (s.n + s.owner_changes + s.stale + s.hits_sent + s.hits_ok + s.hits_again + s.bad + (s.double_ms > 0))
             rt_log("sync: player %d's enemies: error %.2f m middle, %.2f 95%%, %.2f worst over %u placements; %u snaps; %u owner changes, "
-                   "%.0f ms double; %u stale copies removed; hits %u sent, %u confirmed, %u sent again", id, sy_share(&s, 0.5f), sy_share(&s, 0.95f),
-                   s.worst, s.n, s.snaps, s.owner_changes, s.double_ms, s.stale, s.hits_sent, s.hits_ok, s.hits_again);
+                   "%.0f ms double; %u stale copies removed; hits %u sent, %u confirmed, %u sent again; %u lines refused", id, sy_share(&s, 0.5f), sy_share(&s, 0.95f),
+                   s.worst, s.n, s.snaps, s.owner_changes, s.double_ms, s.stale, s.hits_sent, s.hits_ok, s.hits_again, s.bad);
     }
 }

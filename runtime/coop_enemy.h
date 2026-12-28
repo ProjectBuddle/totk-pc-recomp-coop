@@ -19,10 +19,11 @@
 //
 // Lines (text; <id> is p or u and 16 hex digits; every line ends in " ;" so a cut one is told from a whole one)
 //   E s <to> <from> <id> <gen> <epoch> <ms> <jump> <x y z> <qx qy qz qw> <map> <name> <maker> <base> <bver> <dealt 0..4> <boss> <brain>
-//       <5 slot verbs> <form> <3 transform ints> ;                 everything about one enemy, from its owner
+//       <form> <3 transform ints> ;                 everything about one enemy, from its owner
 //   E h ... ;      the same fields: the owner offers it to the one player in <to>
 //   E p <to> <from> <id> <gen> <epoch> <ms> <jump> <x y z> <qx qy qz qw> <still ms> ;     its place only
-//   E x <to> <from> <id> <gen> <epoch> <k|r> <base> <bver> <dealt 0..4> ;                 killed or released
+//   E x <to> <from> <id> <gen> <epoch> <k|r|d> <base> <bver> <dealt 0..4> ;
+//                                                                    killed; released (its game no longer has it); or dropped: it is another enemy's twin
 //   H <to> <from> <id> <gen> <total> ;                              all the damage <from>'s game has dealt to it
 // <to> is a hex bit mask of the players it is for. <from> must be the connection it came in on (the relay checks).
 #pragma once
@@ -94,11 +95,11 @@ static inline void en_clock_tick(EnClock *c, double now) {
 }
 
 // ---- what is known about one enemy
-typedef struct { int brain, verb[5], tr[3]; char form[48]; } EnAi;
+typedef struct { int brain, tr[3]; char form[48]; } EnAi;
 typedef struct { double ms; float pos[3], q[4]; uint32_t jump; } EnSample;
 typedef struct {
     uint64_t key;                // the placement hash, or the maker's number
-    uint8_t used, placed, made;  // made: by this game
+    uint8_t used, placed, made, copy;   // made: by this game; copy: its actor here was made by co-op to show another's
     uint8_t boss, late;          // boss: every game runs its own, only the life is one; late: loaded here after it was killed
     char name[48];
     uint64_t maker;              // made by a placed thing (a nest): the key both games derive from it, 0 none
@@ -215,10 +216,10 @@ static inline size_t en_id(char *out, size_t cap, const EnRec *r) {
 static inline size_t en_full_line(const EnSession *s, const EnRec *r, char kind, uint32_t to, uint64_t ms, char *out, size_t cap) {
     char id[24];
     en_id(id, sizeof id, r);
-    int n = snprintf(out, cap, "E %c %x %d %s %u %u %llu %u %.3f %.3f %.3f %.4f %.4f %.4f %.4f %x %s %llx %d %u %d %d %d %d %d %d %d %d %d %d %d %d %s %d %d %d ;\n",
+    int n = snprintf(out, cap, "E %c %x %d %s %u %u %llu %u %.3f %.3f %.3f %.4f %.4f %.4f %.4f %x %s %llx %d %u %d %d %d %d %d %d %d %s %d %d %d ;\n",
                      kind, to, s->me, id, r->gen, r->epoch, (unsigned long long)ms, r->jump, r->pos[0], r->pos[1], r->pos[2], r->q[0], r->q[1], r->q[2],
                      r->q[3], s->map, r->name, (unsigned long long)r->maker, r->base, r->bver, r->dealt[0], r->dealt[1], r->dealt[2], r->dealt[3],
-                     r->dealt[4], r->boss, r->ai.brain, r->ai.verb[0], r->ai.verb[1], r->ai.verb[2], r->ai.verb[3], r->ai.verb[4],
+                     r->dealt[4], r->boss, r->ai.brain,
                      r->ai.form[0] ? r->ai.form : "-", r->ai.tr[0], r->ai.tr[1], r->ai.tr[2]);
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
@@ -230,13 +231,14 @@ static inline void en_send_full(EnSession *s, EnRec *r, uint32_t to, uint64_t ms
     en_emit(s, to, line, en_full_line(s, r, 's', to, ms, line, sizeof line));
     r->dirty = 0, r->full_ms = r->far_ms = ms, memcpy(r->sent, r->pos, 12), memcpy(r->sentq, r->q, 16), r->pose_ms = ms;
 }
-static inline void en_send_end(EnSession *s, EnRec *r, uint32_t to) {
+static inline void en_send_end_as(EnSession *s, EnRec *r, char why, uint32_t to) {
     char line[256], id[24];
     en_id(id, sizeof id, r);
-    int n = snprintf(line, sizeof line, "E x %x %d %s %u %u %c %d %u %d %d %d %d %d ;\n", to, s->me, id, r->gen, r->epoch, r->end == EN_KILLED ? 'k' : 'r',
+    int n = snprintf(line, sizeof line, "E x %x %d %s %u %u %c %d %u %d %d %d %d %d ;\n", to, s->me, id, r->gen, r->epoch, why,
                      r->base, r->bver, r->dealt[0], r->dealt[1], r->dealt[2], r->dealt[3], r->dealt[4]);
     en_emit(s, to, line, (size_t)n);
 }
+static inline void en_send_end(EnSession *s, EnRec *r, uint32_t to) { en_send_end_as(s, r, r->end == EN_KILLED ? 'k' : 'r', to); }
 static inline void en_send_total(EnSession *s, EnRec *r, uint64_t ms) {
     char line[128], id[24];
     uint32_t to = en_others(s);
@@ -337,6 +339,7 @@ static inline int en_life(EnSession *s, EnRec *r, int life, uint64_t ms) {
         else if (r->boss) r->rose = 1, r->rose_ms = ms;   // its next phase began here; the owner's says so in a moment
     }
     r->shown = life;
+    if (r->base <= 0 && life > 0 && (en_mine(s, r) || r->owner < 0)) r->base = life, r->dirty = 1;   // (not readable yet when it was first seen)
     if (r->base <= 0 || (r->owner < 0 && !r->joined)) return life;   // nothing shared yet
     if (r->rose) {
         if (ms - r->rose_ms < 3000) return life;
@@ -359,7 +362,7 @@ static inline EnRec *en_seen(EnSession *s, int placed, uint64_t key, const char 
     if (!r && !(r = en_new(s, placed, key, ms))) { s->st[s->me < 0 ? 0 : s->me].full++; return NULL; }
     snprintf(r->name, sizeof r->name, "%s", name);
     if (r->end == EN_KILLED && r->may_return) en_next_life(r, r->gen + 1, ms);
-    r->here = 1, r->seen_ms = ms, r->shown = life, r->late = r->end == EN_KILLED;
+    r->here = 1, r->copy = 0, r->seen_ms = ms, r->shown = life, r->late = r->end == EN_KILLED;
     if (r->end == EN_RELEASED) r->end = EN_ALIVE, r->owner = -1, r->free_ms = ms;
     if (r->base <= 0 && r->end == EN_ALIVE && life > 0) {   // full life as the base: what was done to it before counts as mine
         r->base = max_life >= life && max_life <= EN_LIFE_MAX ? max_life : life;
@@ -392,6 +395,12 @@ static inline void en_gone(EnSession *s, EnRec *r, uint64_t ms) {
     en_send_full(s, r, en_others(s), ms);   // the last word on its life and place, for whoever goes on with it
     r->end = EN_RELEASED, r->end_ms = ms, r->owner = -1;
     en_send_end(s, r, en_others(s));
+}
+
+// One this game made and another game made too (a nest's, a spawner's): this one is given up, its actor goes on as the other's.
+static inline void en_drop(EnSession *s, EnRec *r) {
+    if (r->end == EN_ALIVE && en_mine(s, r)) en_send_end_as(s, r, 'd', en_others(s));
+    r->used = 0;
 }
 
 // ---- players
@@ -493,7 +502,7 @@ static inline int en_plain(const char *s) {   // a plain word: only these reach 
 typedef struct {
     char kind;                   // s h p x, H for a total
     uint32_t to, gen, epoch, jump, map, bver;
-    int from, placed, base, dealt[EN_PLAYERS], boss, still, why, total;
+    int from, placed, base, dealt[EN_PLAYERS], boss, still, why, dropped, total;
     uint64_t key, ms, maker;
     float pos[3], q[4];
     char name[48];
@@ -530,8 +539,8 @@ static inline int en_parse(const char *line, EnLine *l) {
     if (l->kind == 'p') l->still = en_int(&r, 0, 1000000);
     if (l->kind == 'x') {
         en_word(&r, w, sizeof w);
-        if (strcmp(w, "k") && strcmp(w, "r")) return 0;
-        l->why = w[0] == 'k' ? EN_KILLED : EN_RELEASED;
+        if (w[1] || !strchr("krd", w[0]) || !w[0]) return 0;
+        l->why = w[0] == 'k' ? EN_KILLED : EN_RELEASED, l->dropped = w[0] == 'd';
     }
     if (l->kind == 's' || l->kind == 'h') {
         l->map = (uint32_t)en_u64(&r, 16, UINT32_MAX);
@@ -545,7 +554,6 @@ static inline int en_parse(const char *line, EnLine *l) {
     }
     if (l->kind == 's' || l->kind == 'h') {
         l->boss = en_int(&r, 0, 1), l->ai.brain = en_int(&r, -1, 1023);
-        for (int i = 0; i < 5; i++) l->ai.verb[i] = en_int(&r, -1, 0xffff);
         en_word(&r, l->ai.form, sizeof l->ai.form);
         if (!strcmp(l->ai.form, "-")) l->ai.form[0] = 0;
         else if (!en_plain(l->ai.form)) return 0;
@@ -639,14 +647,16 @@ static inline int en_line(EnSession *s, const char *line, int sender, uint64_t m
     if (l.why == EN_RELEASED && (l.epoch < r->epoch || r->owner != l.from)) return 1;   // someone else has it already
     en_merge(s, r, l.dealt);
     if (l.why == EN_KILLED) { if (r->end != EN_KILLED) r->end = EN_KILLED, r->end_ms = ms, r->may_return = 0, en_unshow(r); }
+    else if (l.dropped) r->end = EN_RELEASED, r->end_ms = ms, r->owner = -1, en_unshow(r);
     else if (r->end == EN_ALIVE) en_freed(s, r, ms);
     r->seen_ms = ms;
     return 1;
 }
 
-// The copy of another's enemy that nobody goes on with: 1 when it should be taken away
+// The copy of another's enemy that nobody goes on with: 1 when it should be taken away. (This game's own twin of one, shown as
+// another's, is left: it is this game's to run again.)
 static inline int en_leftover(const EnSession *s, const EnRec *r) {
-    if (!r->here || r->placed || r->made) return 0;
+    if (!r->here || !r->copy) return 0;
     if (r->end == EN_RELEASED) return 1;
     if (r->end != EN_ALIVE || r->owner >= 0 || s->me < 0) return 0;
     for (int i = 0; i < EN_PLAYERS; i++) {
@@ -797,9 +807,10 @@ static inline int en_at(const EnRec *r, double t, float pos[3], float q[4], floa
     *jump = b->jump;
     return 1;
 }
-// Where its copy belongs this frame. 0: nothing to show it from.
+// Where its copy belongs this frame. 0: nothing to show it from, it is left to itself.
 static inline int en_show(EnSession *s, EnRec *r, uint64_t ms, float pos[3], float q[4]) {
     if (!en_theirs(s, r) || !s->clock[r->owner].have) return 0;
+    if (en_dist(s, s->me, r->pos) > EN_RANGE_M + 15) { en_unshow(r); return 0; }   // too far for poses: its own AI has it till this player comes nearer
     const EnClock *c = &s->clock[r->owner];
     double lag = c->delay > r->gap * 1.4 ? c->delay : fmin(r->gap * 1.4, EN_DELAY_MAX_MS), t = (double)ms - en_clock_off(c) - lag;
     float at[3], aq[4], vel[3];

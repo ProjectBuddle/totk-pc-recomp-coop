@@ -29,11 +29,11 @@ static inline uint64_t ob_hash(uint64_t h, const char *s, size_t n) {
 static inline size_t ob_field(const char *s, size_t n, int f, size_t *len) {   // the f-th word of a line (0: the letter)
     size_t i = 0;
     for (; f > 0 && i < n; f--) {
-        while (i < n && s[i] != ' ') i++;
+        while (i < n && s[i] != ' ' && s[i] != '\t') i++;
         if (i < n) i++;
     }
     size_t j = i;
-    while (j < n && s[j] != ' ' && s[j] != '\n') j++;
+    while (j < n && s[j] != ' ' && s[j] != '\t' && s[j] != '\n') j++;
     *len = j - i;
     return i;
 }
@@ -49,16 +49,22 @@ static inline uint64_t ob_words(char kind, const char *s, size_t n, const int *f
 // *also: a second key whose waiting line it replaces too
 static inline uint64_t ob_key(const char *s, size_t n, uint64_t *also) {
     *also = 0;
-    if (n < 4 || s[1] != ' ') return 0;
+    if (n < 4 || (s[1] != ' ' && s[1] != '\t')) return 0;
     switch (s[0]) {
-    case 'P': return ob_words('P', s, n, (int[]){1}, 1);                       // a player: P <id> ...
+    case 'P': {                                                                // a player: P<tab><id> ...
+        size_t bones;   // every second one brings the skeleton (word 11): one without doesn't replace that
+        ob_field(s, n, 11, &bones);
+        if (!bones) return ob_words('P', s, n, (int[]){1}, 1);
+        *also = ob_words('P', s, n, (int[]){1}, 1);
+        return ob_words('B', s, n, (int[]){1}, 1);
+    }
     case 'y': return s[3] == ' ' ? 0 : ob_words('y', s, n, (int[]){1, 11}, 2);   // a thing: y <key> <time> <3> <4> <rest> <id>; not "y e"
     case 'j': return s[2] == 'p' ? ob_words('j', s, n, (int[]){2, 3}, 2) : 0;  // a shot in flight: j p <owner> <shot>
     case 'F': return ob_words('F', s, n, (int[]){1, 2, 3, 4}, 4);              // an enemy's thing: F <owner> <enemy> <number> <name>
     case 'H': return ob_words('H', s, n, (int[]){2, 3, 4}, 3);                 // damage in all: H <to> <from> <enemy> <gen>
     case 'E':                                                                  // an enemy: E p|s <to> <from> <enemy>
         if (s[2] == 'p') return ob_words('p', s, n, (int[]){3, 4}, 2);
-        if (s[2] == 's') { *also = ob_words('p', s, n, (int[]){3, 4}, 2); return ob_words('s', s, n, (int[]){3, 4}, 2); }
+        if (s[2] == 's') { *also = ob_words('p', s, n, (int[]){3, 4}, 2); return ob_words('s', s, n, (int[]){2, 3, 4}, 3); }   // (one to fewer players doesn't stand for one to more)
         return 0;
     }
     return 0;

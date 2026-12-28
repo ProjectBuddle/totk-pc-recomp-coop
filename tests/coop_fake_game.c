@@ -291,7 +291,7 @@ int main(int argc, char **argv) {
     if (g_role == 1) {
         RelayHooks h = {.log = rt_log, .joined = host_joined, .left = host_left, .line = host_line};
         pthread_t t;
-        if (!relay_init(&h, 1, 3, 1000, 0, RELAY_HOST_REF) || pthread_create(&t, NULL, serve, &port)) return 1;
+        if (!relay_init(&h, 1, 3, 0, RELAY_HOST_REF) || pthread_create(&t, NULL, serve, &port)) return 1;
         g_id = 0;
     }
     static Cpu cpu;

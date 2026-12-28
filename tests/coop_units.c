@@ -1534,9 +1534,17 @@ static int put_text(Outbox *o, const char *s) { return ob_put(o, s, strlen(s), 1
 static void outbox_newest_pose(void) {
     static Outbox o;
     static char t[4096];
-    CHECK(put_text(&o, "P 1 a\nD 11\nP 2 a\nP 1 b\nW\t1\tx\nP 1 c\nW\t1\ty\n"));
-    CHECK(outbox_text(&o, t) == o.bytes && !strcmp(t, "D 11\nP 2 a\nW\t1\tx\nP 1 c\nW\t1\ty\n"));
+    CHECK(put_text(&o, "P\t1\ta\nD 11\nP\t2\ta\nP\t1\tb\nW\t1\tx\nP\t1\tc\nW\t1\ty\n"));
+    CHECK(outbox_text(&o, t) == o.bytes && !strcmp(t, "D 11\nP\t2\ta\nW\t1\tx\nP\t1\tc\nW\t1\ty\n"));
     CHECK(o.replaced == 2);
+    ob_clear(&o);
+    // every second player line brings the skeleton: the one after it doesn't take its place, the next one with bones takes both
+    put_text(&o, "P\t1\t1\t0\t0\t0\tq\ta\tv\tc\te\tBONES\tg\th\tw\nP\t1\t2\t0\t0\t0\tq\ta\tv\tc\te\t\tg\th\tw\n");
+    outbox_text(&o, t);
+    CHECK(strstr(t, "P\t1\t1") && strstr(t, "P\t1\t2") > strstr(t, "P\t1\t1"));
+    put_text(&o, "P\t1\t3\t0\t0\t0\tq\t\tv\tc\te\tBONES\tg\th\tw\n");
+    outbox_text(&o, t);
+    CHECK(!strstr(t, "P\t1\t1") && !strstr(t, "P\t1\t2") && strstr(t, "P\t1\t3"));
     ob_clear(&o);
     // a thing's pose by its key and sender; its end stays, and what came before the end is not put after it
     put_text(&o, "y aa 1.0 1 2 3 0 0 0 1 0 1 c 0 0\ny e aa 1 1\ny aa 2.0 1 2 3 0 0 0 1 0 2 c 0 0\ny aa 3.0 1 2 3 0 0 0 1 0 2 c 0 0\n");
@@ -1596,7 +1604,7 @@ static void outbox_socket(void) {   // through a socket that takes little at a t
     char l[4096];
     srand(5);
     for (int f = 0; f < 4000; f++) {
-        for (int i = 0; i < 3; i++) snprintf(l, sizeof l, "P %d %d %.*s\n", i, f, rand() % 2900, pad), CHECK(put_text(&o, l));
+        for (int i = 0; i < 3; i++) snprintf(l, sizeof l, "P\t%d\t%d\t%.*s\n", i, f, rand() % 2900, pad), CHECK(put_text(&o, l));
         if (f % 7 == 0) snprintf(l, sizeof l, "D %d\n", important++), CHECK(put_text(&o, l));
         CHECK(ob_send(&o, fd[0], NULL) >= 0);
         if (rand() % 3 == 0) { ssize_t k = recv(fd[1], got + have, (size_t)(rand() % 3000 + 1), 0); if (k > 0) have += (size_t)k; }
@@ -1613,7 +1621,7 @@ static void outbox_socket(void) {   // through a socket that takes little at a t
         *e = 0;
         int a = -1, b = -1;
         if (*s == 'D') CHECK(atoi(s + 2) == next), next++;
-        else if (sscanf(s, "P %d %d", &a, &b) == 2 && a >= 0 && a < 3) CHECK(b > newest[a]), newest[a] = b, CHECK(strspn(strrchr(s, ' ') + 1, "x") == strlen(strrchr(s, ' ') + 1));
+        else if (sscanf(s, "P\t%d\t%d", &a, &b) == 2 && a >= 0 && a < 3) CHECK(b > newest[a]), newest[a] = b, CHECK(strspn(strrchr(s, '\t') + 1, "x") == strlen(strrchr(s, '\t') + 1));
         else CHECK(!"a cut line");
     }
     CHECK(next == important && newest[0] == 3999 && newest[2] == 3999);

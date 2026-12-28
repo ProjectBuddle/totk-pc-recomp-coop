@@ -26,7 +26,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { SERVER_PLAYERS = 4, DEFAULT_PORT = 5578, HIT_MAX = 1000000 /* coop.c LIFE_MAX */ };
+enum { SERVER_PLAYERS = 4, DEFAULT_PORT = 5578 };
 
 #ifdef _WIN32
 // TASK-150, Windows: Ctrl-C, Ctrl-Break (the server app's Stop sends CTRL_BREAK_EVENT to the server's process group) and the
@@ -128,7 +128,7 @@ int main(int argc, char **argv) {
 #endif
     if (stdin_ctl && !coop_thread_detached(stdin_main, NULL)) { server_log("coop server: no stdin thread"); return 1; }
     RelayHooks h = {.log = server_log};   // no game: no line hook (H lines for player 0 are dropped), plain threads
-    if (!relay_init(&h, 1, SERVER_PLAYERS, HIT_MAX, 0, RELAY_ELECT_REF)) { server_log("coop server: out of memory"); return 1; }
+    if (!relay_init(&h, 1, SERVER_PLAYERS, 0, RELAY_ELECT_REF)) { server_log("coop server: out of memory"); return 1; }
     server_log("coop server: co-op version %d, listening on port %d for up to %d players (ids 1..%d); the first to join is "
                "the world reference (clock, weather, Blood Moon)", COOP_PROTO, port, SERVER_PLAYERS, SERVER_PLAYERS);
     if (state && *state) {   // TASK-118: the beaten list survives a restart

@@ -2,7 +2,7 @@
 // x0 the Shooter, x1 the pool slot (the projectile's link at +0x20), x3 and x5 the launch's two vectors and w4 a flag; the slot
 // keeps them at +0x7c, +0xa0 and bit 3 of +0xd9, and the projectile flies from them by itself. So a copy given its owner's three
 // arguments fires its owner's shot: nothing is steered in flight.
-//   "j s <owner> <shot> <enemy> <flag> <vec3> <vec3> <name>"   an enemy the owner simulates fired
+//   "j s <owner> <shot> <enemy> <flag> <vec3> <vec3> <name>"   an enemy the owner runs fired (<enemy>: its key in the "E" lines)
 //   "j p <owner> <shot> <x> <y> <z> <3x3>"                     a ball in flight (for games that show a stand-in)
 //   "j e <owner> <shot> <x> <y> <z> <why>"                     it ended (back in its pool; why as coop_shot_why, 0 unknown)
 // Pairing (coop_shots.h): the copy's own shot takes the waiting owner's arguments; one fired before its owner's, or never fired by
@@ -32,15 +32,15 @@ static __thread struct { uint64_t copy, made; ShotLine s; } t_eshot;
 static __thread int t_eshot_place = -1;                  // the owner's shot the launch now running stands for
 
 // The copy's thing of that name already flies where its owner's does ("F" lines: a rock let go of by hand). Under g_lock.
-static int eshot_is_part(unsigned long long enemy, const char *name, double t) {
-    for (int k = 0; k < FLUX_BLOCKS; k++)
-        if (g_flux[k].enemy == enemy && g_flux[k].local && t - g_flux[k].seen < 0.5 && !strcmp(g_flux[k].part, name)) return 1;
+static int eshot_is_part(int owner, unsigned long long enemy, const char *name, double t) {
+    for (int k = 0; k < PART_POSES; k++)
+        if (g_part[k].owner == owner && g_part[k].enemy == enemy && g_part[k].local && t - g_part[k].seen < 0.5 && !strcmp(g_part[k].part, name)) return 1;
     return 0;
 }
-// The mirror this shooter is the copy of, when its shots follow the owner's. Under g_lock.
-static Mirror *eshot_mirror(uint64_t shooter, double t) {
-    Mirror *m = mirror_of(shooter);
-    return m && !boss_local(m->name) && t - m->seen < 3 ? m : NULL;
+// The enemy this shooter shows, when its shots follow its owner's. Under g_lock.
+static EnRec *eshot_copy(uint64_t shooter) {
+    EnRec *r = enemy_copy(shooter);
+    return r && !r->boss && plat_now_ms() - r->heard_ms < 3000 ? r : NULL;
 }
 // The arguments are pointed at our own vectors, never written through: without an aim the game passes its constant zero vector
 // (main+0x2d027bc). The launch copies them into the slot.
@@ -60,9 +60,9 @@ static void eshot_before(uint64_t shooter, uint64_t slot, uint64_t *start, uint6
     if (!proj || !actor_name(proj, name) || shot_kind(name) == SHOT_NONE) return;
     double t = now_s();
     plat_mutex_lock(&g_lock);
-    Mirror *m = eshot_mirror(shooter, t);
-    if (m && !eshot_is_part(m->host_id, name, t)) {
-        int k = shot_fired(&g_eshots, m->from, m->host_id, name, t);
+    const EnRec *m = eshot_copy(shooter);
+    if (m && !eshot_is_part(m->owner, m->key, name, t)) {
+        int k = shot_fired(&g_eshots, m->owner, m->key, name, t);
         if (k >= 0) {
             memset(&g_eshot_in[k], 0, sizeof g_eshot_in[k]);
             eshot_take_args(&g_eshots.in[k].s, start, aim, flag), t_eshot_place = k;
@@ -105,11 +105,14 @@ static int eshot_after(uint64_t shooter, uint64_t slot, const float start[3], co
         return 1;
     }
     float p[3];
-    if (boss_local(en) || boss_part_name(en) || !rd(shooter + POS_AT, p, 12) || solo_pos(p) >= 0 || !enemy_mine(shooter)) return 1;
-    ShotLine s = {.owner = my_id(), .kind = shot_kind(name), .flag = flag, .enemy = shooter};
+    if (boss_local(en) || boss_part_name(en) || !rd(shooter + POS_AT, p, 12) || solo_pos(p) >= 0) return 1;
+    ShotLine s = {.kind = shot_kind(name), .flag = flag};
     memcpy(s.start, start, 12), memcpy(s.aim, aim, 12), snprintf(s.name, sizeof s.name, "%.39s", name);
     char line[320];
     plat_mutex_lock(&g_lock);
+    const EnRec *r = enemy_rec(shooter);
+    if (!r || !en_mine(&g_en, r)) { plat_mutex_unlock(&g_lock); return 1; }
+    s.owner = g_en.me, s.enemy = r->key;
     int k = 0, old = 0;
     while (k < ESHOT_OWN && g_eshot_own[k].id) old = g_eshot_own[k].at < g_eshot_own[old].at ? k : old, k++;
     if (k == ESHOT_OWN) k = old;
@@ -139,7 +142,7 @@ static void eshot_end(uint64_t actor) {
     for (int k = 0; k < ESHOT_OWN; k++)
         if (g_eshot_own[k].id && g_eshot_own[k].ref.actor == actor && rd(actor + POS_AT, p, 12)) eshot_end_line(k, p);
 }
-// The send threads: our balls in flight. Under g_lock.
+// Our balls in flight. Under g_lock.
 static size_t eshot_lines(char *out, size_t cap) {
     size_t len = 0;
     double t = now_s();
@@ -220,11 +223,9 @@ static void eshots_tick(Cpu *c, double t) {
         if (!q->state) { __atomic_store_n(&g_eshot_snap[k], 0, __ATOMIC_RELAXED); continue; }
         if (q->state == SHOT_WAITS && q->s.kind == SHOT_ARROW) waiting = 1;
         if (shot_due(q, t) && q->s.kind == SHOT_BALL) {
-            const Mirror *m = NULL;
-            for (int j = 0; j < g_nmirror && !m; j++)
-                if (g_mirror[j].host_id == q->s.enemy && g_mirror[j].from == q->s.owner && g_mirror[j].local) m = &g_mirror[j];
-            if (!m || boss_local(m->name)) { q->state = SHOT_FREE; continue; }   // its enemy isn't shown here
-            if (eshot_is_part(q->s.enemy, q->s.name, t)) { q->state = SHOT_SHOWN; continue; }
+            const EnRec *m = enemy_shown(q->s.owner, q->s.enemy);
+            if (!m || m->boss) { q->state = SHOT_FREE; continue; }   // its enemy isn't shown here
+            if (eshot_is_part(q->s.owner, q->s.enemy, q->s.name, t)) { q->state = SHOT_SHOWN; continue; }
             if (!g_eshot_in[k].have_pose || solo_pos(g_eshot_in[k].at) >= 0) continue;
             int f = 0;
             while (f < ITEMS_MAX && g_icopy[f].seen > 0) f++;
@@ -264,15 +265,14 @@ static void eshots_tick(Cpu *c, double t) {
 #define BOW_PREPARE 0x7001b75888ull
 static void eshot_ai_step(Cpu *c, uint64_t actor) {
     if (!g_eshot_waiting || !eshots_on()) return;
-    double t = now_s();
+    double t = now_s(), at = 0;
     ShotLine s;
-    double at = 0;
     int k = -1;
     plat_mutex_lock(&g_lock);
-    Mirror *m = eshot_mirror(actor, t);
+    const EnRec *m = eshot_copy(actor);
     if (m)
         for (int i = 0; i < SHOTS_IN; i++)
-            if (g_eshots.in[i].s.kind == SHOT_ARROW && shot_due(&g_eshots.in[i], t) && g_eshots.in[i].s.enemy == m->host_id && g_eshots.in[i].s.owner == m->from &&
+            if (g_eshots.in[i].s.kind == SHOT_ARROW && shot_due(&g_eshots.in[i], t) && g_eshots.in[i].s.enemy == m->key && g_eshots.in[i].s.owner == m->owner &&
                 (k < 0 || g_eshots.in[i].at < at))
                 k = i, at = g_eshots.in[i].at, s = g_eshots.in[i].s;
     plat_mutex_unlock(&g_lock);

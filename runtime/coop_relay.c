@@ -6,7 +6,8 @@
 //   - the routed line types (ROUTED) go on to every other player as they came; object/map lines (O U R B J i d) only to
 //     players in the line's map or whose map isn't known (TASK-019); a B (map) or f (ground) line goes nowhere unless it
 //     is about the sender's own id;
-//   - an H line (a hit on an enemy, TASK-047) goes to the enemy's owner only; owner 0 is the hosting game's;
+//   - the enemies' lines (E, H) go to the players they name (line_for), the ones who are near or need to know;
+//   - a line that names its sender (line_from) must name the player it came from;
 //   - each routed line is then handed to the hosting game (hooks.line), which is what the host did with it before;
 //   - TASK-117: the world reference (coop_relay.h): C and K lines only from it, to everyone else; r lines (rests) only to it;
 //     a "c" line names it to everyone at each join and leave. A server names the oldest version-checked player.
@@ -45,7 +46,7 @@ enum {
     IN_BUF = 65536, LINE_MAX_ = 8192,
 };
 #define MAP_KNOWN_S 10.0    // a player's map is taken as known this long after its last B line (coop.c's MAP_KNOWN_S)
-#define ROUTED "PWGAMOSUQRVNBDJEFLTZibyzwgvfqekjd" // the line types passed on (e: cutscenes, k: battery pool, j: enemies' shots, d: dialogue)
+#define ROUTED "PWGAMOSUQRVNBDJEFHLTibyzwgvfqekjd" // the line types passed on (e: cutscenes, k: battery pool, j: enemies' shots, d: dialogue)
 #define OBJECT_LINES "OURBJid"                  // of those, the ones that go only to players in the line's map
 
 typedef struct {
@@ -72,7 +73,7 @@ typedef struct {
 
 static RelayHooks g_h;
 static Conn g_conn[MAX_CONNS];
-static int g_first_id = 1, g_max = 3, g_hit_max = 1000000, g_send_all;
+static int g_first_id = 1, g_max = 3, g_send_all;
 static coop_mutex g_maplk = COOP_MUTEX_INIT;
 // the last joins, leaves and refusals, for the status port (g_maplk)
 enum { EVENTS = 20 };
@@ -121,12 +122,12 @@ static int spawn(void (*fn)(void *), void *arg, const char *name) {
     return coop_thread_detached(fn, arg);   // the server: a plain detached thread
 }
 
-int relay_init(const RelayHooks *hooks, int first_id, int max_conns, int hit_max, int map_send_all, int ref) {
+int relay_init(const RelayHooks *hooks, int first_id, int max_conns, int map_send_all, int ref) {
     g_h = *hooks;
     g_ref_host = ref == RELAY_HOST_REF, g_ref = g_ref_host ? 0 : -1, g_ref_bm = g_ref_gen = 0;
     if (!cache_init(!g_ref_host)) return 0;   // TASK-118: a server keeps the catch-up
     g_first_id = first_id, g_max = max_conns < 1 ? 1 : max_conns > MAX_CONNS ? MAX_CONNS : max_conns;
-    g_hit_max = hit_max, g_send_all = map_send_all;
+    g_send_all = map_send_all;
     g_started = (long long)time(NULL);
     for (int i = 0; i < g_max; i++)
         if (!g_conn[i].made) coop_mutex_init(&g_conn[i].lk), coop_wake_init(&g_conn[i].wake), g_conn[i].made = 1;
@@ -886,6 +887,29 @@ static void own_look(Conn *c, const char *line) {
     coop_mutex_unlock(&g_maplk);
 }
 
+// Which player a line says it is from: -1 a kind that doesn't say, -2 one that should and doesn't. "g" and "y" have their own readers
+// (coop_build.h), "B" and "f" are looked at where they are routed.
+static int line_from(const char *s) {
+    char t = 0;   // what must follow the number's word: these kinds have more words
+    int id = -2, k;
+    switch (s[0]) {
+    case 'P': case 'W': k = sscanf(s + 1, "\t%d%c", &id, &t); break;
+    case 'F': k = sscanf(s + 1, " %d%c", &id, &t); break;
+    case 'H': k = sscanf(s + 1, " %*x %d%c", &id, &t); break;
+    case 'E': k = sscanf(s + 1, " %*c %*x %d%c", &id, &t); break;
+    case 'j': case 'e': k = sscanf(s + 1, " %*c %d%c", &id, &t); break;
+    case 'd': k = sscanf(s + 1, " %*c %d", &id); t = '\t'; break;   // ("d e <id>" ends there)
+    case 'w': k = sscanf(s + 1, " %*c %*x %d", &id); t = '\t'; break;
+    default: return -1;
+    }
+    return k >= 1 && id >= 0 && (t == ' ' || t == '\t') ? id : -2;
+}
+// The players an enemy line is for: "E <kind> <mask> ..", "H <mask> ..", one bit a player.
+static unsigned line_for(const char *s) {
+    unsigned to = 0;
+    return sscanf(s, s[0] == 'E' ? "E %*c %x" : "H %x", &to) == 1 ? to : 0;
+}
+
 static void conn_main(void *arg) {
     Conn *c = arg;
     coop_sock fd = c->fd;
@@ -965,10 +989,18 @@ static void conn_main(void *arg) {
             } else if (g_cache_on && !strcmp(s, "G!")) {   // TASK-118: the first player's snapshot is whole
                 cache_seeded(c);
             } else if (*s == 'D' && dead_line_shrine(s)) {   // TASK-157: an older game's D for a shrine enemy: dropped (no cache: a hosting game)
-            } else if ((*s == 'g' && cb_line_from(s) != c->id) || (*s == 'y' && cb_pose_from(s) != c->id)) {
-                // glue, holds, clocks: whole, sensible, and its own; poses and ends: its own (coop_build.h)
+            } else if ((*s == 'g' && cb_line_from(s) != c->id) || (*s == 'y' && cb_pose_from(s) != c->id) || (line_from(s) != -1 && line_from(s) != c->id)) {
+                // glue, holds, clocks: whole, sensible, and its own (coop_build.h); the others: its own. (A game sends as player 1
+                // until it knows its number, on a slow line for a moment.)
                 static int said;
-                if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 10) event("coop: player %d: a build line that makes no sense dropped", c->id);
+                if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 10) event("coop: player %d: a '%c' line that makes no sense or names another player dropped", c->id, *s);
+            } else if ((*s == 'E' || *s == 'H') && len + 2 < LINE_MAX_) {
+                unsigned to = line_for(s);
+                memcpy(line, s, len), line[len] = '\n';
+                for (int i = 0; i < g_max; i++)
+                    if (conn_live(&g_conn[i]) && g_conn[i].id != c->id && (to >> g_conn[i].id & 1)) put(&g_conn[i], line, len + 1);
+                line[len] = 0;
+                if ((to & 1) && g_h.line) g_h.line(c->id, line, len);
             } else if (*s && strchr(ROUTED, *s) && len + 2 < LINE_MAX_) {
                 memcpy(line, s, len), line[len] = '\n';   // on to the others as it came (objects: to those in its map)
                 int own = (*s != 'B' && *s != 'f') || atoi(s + 2) == c->id;   // a map / ground line for another id: dropped
@@ -989,18 +1021,6 @@ static void conn_main(void *arg) {
                 if (own && *s == 'B') own_map(c, line);
                 if (*s == 'W' && atoi(s + 2) == c->id) own_look(c, line);
                 if (own && g_h.line) g_h.line(c->id, line, len);
-            } else if (*s == 'H') {   // TASK-047: a hit on an enemy; "H <id> <damage> [owner]" (no owner: an older game's, player 0's)
-                unsigned long long eid;
-                int dmg, owner = 0;
-                if (sscanf(s, "H %llx %d", &eid, &dmg) == 2 && dmg > 0 && dmg <= g_hit_max) {
-                    sscanf(s, "H %*x %*d %d", &owner);
-                    if (owner > 0 && owner != c->id) {   // another player's enemy: passed on to it as it came
-                        if (len + 2 < LINE_MAX_) memcpy(line, s, len), line[len] = '\n', relay_to(owner, line, len + 1);
-                    } else if (owner == 0 && g_h.line) {
-                        memcpy(line, s, len + 1);
-                        g_h.line(c->id, line, len);
-                    }
-                }
             }
             s = nl + 1;
         }

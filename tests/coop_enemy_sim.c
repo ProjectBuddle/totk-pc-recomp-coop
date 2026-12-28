@@ -141,12 +141,12 @@ static void frame(Game *g) {
             else if (a->loaded && d > LOAD_M + 20) actor_unload(g, f);
         } else {
             EnRec *r = g_foe[f].key ? en_find(s, 0, g_foe[f].key) : NULL;
-            if (!a->loaded && r && en_theirs(s, r) && dist3(r->pos, g->pos) < 100) actor_load(g, f, r->pos, FULL), a->copy = 1;
+            if (!a->loaded && r && en_theirs(s, r) && dist3(r->pos, g->pos) < 100) actor_load(g, f, r->pos, FULL), a->copy = 1, a->r ? a->r->copy = 1 : 0;
             else if (a->loaded && dist3(a->pos, g->pos) > EN_RANGE_M) actor_unload(g, f);
         }
         if (!a->loaded || !a->r) continue;
         EnRec *r = a->r;
-        if (r->key != g_foe[f].key || !r->used) { a->r = en_seen(s, g_foe[f].placed, g_foe[f].key, "Enemy_Test", a->pos, (float[4]){0, 0, 0, 1}, a->life, FULL, ms); continue; }
+        if (r->key != g_foe[f].key || !r->used) { a->r = en_seen(s, g_foe[f].placed, g_foe[f].key, "Enemy_Test", a->pos, (float[4]){0, 0, 0, 1}, a->life, FULL, ms); if (a->r) a->r->copy = (uint8_t)a->copy; continue; }
         int want = en_life(s, r, a->life, ms);
         a->life = want;
         if (a->life <= 0) { a->deaths++, beat(g, f), en_gone(s, r, ms), a->loaded = 0, a->r = NULL; continue; }
@@ -407,7 +407,7 @@ static void t_blood_moon(void) {   // beaten, back again as a new life; nothing 
     en_line(g_g[0].s, old, g_g[1].id, ms_of(&g_g[0])), run(1000);
     same_end(f, 75, "an old hit");
     int o = owner_seen(f);
-    snprintf(old, sizeof old, "E s 1f %d p%016llx 1 500 1 0 0 0 5 0 0 0 1 7 Enemy_Test 0 90 9 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;", g_g[1].id,
+    snprintf(old, sizeof old, "E s 1f %d p%016llx 1 500 1 0 0 0 5 0 0 0 1 7 Enemy_Test 0 90 9 0 0 0 0 0 0 -1 - -9 -9 -9 ;", g_g[1].id,
              (unsigned long long)g_foe[f].key);
     CHECK(en_line(g_g[0].s, old, g_g[1].id, ms_of(&g_g[0])), "an old claim, late: a whole line"), run(1000);
     snprintf(old, sizeof old, "E x 1f %d p%016llx 1 500 k 90 9 0 0 0 0 90 ;", g_g[1].id, (unsigned long long)g_foe[f].key);
@@ -440,7 +440,7 @@ static void t_table_full(void) {   // more enemies than records: what this game 
     EnSession *s = g_g[1].s;
     char l[EN_LINE];
     for (int i = 0; i < 1000; i++) {
-        snprintf(l, sizeof l, "E s 1f %d p%016x 1 1 %d 0 500 0 500 0 0 0 1 7 Enemy_Many 0 50 0 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;", g_g[0].id, 0x1000 + i, 5000 + i);
+        snprintf(l, sizeof l, "E s 1f %d p%016x 1 1 %d 0 500 0 500 0 0 0 1 7 Enemy_Many 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;", g_g[0].id, 0x1000 + i, 5000 + i);
         CHECK(en_line(s, l, g_g[0].id, ms_of(&g_g[1])), "line %d refused", i);
     }
     int f = foe(5, 5, 0);
@@ -466,15 +466,15 @@ static void t_bad_lines(void) {
         CHECK(!en_line(s, l, from, ms), "cut at %zu: %s", k, l);
     }
     static const char *const bad[] = {
-        "E s 1f %d pf00d000000000000 1 9 5000 0 nan 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 1e30 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 0 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Weapon_Test 0 50 0 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Te/st 0 50 0 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 -50 0 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 99999999 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 nan 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 1e30 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 0 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Weapon_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Te/st 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 -50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 99999999 0 -1 - -9 -9 -9 ;",
         "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 5000 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
-        "E s 1f %d f00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
+        "E s 1f %d f00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
         "E p 1f %d pf00d000000000000 1 1 5000 0 0 inf 0 0 0 0 1 0 ;", "E x 1f %d pf00d000000000000 1 1 z 50 0 0 0 0 0 0 ;",
         "E q 1f %d pf00d000000000000 1 1 ;", "H 1f %d pf00d000000000000 1 -5 ;", "H 1f %d pf00d000000000000 1 5", "H 1f %d pf00d000000000000 1 5 ; 6",
         "E  1f %d", "E", "H", "E s", "" };
@@ -508,7 +508,7 @@ static void note_line(void *ctx, uint32_t to, const char *line, size_t n) { (voi
 static int said(const char *start) { int k = 0; for (int i = 0; i < g_nsaid; i++) k += !strncmp(g_said[i], start, strlen(start)); return k; }
 static EnRec *hear(EnSession *s, int from, int epoch, int life_base, int d0, int d1, int d2, uint64_t ms) {
     char l[EN_LINE];
-    snprintf(l, sizeof l, "E s 1f %d p00000000000000aa 1 %d %llu 0 5 0 5 0 0 0 1 7 Enemy_Test 0 %d 0 %d %d %d 0 0 0 -1 -1 -1 -1 -1 -1 - -9 -9 -9 ;", from, epoch,
+    snprintf(l, sizeof l, "E s 1f %d p00000000000000aa 1 %d %llu 0 5 0 5 0 0 0 1 7 Enemy_Test 0 %d 0 %d %d %d 0 0 0 -1 - -9 -9 -9 ;", from, epoch,
              (unsigned long long)ms, life_base, d0, d1, d2);
     CHECK(en_line(s, l, from, ms), "%s", l);
     return en_find(s, 1, 0xaa);
@@ -544,6 +544,31 @@ static void t_stall_is_no_leave(void) {   // six seconds without any line: the o
     for (int i = 0; i < g_n; i++) g_g[i].stall_until = g_now + 6000;
     run(12000);
     CHECK(owner_seen(f) == g_g[0].id && g_g[0].a[f].r->epoch == e, "owner %d", owner_seen(f));
+}
+static void t_twin_given_up(void) {   // two games made the same one (a nest's): one gives its own up, and no copy of that is left or goes on
+    all_join(), run(4000);
+    int keep = spawned(&g_g[0], 5, 5, 2), drop = spawned(&g_g[1], 6, 5, 2);
+    run(1500);
+    CHECK(g_g[0].a[drop].loaded && g_g[1].a[keep].loaded, "each shows the other's first");
+    uint64_t was = g_foe[drop].key;
+    en_drop(g_g[1].s, g_g[1].a[drop].r), g_g[1].a[drop].r = NULL, g_g[1].a[drop].loaded = 0;
+    run(1500);
+    for (int i = 0; i < g_n; i++) {
+        EnRec *r = en_find(g_g[i].s, 0, was);
+        CHECK(!r || (r->end == EN_RELEASED && !en_mine(g_g[i].s, r)), "game %d still has it: end %d, owner %d", i, r ? r->end : -1, r ? r->owner : -1);
+        CHECK(!g_g[i].a[drop].loaded && g_g[i].a[keep].loaded, "game %d: the one kept only", i);
+    }
+    CHECK(owner_seen(keep) == g_g[0].id, "owner %d", owner_seen(keep));
+}
+static void t_life_known_late(void) {   // an enemy whose life can't be read in its first frames: it still counts from then on
+    static EnSession s;
+    float p[3] = {0, 0, 0}, q[4] = {0, 0, 0, 1};
+    memset(&s, 0, sizeof s), en_init(&s, 7), en_join(&s, 0, 1000);
+    EnRec *r = en_seen(&s, 1, 0x77, "Enemy_X", p, q, -1, 0, 1000);
+    for (uint64_t t = 1000; t < 6000; t += 16) en_tick(&s, t);
+    CHECK(en_mine(&s, r) && en_left(r) < 0, "unknown so far: %d", en_left(r));
+    en_life(&s, r, 120, 6000), en_life(&s, r, 90, 6016);
+    CHECK(en_left(r) == 90, "after a hit of 30: %d", en_left(r));
 }
 static void t_moved_at_once(void) {   // an enemy that vanishes and stands elsewhere is not walked across
     int f = foe(0, 5, 0);
@@ -624,7 +649,7 @@ static void t_an_hour(void) {   // an hour of everything at random on a changing
 #define T(n) {#n, t_##n}
 static const struct { const char *name; void (*fn)(void); } kTests[] = {
     T(lan_places), T(bad_places), T(first_claim), T(walk_away), T(owner_leaves), T(owner_loads), T(owner_dies), T(hits_count_once), T(killed_by_two),
-    T(kill_at_hand_over), T(late_join), T(blood_moon), T(reused_place), T(maker_goes), T(table_full), T(bad_lines), T(dead_while_away), T(by_hand), T(stall_is_no_leave),
+    T(kill_at_hand_over), T(late_join), T(blood_moon), T(reused_place), T(maker_goes), T(table_full), T(bad_lines), T(dead_while_away), T(by_hand), T(stall_is_no_leave), T(twin_given_up), T(life_known_late),
     T(moved_at_once), T(boss_fills_up), T(an_hour) };
 int main(int argc, char **argv) {
     for (size_t i = 0; i < sizeof kTests / sizeof *kTests; i++) {
