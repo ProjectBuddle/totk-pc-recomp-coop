@@ -5,6 +5,12 @@
 #include <math.h>
 #include <string.h>
 
+// n numbers of another player's line that make sense: finite and no larger than `most`. (sscanf also takes "nan" and "inf".)
+static inline int sane3(const float *v, int n, float most) {
+    for (int i = 0; i < n; i++) if (!(fabsf(v[i]) <= most)) return 0;
+    return 1;
+}
+#define WORLD_M 50000.0f   // farther out there is no world
 static inline float dist3(const float a[3], const float b[3]) {
     float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
     return sqrtf(x * x + y * y + z * z);

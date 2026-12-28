@@ -12,7 +12,7 @@
 void coop_time_people(int others, int shared);   // coop.c, once a frame: how many others are here (-1: no session), and whether all of them are in this player's scene
 int coop_time_others(void);                      // any thread: that number
 int coop_time_on(void);                          // TOTK_COOP_WORLD_TIME is not 0
-void coop_pause_watch(void);                     // coop_pause.c, once a frame (game thread): a log line when a pause that stops the world begins or ends
+uint64_t coop_pause_watch(void);                 // coop_pause.c, once a frame (game thread): how long the world has stood still, ms (0 it runs); logs when that begins and ends
 int coop_cutscene_all_in(uint32_t others);       // coop_cutscene.c: every one of these players (bits) is in the shared scene or video this player is in
 int coop_pause_wanted(void);                               // TOTK_COOP set and TOTK_COOP_MENU_PAUSE not 1
 int coop_pause_table_wanted(void);                         // that, or Recall and Autobuild not stopping the world (TOTK_COOP_WORLD_TIME)

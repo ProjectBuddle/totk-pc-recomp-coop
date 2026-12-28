@@ -34,7 +34,7 @@ typedef struct {
     double pin_at;               // clinging since (its pose pinned), 0 not; the hook's count for it then; logged
     uint32_t pin_hits;
     int pin_said;
-    double ai_at;                // when its AI was last read (mine)
+    double ai_at, hands_at;      // when its AI, and what it holds, was last read (mine)
     const char *form_set;        // the owner's form and brain verb last taken here (a copy)
     int brain_set;
     double form_off, brain_off;  // since when it is in another than its owner's (rule_ai_ask)
@@ -355,9 +355,9 @@ static void enemies_pair(uint64_t ms) {
 static int enemy_wanted(const EnRec *r, EnHere *h, const float *me, double t, uint64_t ms) {
     if (!r->used || r->here || !en_theirs(&g_en, r) || r->boss || en_left(r) == 0 || solo_pos(r->pos) >= 0) return 0;
     if (h->key != r->key) memset(h, 0, sizeof *h), h->key = r->key;
-    if (!me || dist3(me, r->pos) > EN_COPY_NEAR_M || ms - r->heard_ms > 3000) { h->near_ms = 0; return 0; }
+    if (!me || dist3(me, r->pos) > EN_COPY_NEAR_M || en_ago(ms, r->heard_ms) > 3000) { h->near_ms = 0; return 0; }
     if (!h->near_ms) h->near_ms = ms;
-    if (ms - h->near_ms < EN_COPY_WAIT_MS || (g_reload_t >= 0 && t - g_reload_t < RELOAD_SPAWN_WAIT_S)) return 0;
+    if (en_ago(ms, h->near_ms) < EN_COPY_WAIT_MS || (g_reload_t >= 0 && t - g_reload_t < RELOAD_SPAWN_WAIT_S)) return 0;
     if (r->placed && (dead_has(r->key) || !beaten_in_this_save(r->key))) {
         if (!h->waits_said) h->waits_said = 1, rt_log("coop: %s (player %d's, placement %016llx): waiting for this world's own to load", r->name, r->owner, (unsigned long long)r->key);
         return 0;
@@ -367,8 +367,11 @@ static int enemy_wanted(const EnRec *r, EnHere *h, const float *me, double t, ui
             if (g_en_actor[k] && g_en.e[k].used && g_en.e[k].maker == r->maker) return 0;
     return 1;
 }
+static void spawn_hands(const char *hands);   // below
+static uint64_t eu_dyn_piece(uint64_t eu, int slot);   // coop.c: an EquipmentUser's piece, and what is fused to one
+static uint64_t weapon_fused_part(uint64_t weapon);
 static void enemies_ask(Cpu *c, double t, uint64_t ms) {   // the game thread, no lock held
-    struct { int placed; uint64_t key; char name[48]; float pos[3]; } want[EN_ASKED];
+    struct { int placed; uint64_t key; char name[48], hands[EN_HANDS]; float pos[3]; } want[EN_ASKED];
     int n = 0, copies = 0, room = 0;
     float me[3];
     uint64_t link = player_actor();
@@ -383,12 +386,14 @@ static void enemies_ask(Cpu *c, double t, uint64_t ms) {   // the game thread, n
         for (int k = 0; k < EN_ASKED; k++) skip |= g_en_ask[k].used && g_en_ask[k].key == r->key;
         for (int k = 0; k < 16; k++) skip |= ms < g_en_refused[k].until && !strcmp(g_en_refused[k].name, r->name);
         if (skip) continue;
-        want[n].placed = r->placed, want[n].key = r->key, memcpy(want[n].pos, r->pos, 12), snprintf(want[n].name, sizeof want[n].name, "%s", r->name), n++;
+        want[n].placed = r->placed, want[n].key = r->key, memcpy(want[n].pos, r->pos, 12), snprintf(want[n].name, sizeof want[n].name, "%s", r->name);
+        memcpy(want[n++].hands, r->hands, sizeof r->hands);
     }
     plat_mutex_unlock(&g_lock);
     for (int i = 0, k = 0; i < n; i++, k++) {
         while (g_en_ask[k].used) k++;
         g_en_ask[k].watch = 0;
+        spawn_hands(want[i].hands);
         int ok = spawn_w(c, want[i].name, want[i].pos, &g_en_ask[k].watch) == 1 && g_en_ask[k].watch;
         if (!ok) {
             static int next;
@@ -403,7 +408,7 @@ static void enemies_made(Cpu *c, uint64_t ms) {   // the ones asked for, each fr
     for (int i = 0; i < EN_ASKED; i++) {
         if (!g_en_ask[i].used) continue;
         uint64_t a = watch_poll(c, &g_en_ask[i].watch, g_en_ask[i].name);
-        if (!a && ms - g_en_ask[i].at < EN_ASK_MS) continue;
+        if (!a && en_ago(ms, g_en_ask[i].at) < EN_ASK_MS) continue;
         if (!a) watch_cancel(c, &g_en_ask[i].watch);
         g_en_ask[i].used = 0;
         if (!a || a == (uint64_t)-1) continue;
@@ -413,7 +418,7 @@ static void enemies_made(Cpu *c, uint64_t ms) {   // the ones asked for, each fr
         if (r && !r->here && en_theirs(&g_en, r) && enemy_pose(a, p, q) && en_seen(&g_en, r->placed, r->key, r->name, p, q, life_get(a), 0, ms)) {
             enemy_bind(r, a, 1);
             rt_log("coop: %s: player %d's %016llx is %#llx here, made %.1f s after it was asked for", r->name, r->owner, (unsigned long long)r->key,
-                   (unsigned long long)a, (double)(ms - g_en_ask[i].at) / 1000);
+                   (unsigned long long)a, (double)(en_ago(ms, g_en_ask[i].at)) / 1000);
         } else enemy_go(a, g_en_ask[i].name, 0, "no longer wanted");
         plat_mutex_unlock(&g_lock);
     }
@@ -486,6 +491,7 @@ void coop_pose_override(uint64_t actor, uint64_t m34) {
 }
 
 // ---- each frame
+static uint64_t g_world_stopped;   // how long this game's world has stood still, ms (coop_pause_watch; the game thread)
 static uint32_t enemy_map_hash(const char *map) {
     uint32_t h = 2166136261u;
     for (; *map; map++) h = (h ^ (unsigned char)*map) * 16777619u;
@@ -498,6 +504,7 @@ static void enemies_session(double t, uint64_t ms) {   // which session, which m
         if (m && atof(m) > 0) g_en.keep_m = (float)atof(m);
         if (h && atof(h) > 0) g_en.hold_ms = (int)(atof(h) * 1000);
     }
+    g_en.stopped = g_world_stopped ? en_ago(ms, g_world_stopped) : 0;
     static unsigned session_was;
     int me = g_role == 1 ? 0 : g_joined && g_have_id ? g_my_id : -1;
     unsigned session = g_role == 1 ? 0 : g_enemy_session;
@@ -525,8 +532,20 @@ static void enemy_copy_place(EnRec *r, EnHere *h, uint64_t a, double t, uint64_t
     if (h->placed && sy_player(r->owner) && rd(a + POS_AT, here, 12)) {
         float off = dist3(here, h->last);
         static uint64_t said;
-        if (off > SY_SNAP_M && ms - said > 1000) said = ms, rt_log("sync: %s %016llx was %.1f m from where it was put a frame ago (body %s, %.0f ms in, life %d; put at %.1f %.1f %.1f)", r->name,
-                                                                   (unsigned long long)r->key, off, h->body.actor == a ? "held" : "not found", (double)(ms - r->here_ms), r->shown, h->last[0], h->last[1], h->last[2]);
+        uint64_t arr = off > SY_SNAP_M ? body_array() : 0;
+        // Not held although its body was written: the game may have given it another one since (its physics made anew). Its own word for which
+        // one it is decides, not the place: the old slot stays where it was put for ever.
+        int slot = arr && h->body.actor == a ? body_slot_of(a, arr) : -1, other = slot >= 0 && slot != h->body.slot[0] && (h->body.n < 2 || slot != h->body.slot[1]);
+        if (off > SY_SNAP_M && ms - said > 1000) {
+            double at_slot[3] = {0};
+            uint32_t state = 0;
+            if (slot >= 0) rd(arr + (uint64_t)slot * BODY_SLOT + BODY_POS, at_slot, 24);
+            rd(a + STATE_AT, &state, 4);
+            said = ms, rt_log("sync: %s %016llx was %.1f m from where it was put a frame ago (at %.1f %.1f %.1f, put at %.1f %.1f %.1f; body %s, slot %d, its own %d at %.1f %.1f %.1f; "
+                              "state %u, %.0f ms in, life %d)", r->name, (unsigned long long)r->key, off, here[0], here[1], here[2], h->last[0], h->last[1], h->last[2],
+                              h->body.actor == a ? "held" : "not found", h->body.actor == a ? h->body.slot[0] : -1, slot, at_slot[0], at_slot[1], at_slot[2], state, (double)(en_ago(ms, r->here_ms)), r->shown);
+        }
+        if (other) h->body.actor = 0, h->body_tried = 0;
         sy_error(r->owner, off);
     }
     h->placed = 1, memcpy(h->last, at, 12);
@@ -549,6 +568,7 @@ static void enemy_copy_place(EnRec *r, EnHere *h, uint64_t a, double t, uint64_t
     } else h->pin_at = 0;
 }
 static void enemy_ai_read(uint64_t a, EnRec *r);   // below
+static void enemy_hands_read(uint64_t a, EnRec *r);
 static void enemies_actors(double t, uint64_t ms) {   // every bound actor: is it still there, where, its life. Under g_lock
     float me[3];
     uint64_t link = player_actor();
@@ -584,7 +604,7 @@ static void enemies_actors(double t, uint64_t ms) {   // every bound actor: is i
             if (r->end == EN_KILLED && was_end == EN_ALIVE) rt_log("coop: %s %016llx beaten (%s)", r->name, (unsigned long long)r->key, ran ? "ours" : "another player's");
             if (want == 0 && !h->life_said) {   // its defeat is counted by the game that ran it
                 h->life_said = 1;
-                if (!ran || was_end == EN_KILLED) coop_progress_copy_defeated(r->name);
+                if (!en_counts(&g_en, r, was_end)) coop_progress_copy_defeated(r->name);
             }
         }
         if (r->end == EN_KILLED && r->late) {   // it was beaten before this game loaded it
@@ -600,8 +620,10 @@ static void enemies_actors(double t, uint64_t ms) {   // every bound actor: is i
             en_gone(&g_en, r, ms), enemy_unbind(i);
             continue;
         }
-        if (en_mine(&g_en, r) && t - h->ai_at >= 0.05) h->ai_at = t, enemy_ai_read(a, r);
-        else if (en_theirs(&g_en, r) && !r->boss) enemy_copy_place(r, h, a, t, ms);
+        if (en_mine(&g_en, r) && t - h->ai_at >= 0.05) {
+            h->ai_at = t, enemy_ai_read(a, r);
+            if (t - h->hands_at >= 1) h->hands_at = t, enemy_hands_read(a, r);
+        } else if (en_theirs(&g_en, r) && !r->boss) enemy_copy_place(r, h, a, t, ms);
         if (!en_theirs(&g_en, r)) h->placed = 0, h->form_set = NULL, h->brain_set = -1;
     }
 }
@@ -633,9 +655,9 @@ static size_t eshot_lines(char *out, size_t cap);   // coop_shots.inc
 static void eshots_tick(Cpu *c, double t);
 // The frame's part, no lock held. walked: this frame listed the actors anew.
 static void enemies_tick(Cpu *c, double t, int walked) {
-    uint64_t ms = plat_now_ms();
-    enemies_made(c, ms);
+    enemies_made(c, plat_now_ms());
     plat_mutex_lock(&g_lock);
+    uint64_t ms = plat_now_ms();
     enemies_reload(t, ms);
     enemies_session(t, ms);
     enemies_actors(t, ms);
@@ -651,14 +673,13 @@ static void enemies_tick(Cpu *c, double t, int walked) {
         if (n) line_send(out, n);
     }
     plat_mutex_unlock(&g_lock);
-    if (walked) enemies_ask(c, t, ms);
+    if (walked) enemies_ask(c, t, plat_now_ms());
     enemies_go(c);
 }
 // Lines of other games (the network threads). from: whose connection, -1 not known here (the relay checked the line's own word).
 static void enemy_line(const char *line, int from) {
-    uint64_t ms = plat_now_ms();
     plat_mutex_lock(&g_lock);
-    en_line(&g_en, line, from, ms);
+    en_line(&g_en, line, from, plat_now_ms());
     plat_mutex_unlock(&g_lock);
 }
 static void enemy_heard(int id) {   // any line of theirs
@@ -742,14 +763,42 @@ static void enemy_ai_read(uint64_t a, EnRec *r) {   // one this game runs: what 
     if (ai.brain != r->ai.brain || strcmp(ai.form, r->ai.form) || memcmp(ai.tr, r->ai.tr, sizeof ai.tr)) r->dirty = 1;
     r->ai = ai;
 }
-static const char *ai_intern(const char *s) {   // a string the game may keep a pointer to: never freed
-    static char *pool[256];
+// What an enemy of this game holds (EquipmentUser dynamic slots 0 weapon, 3 bow, 4 shield, and what is fused to each), so that a copy made
+// for a game whose world does not have it holds the same.
+static void enemy_hands_read(uint64_t a, EnRec *r) {   // under g_lock
+    static const int slot[3] = {0, 3, 4};
+    uint64_t comps = 0, eu = 0;
+    char all[EN_HANDS] = "";
+    size_t n = 0;
+    int have = rd64(a + 0x228, &comps) && plausible(comps) && rd64(comps + 0x230, &eu) && plausible(eu);
+    for (int i = 0; i < 3; i++) {
+        char nm[48] = "", fu[48] = "";
+        uint64_t piece = have ? eu_dyn_piece(eu, slot[i]) : 0, part = piece ? weapon_fused_part(piece) : 0;
+        if (!piece || !actor_name(piece, nm) || !en_plain(nm)) snprintf(nm, sizeof nm, "-");
+        else if (!part || !actor_name(part, fu) || !en_plain(fu)) fu[0] = 0;
+        n += (size_t)snprintf(all + n, sizeof all - n, "%s%s%s%s", i ? "," : "", nm, fu[0] ? "+" : "", fu);
+        if (n >= sizeof all) return;
+    }
+    if (strcmp(all, r->hands)) snprintf(r->hands, sizeof r->hands, "%s", all), r->dirty = 1;
+}
+static void spawn_hands(const char *hands) {   // for the next spawn_w: by the blackboard's own names for them
+    static const char *const kSlot[3] = {"Weapon", "Bow", "Shield"};
+    for (int i = 0; i < 3; i++) {
+        char nm[48], fu[48], key[48];
+        if (!hands[0] || !en_hand(hands, i, nm, fu) || strncmp(nm, "Weapon_", 7)) continue;
+        snprintf(key, sizeof key, "EquipmentUser_%s", kSlot[i]), spawn_bb_str(key, nm);
+        snprintf(key, sizeof key, "EquipmentUser_Attachment_%s", kSlot[i]);
+        if (fu[0] && i != 1) spawn_bb_str(key, fu);   // (nothing is fused to a bow)
+    }
+}
+static const char *const *ai_intern(const char *s) {   // a string the game may keep a pointer to, and where that pointer is: neither ever changes
+    static const char *pool[256];
     static int n;
     for (int i = 0; i < n; i++)
-        if (!strcmp(pool[i], s)) return pool[i];
+        if (!strcmp(pool[i], s)) return &pool[i];
     if (n == 256) return NULL;
     pool[n] = strdup(s);
-    return pool[n++];
+    return &pool[n++];
 }
 // The copy's own AI step (coop_hooks.c host_ai_step, main+0x43c7d4, x0 = its BSA). Here, inside its own AI step, as the game's own nodes
 // ask: from the frame hook the requests raced its AI tick and the copy crashed on a freed node.
@@ -760,7 +809,7 @@ void coop_ai_step(Cpu *c, uint64_t bsa) {
     eshot_ai_step(c, actor);
     if (!ai_sync_on()) return;
     int tr[3], want = -1, ask_form = 0, ask_brain = 0;
-    const char *form = NULL;
+    const char *form = NULL, *const *slot = NULL;   // slot: where the form string is kept for good
     char name[48], key[48];
     uint32_t brain = 0;
     ai_form_key(bsa, key);
@@ -772,7 +821,7 @@ void coop_ai_step(Cpu *c, uint64_t bsa) {
     if (r) {
         EnHere *h = enemy_here(r);
         snprintf(name, sizeof name, "%s", r->name);
-        form = r->ai.form[0] ? ai_intern(r->ai.form) : NULL, memcpy(tr, r->ai.tr, sizeof tr), want = r->ai.brain;
+        slot = r->ai.form[0] ? ai_intern(r->ai.form) : NULL, form = slot ? *slot : NULL, memcpy(tr, r->ai.tr, sizeof tr), want = r->ai.brain;
         ask_form = form && key[0] && rule_ai_ask(!strcmp(form, key), form != h->form_set, &h->form_off, t);
         if (form) h->form_set = form;
         if (want >= 0 && want < BRAIN_VERBS) ask_brain = rule_ai_ask(brain == (uint32_t)want, want != h->brain_set, &h->brain_off, t), h->brain_set = want;
@@ -784,9 +833,7 @@ void coop_ai_step(Cpu *c, uint64_t bsa) {
         // literal, then by content: our interned string is fine), the form-changed flag and each brain verb's per-form ActionSeq container;
         // 0x88d794(bsa) applies the form's verb attributes; then [bsa+0x24] |= 0x4000, as the game's callers do (0x1860e08..). Poking
         // +0x2628 alone left the old form's containers: every real Construct command crashed the copy.
-        static const char *keyslot;
-        keyslot = form;
-        rt_call(c, FORM_SET, 3, bsa + 0x1a88, (uint64_t)(uintptr_t)&keyslot, (uint64_t)1);
+        rt_call(c, FORM_SET, 3, bsa + 0x1a88, (uint64_t)(uintptr_t)slot, (uint64_t)1);
         rt_call(c, FORM_APPLY, 1, bsa);
         uint32_t f24 = 0;
         if (rd(bsa + 0x24, &f24, 4)) f24 |= 0x4000, wr(bsa + 0x24, &f24, 4);

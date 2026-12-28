@@ -24,7 +24,7 @@ enum { STEP = 4, FRAME = 16, FOES = 24, HOPQ = 1 << 14, TRUTH = 512 };
 
 typedef struct { double due; uint32_t to; int from; char line[EN_LINE]; } Msg;
 typedef struct { Msg *q; int h, t; double last; } Hop;
-typedef struct { int loaded, life, deaths; EnRec *r; float pos[3]; int copy; } Actor;   // one enemy in one game's world
+typedef struct { int loaded, life, deaths, counted; EnRec *r; float pos[3]; int copy; } Actor;   // one enemy in one game's world
 typedef struct {
     EnSession *s;
     int id, on, tick;            // on: connected
@@ -42,6 +42,7 @@ static double g_delay, g_jitter, g_stall_every, g_stall_ms;
 static struct { uint64_t key; float home[3], r, speed; int placed, maker, spawned; Truth truth[EN_PLAYERS][TRUTH]; int nt[EN_PLAYERS]; } g_foe[FOES];
 static int g_nfoe;
 static double g_twice[FOES], g_twice_most;   // ms a foe was run by two games that could both see it, now and at most
+static int g_frame_old;         // ms a frame's time lies before that of lines heard while it waited for the lock
 static double g_err_sum; static long g_err_n; static double g_err_most; static int g_errs[1000];
 static long g_bytes;
 
@@ -126,7 +127,7 @@ static void walk(Game *g, int f) {   // the enemy's own AI in one world
     for (int k = 0; k < 3; k++) a->pos[k] += d > step ? (want[k] - a->pos[k]) * step / d : want[k] - a->pos[k];
 }
 static void frame(Game *g) {
-    uint64_t ms = ms_of(g);
+    uint64_t ms = ms_of(g) - (uint64_t)g_frame_old;
     EnSession *s = g->s;
     for (int k = 0; k < g_n; k++) {
         Game *o = &g_g[k];
@@ -147,9 +148,9 @@ static void frame(Game *g) {
         if (!a->loaded || !a->r) continue;
         EnRec *r = a->r;
         if (r->key != g_foe[f].key || !r->used) { a->r = en_seen(s, g_foe[f].placed, g_foe[f].key, "Enemy_Test", a->pos, (float[4]){0, 0, 0, 1}, a->life, FULL, ms); if (a->r) a->r->copy = (uint8_t)a->copy; continue; }
-        int want = en_life(s, r, a->life, ms);
+        int was = r->end, want = en_life(s, r, a->life, ms);
         a->life = want;
-        if (a->life <= 0) { a->deaths++, beat(g, f), en_gone(s, r, ms), a->loaded = 0, a->r = NULL; continue; }
+        if (a->life <= 0) { a->deaths++, a->counted += en_counts(s, r, was), beat(g, f), en_gone(s, r, ms), a->loaded = 0, a->r = NULL; continue; }
         if (r->late) { actor_unload(g, f); continue; }
         if (en_leftover(s, r)) { actor_unload(g, f); continue; }
         float p[3], q[4] = {0, 0, 0, 1};
@@ -172,7 +173,7 @@ static void frame(Game *g) {
                 }
             }
         } else {
-            walk(g, f);
+            if (!s->stopped) walk(g, f);
             en_pose_in(r, a->pos, q, ms);
             Truth *t = &g_foe[f].truth[g->id][g_foe[f].nt[g->id]++ % TRUTH];
             memcpy(t->pos, a->pos, 12), t->t = g_now;
@@ -195,7 +196,7 @@ static void run(double ms) {
 }
 static void setup(int n, int server) {
     g_n = n, g_server = server, g_now = 1000, g_nfoe = 0, g_seed = 12345u + (uint32_t)n * 7 + (uint32_t)server;
-    g_delay = 30, g_jitter = 5, g_stall_every = g_stall_ms = 0, g_twice_most = 0, g_err_sum = g_err_most = 0, g_err_n = 0, g_bytes = 0;
+    g_delay = 30, g_jitter = 5, g_stall_every = g_stall_ms = 0, g_twice_most = 0, g_err_sum = g_err_most = 0, g_err_n = 0, g_bytes = 0, g_frame_old = 0;
     memset(g_errs, 0, sizeof g_errs), memset(g_foe, 0, sizeof g_foe), memset(g_twice, 0, sizeof g_twice);
     for (int i = 0; i < EN_PLAYERS; i++) {
         Game *g = &g_g[i];
@@ -256,6 +257,14 @@ static void t_lan_places(void) {
     CHECK(g_twice_most == 0, "%.0f ms", g_twice_most);
     for (int i = 0; i < g_n; i++) for (int p = 0; p < EN_PLAYERS; p++) CHECK(!g_g[i].s->st[p].snaps && !g_g[i].s->st[p].stale, "game %d: %u snaps, %u stale", i, g_g[i].s->st[p].snaps, g_g[i].s->st[p].stale);
     CHECK(g_bytes / 30 < 6 * 5000, "%ld bytes a second for 6 enemies", g_bytes / 30);
+}
+static void t_frame_behind(void) {   // the network threads take the time themselves, so a line can be newer than the frame that reads it
+    int f = foe(5, 20, 4), u = spawned(&g_g[0], 5, 5, 3);
+    g_frame_old = 12, all_join(), run(20000);
+    hit(&g_g[1], f, 10), run(3000);
+    same_end(f, FULL - 10, "frames behind"), same_end(u, FULL, "frames behind");
+    CHECK(g_twice_most == 0, "%.0f ms", g_twice_most);
+    for (int i = 0; i < g_n; i++) for (int p = 0; p < EN_PLAYERS; p++) CHECK(g_g[i].s->st[p].owner_changes <= 2, "game %d: %u owner changes", i, g_g[i].s->st[p].owner_changes);
 }
 static void t_bad_places(void) {
     for (int i = 0; i < 6; i++) foe(10.0f + 4 * (float)i, 20, 4);
@@ -333,6 +342,33 @@ static void t_owner_dies(void) {   // a death reload: all its actors go at once,
     same_end(f, FULL, "he came back");
     CHECK(owner_seen(f) == g_g[1].id, "owner %d", owner_seen(f));
 }
+static void t_owner_stopped(void) {   // a Game Over screen: its frames and lines go on, its world stands still, and so would its enemies for all
+    int f = foe(0, 5, 3);
+    all_join(), run(5000);
+    for (int k = 0; k + 1 < g_n; k++) {   // one after the other, the nearest included
+        g_g[k].s->stopped = ms_of(&g_g[k]);
+        run(g_n * 1000 + 1500);
+        for (int i = 0; i <= k; i++) CHECK(owner_seen(f) != g_g[i].id, "%d stopped, owner %d", k + 1, owner_seen(f));
+        same_end(f, FULL, "stopped");
+    }
+    int last = g_n - 1, changes = 0, was = owner_seen(f);
+    g_g[last].s->stopped = ms_of(&g_g[last]);
+    for (int k = 0; k < 100; k++) { run(100); if (owner_seen(f) != was) changes++, was = owner_seen(f); }
+    CHECK(changes == 0, "nobody's world runs: %d hand-overs", changes);
+    hit(&g_g[0], f, 10), run(2000);
+    for (int i = 0; i < g_n; i++) g_g[i].s->stopped = 0;
+    run(3000);
+    same_end(f, FULL - 10, "all back");
+    if (g_n > 2) {   // its owner leaves while the nearest one's world stands still
+        g_g[0].s->stopped = ms_of(&g_g[0]), run(g_n * 1000 + 1500);
+        int o = owner_seen(f);
+        CHECK(o >= 0 && o != g_g[0].id, "owner %d", o);
+        leave(by_id(o));
+        for (int k = 0; k < 200; k++) run(16), CHECK(g_g[0].a[f].r->owner != g_g[0].id, "taken by the one that stands still, %d ms after", k * 16);
+        g_g[0].s->stopped = 0, join(by_id(o)), run(4000), same_end(f, FULL - 10, "all back again");
+    }
+    CHECK(g_twice_most < 400, "owned twice for %.0f ms", g_twice_most);
+}
 static void t_hits_count_once(void) {   // everyone at it, on a bad line, while its owner keeps changing
     int f = foe(0, 5, 2);
     g_g[0].pos[0] = 0;
@@ -364,6 +400,29 @@ static void t_killed_by_two(void) {   // the last blow from every game in the sa
     for (int i = 0; i < g_n; i++)
         CHECK(g_g[i].a[f].deaths == 1 && g_g[i].a[u].deaths == 1 && g_g[i].beaten[f], "game %d: %d and %d deaths, beaten %d", i, g_g[i].a[f].deaths,
               g_g[i].a[u].deaths, g_g[i].beaten[f]);
+}
+static void t_counted_once(void) {   // whoever's blow is the last, one game counts the defeat (the medals)
+    for (int by = 0; by <= g_n; by++) {   // g_n: all at once
+        int f = foe(0, 5, 2);
+        if (!by) all_join();
+        run(6000);
+        for (int i = 0; i < g_n; i++) if (by == g_n || by == i) hit(&g_g[i], f, FULL);
+        run(3000), same_end(f, 0, "killed");
+        int sum = 0;
+        for (int i = 0; i < g_n; i++) sum += g_g[i].a[f].counted;
+        CHECK(sum == 1, "killed by %d: counted %d times", by, sum);
+    }
+}
+static void t_killed_then_cut(void) {   // killed elsewhere, and the connection goes before this game's next frame: no enemy left over that nobody else has
+    int u = spawned(&g_g[0], 5, 5, 0), f = foe(0, 5, 0);
+    all_join(), run(6000);
+    Game *g = &g_g[1];
+    CHECK(g->a[u].loaded && g->a[f].loaded, "both seen");
+    g->away_until = g_now + 700;
+    hit(&g_g[0], u, FULL), hit(&g_g[0], f, FULL), run(500);
+    for (int i = 0; i < g_n; i++) leave(&g_g[i]);   // (the host's game ended the session: nobody is left to say it again)
+    all_join(), run(6000);
+    same_end(u, 0, "after the cut"), same_end(f, 0, "after the cut");
 }
 static void t_kill_at_hand_over(void) {   // killed while its owner is giving it away
     int f = foe(0, 5, 0);
@@ -407,7 +466,7 @@ static void t_blood_moon(void) {   // beaten, back again as a new life; nothing 
     en_line(g_g[0].s, old, g_g[1].id, ms_of(&g_g[0])), run(1000);
     same_end(f, 75, "an old hit");
     int o = owner_seen(f);
-    snprintf(old, sizeof old, "E s 1f %d p%016llx 1 500 1 0 0 0 5 0 0 0 1 7 Enemy_Test 0 90 9 0 0 0 0 0 0 -1 - -9 -9 -9 ;", g_g[1].id,
+    snprintf(old, sizeof old, "E s 1f %d p%016llx 1 500 1 0 0 0 5 0 0 0 1 7 Enemy_Test 0 90 9 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;", g_g[1].id,
              (unsigned long long)g_foe[f].key);
     CHECK(en_line(g_g[0].s, old, g_g[1].id, ms_of(&g_g[0])), "an old claim, late: a whole line"), run(1000);
     snprintf(old, sizeof old, "E x 1f %d p%016llx 1 500 k 90 9 0 0 0 0 90 ;", g_g[1].id, (unsigned long long)g_foe[f].key);
@@ -440,7 +499,7 @@ static void t_table_full(void) {   // more enemies than records: what this game 
     EnSession *s = g_g[1].s;
     char l[EN_LINE];
     for (int i = 0; i < 1000; i++) {
-        snprintf(l, sizeof l, "E s 1f %d p%016x 1 1 %d 0 500 0 500 0 0 0 1 7 Enemy_Many 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;", g_g[0].id, 0x1000 + i, 5000 + i);
+        snprintf(l, sizeof l, "E s 1f %d p%016x 1 1 %d 0 500 0 500 0 0 0 1 7 Enemy_Many 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;", g_g[0].id, 0x1000 + i, 5000 + i);
         CHECK(en_line(s, l, g_g[0].id, ms_of(&g_g[1])), "line %d refused", i);
     }
     int f = foe(5, 5, 0);
@@ -466,15 +525,20 @@ static void t_bad_lines(void) {
         CHECK(!en_line(s, l, from, ms), "cut at %zu: %s", k, l);
     }
     static const char *const bad[] = {
-        "E s 1f %d pf00d000000000000 1 9 5000 0 nan 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 1e30 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 0 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Weapon_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Te/st 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 -50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 99999999 0 -1 - -9 -9 -9 ;",
-        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 5000 -1 -1 -1 -1 -1 - -9 -9 -9 ;",
-        "E s 1f %d f00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -+Obj_X,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 Weapon_%%s,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 ,, ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 nan 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 1e30 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 0 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Weapon_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Te/st 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 -50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 99999999 0 -1 - -9 -9 -9 -,-,- ;",
+        "E s 1f %d pf00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 5000 -1 -1 -1 -1 -1 - -9 -9 -9 -,-,- ;",
+        "E s 1f %d f00d000000000000 1 9 5000 0 0 0 0 0 0 0 1 7 Enemy_Test 0 50 0 0 0 0 0 0 0 -1 - -9 -9 -9 -,-,- ;",
         "E p 1f %d pf00d000000000000 1 1 5000 0 0 inf 0 0 0 0 1 0 ;", "E x 1f %d pf00d000000000000 1 1 z 50 0 0 0 0 0 0 ;",
         "E q 1f %d pf00d000000000000 1 1 ;", "H 1f %d pf00d000000000000 1 -5 ;", "H 1f %d pf00d000000000000 1 5", "H 1f %d pf00d000000000000 1 5 ; 6",
         "E  1f %d", "E", "H", "E s", "" };
@@ -508,7 +572,7 @@ static void note_line(void *ctx, uint32_t to, const char *line, size_t n) { (voi
 static int said(const char *start) { int k = 0; for (int i = 0; i < g_nsaid; i++) k += !strncmp(g_said[i], start, strlen(start)); return k; }
 static EnRec *hear(EnSession *s, int from, int epoch, int life_base, int d0, int d1, int d2, uint64_t ms) {
     char l[EN_LINE];
-    snprintf(l, sizeof l, "E s 1f %d p00000000000000aa 1 %d %llu 0 5 0 5 0 0 0 1 7 Enemy_Test 0 %d 0 %d %d %d 0 0 0 -1 - -9 -9 -9 ;", from, epoch,
+    snprintf(l, sizeof l, "E s 1f %d p00000000000000aa 1 %d %llu 0 5 0 5 0 0 0 1 7 Enemy_Test 0 %d 0 %d %d %d 0 0 0 -1 - -9 -9 -9 -,-,- ;", from, epoch,
              (unsigned long long)ms, life_base, d0, d1, d2);
     CHECK(en_line(s, l, from, ms), "%s", l);
     return en_find(s, 1, 0xaa);
@@ -535,6 +599,24 @@ static void t_by_hand(void) {
     CHECK(r->owner == 3 && en_life(s, r, 83, ms + 1600) == 83, "life %d", en_left(r));
     en_tick(s, ms + 2200), CHECK(said("H ") == 3, "the new owner is told: said %d times", said("H "));
     hear(s, 3, 6, 100, 0, 7, 10, ms + 2300), CHECK(en_life(s, r, 60, ms + 2300) == 60 && r->dealt[2] == 33, "my total %d", r->dealt[2]);
+    // An ended one stays ended, and numbers at the limit are still read by the others
+    char l[EN_LINE], id[24];
+    en_beaten(s, 0xaa, 1, ms + 2400), CHECK(r->end == EN_KILLED, "end %d", r->end);
+    snprintf(l, sizeof l, "E x 1f 3 p00000000000000aa 1 6 d 100 0 0 7 40 0 0 ;"), en_line(s, l, 3, ms + 2500);
+    CHECK(r->end == EN_KILLED, "its owner gave it up after it was killed: end %d", r->end);
+    r->late = 1, en_next_life(r, EN_GEN_MAX + 5, ms), en_id(id, sizeof id, r);
+    CHECK(r->gen == EN_GEN_MAX && !r->late, "gen %u", r->gen);
+    en_own(s, r, EN_EPOCH_MAX + 1u, ms + 2600), r->base = 100, r->end = EN_ALIVE, g_nsaid = 0, r->here = 1, r->seen_ms = ms + 2600;
+    en_tick(s, ms + 2700);
+    int read = 0;
+    EnLine e;
+    for (int i = 0; i < g_nsaid; i++) if (!strncmp(g_said[i], "E s", 3)) g_said[i][strcspn(g_said[i], "\n")] = 0, read += en_parse(g_said[i], &e);
+    CHECK(read, "%d lines, none readable", g_nsaid);
+    // The other games' word for what is a boss doesn't take it from this one's; a line newer than the frame is no line from ages ago
+    s->send = note_line, en_next_life(r, 1, ms), r->boss = 1, hear(s, 1, 5, 100, 0, 0, 0, ms + 3000);
+    CHECK(r->boss, "a boss no more");
+    r->here = 0, en_tick(s, ms + 2990);
+    CHECK((r = en_find(s, 1, 0xaa)) && r->owner == 1, "forgotten");
     s->send = send_line;
 }
 static void t_stall_is_no_leave(void) {   // six seconds without any line: the owner still has it
@@ -596,6 +678,24 @@ static void t_boss_fills_up(void) {   // a boss's next phase: each game fills it
     same_end(f, FULL, "phase two");
     hit(&g_g[1], f, 30), run(2000), same_end(f, 70, "phase two goes on");
 }
+static void t_boss_phase_at_hand_over(void) {   // the owner fills up while its connection is cut; who goes on with it must not bring the old life back
+    int f = foe(0, 5, 0);
+    others_far(15);
+    all_join(), run(5000);
+    for (int i = 0; i < g_n; i++) g_g[i].a[f].r->boss = 1;
+    hit(&g_g[1], f, 90), run(2000), same_end(f, 10, "end of phase one");
+    CHECK(owner_seen(f) == g_g[0].id, "owner %d", owner_seen(f));
+    // Another one claims it with an epoch above the owner's, not having heard of the new phase
+    for (int i = 0; i < g_n; i++) g_g[i].stall_until = g_now + 1500;
+    g_g[0].a[f].life = FULL, run(100);
+    for (int i = 0; i < g_n; i++) g_g[i].up.h = g_g[i].up.t, g_g[i].down.h = g_g[i].down.t, g_g[i].stall_until = 0;
+    en_own(g_g[1].s, g_g[1].a[f].r, g_g[1].a[f].r->epoch + 1, ms_of(&g_g[1]));
+    run(6000);
+    CHECK(owner_seen(f) == g_g[1].id, "owner %d", owner_seen(f));
+    same_end(f, FULL, "phase two");
+    hit(&g_g[0], f, 30), run(2000), same_end(f, 70, "phase two goes on");
+    for (int i = 0; i < g_n; i++) CHECK(g_g[i].a[f].r->boss, "game %d takes it for no boss", i);
+}
 static void t_an_hour(void) {   // an hour of everything at random on a changing line: afterwards every game says the same
     if (g_n == 3) return;
     for (int i = 0; i < 6; i++) foe(-60.0f + 25 * (float)i, 10, i % 3 ? 3.0f : 0);
@@ -648,7 +748,7 @@ static void t_an_hour(void) {   // an hour of everything at random on a changing
 
 #define T(n) {#n, t_##n}
 static const struct { const char *name; void (*fn)(void); } kTests[] = {
-    T(lan_places), T(bad_places), T(first_claim), T(walk_away), T(owner_leaves), T(owner_loads), T(owner_dies), T(hits_count_once), T(killed_by_two),
+    T(lan_places), T(frame_behind), T(counted_once), T(killed_then_cut), T(boss_phase_at_hand_over), T(bad_places), T(first_claim), T(walk_away), T(owner_leaves), T(owner_loads), T(owner_dies), T(owner_stopped), T(hits_count_once), T(killed_by_two),
     T(kill_at_hand_over), T(late_join), T(blood_moon), T(reused_place), T(maker_goes), T(table_full), T(bad_lines), T(dead_while_away), T(by_hand), T(stall_is_no_leave), T(twin_given_up), T(life_known_late),
     T(moved_at_once), T(boss_fills_up), T(an_hour) };
 int main(int argc, char **argv) {

@@ -8,8 +8,8 @@
 // the world goes on for the other player. TOTK_COOP_GAME_OVER=1 keeps the game's own death.
 // TOTK_COOP_DELETE=@<seconds> deletes that test enemy so long after its spawn (actor_delete); <actor>@<world seconds>
 // deletes the actor of that name nearest Link then.
-// Test switches (host): TOTK_COOP_SPAWN=<actor>@<seconds>[~<metres>] asks for that actor in front of Link (@g<seconds>:
-// that long after the guest connects);
+// Test switches (host): TOTK_COOP_SPAWN=<actor>[+Bow=<actor>][+Weapon=<actor>]@<seconds>[~<metres>] asks for that actor in front of Link,
+// holding those (@g<seconds>: that long after the guest connects);
 // TOTK_COOP_BLOOD=@<world seconds> makes it 23:40 before a Blood Moon.
 // Test switch (either side): TOTK_COOP_KILL_SELF=@<world s>[,<world s>...] kills this game's Link then by the game's own
 // damage (kill_self_tick, TASK-034), so death tests (the reload, copies let go) can choose the moment.
@@ -17,7 +17,7 @@
 // flag instead (TASK-133: a clear block of a plain climate shows rain in sunshine, 8, until the game's own lottery clears it).
 // TOTK_COOP_SHIFT=<seconds>@<world seconds> moves the host's clock on (to see the guest follow).
 // Test switch (either side): TOTK_COOP_TP=<x>,<y>,<z>@<world seconds>[~<hold s>] puts Link there (his physics body slots, below,
-// written for 1 s).
+// written for 1 s); more of them after ";", in the order of their times.
 // Test switch (either side): TOTK_COOP_MAP_SEND_ALL=1 sends this game's objects (and, on the host, passes on the others') to
 // players in other maps too, as a build without TASK-019 does, so the receiver's drop of other-map lines can be tested.
 // Test switch (host, alone): TOTK_COOP_GHOST=<metres>@<world seconds>[^<metres up>] pretends another player stands that far ahead of Link
@@ -946,13 +946,23 @@ int coop_net_state(int *players) {
 
 // ---- host test switches
 
-typedef struct { char name[64]; double at, dist; int done, after_guest, by_guest; } TestSpawn;
+typedef struct { char name[128], hands[2][2][40]; double at, dist; int done, after_guest, by_guest; } TestSpawn;   // hands: up to two {slot, actor}
 static TestSpawn g_test_spawn, g_test_spawn2;   // TOTK_COOP_SPAWN, TOTK_COOP_SPAWN2 (a second one, same syntax)
 static volatile double g_guest_at = -1;   // host: world seconds when the guest connected (-1 none)
 static struct { double add, at; int done; } g_test_shift;
 static struct { double at; int on; } g_test_blood;   // TOTK_COOP_BLOOD=@<s>: a Blood Moon tonight, and 23:40 now (host)
 static struct { int value; double at; int on; } g_test_weather;   // TOTK_COOP_WEATHER=<value>@<s>
 static struct { float pos[3]; double at, hold; int set, moved; } g_test_tp;
+static const char *g_test_tp_next;   // ";<x>,<y>,<z>@..": after that one, the next
+static void test_tp_leg(const char *s) {
+    if (!s || !*s) return;
+    const char *at = strchr(s, '@'), *h = strchr(s, '~');   // ~<seconds>: hold him there that long (default 1), so a far area can load
+    g_test_tp.set = sscanf(s, "%f,%f,%f", &g_test_tp.pos[0], &g_test_tp.pos[1], &g_test_tp.pos[2]) == 3;
+    g_test_tp.at = at ? atof(at + 1) : 10;                   // first (else the game finds no ground and returns him: fell-out rescue)
+    g_test_tp_next = strchr(s, ';');
+    if (g_test_tp_next) g_test_tp_next++;
+    g_test_tp.hold = h && (!g_test_tp_next || h < g_test_tp_next) ? atof(h + 1) : 1;
+}
 // TOTK_COOP_TP moves Link with the engine's own set-transform for an actor's physics (TASK-050, coop-tests 187), as the co-op death
 // reload's warp to the save point does: f_70009d98dc(obj, &m, 0), obj = [[[actor+0x228]+0x50]+0x20] (the object whose +0x150 is his
 // rigid-body wrapper), m a 3x4 row-major transform, translation in world metres; it sets the wrapper (f_7000a11af0) and his bodies
@@ -1255,14 +1265,8 @@ static void parse_tests(void) {
             g_test_event.at = at ? atof(at + 1) : 20, g_test_event.set = 1;
         }
     }
-    const char *s = cfg_get("TOTK_COOP_TP");
-    if (s && *s) {
-        const char *at = strchr(s, '@');
-        g_test_tp.set = sscanf(s, "%f,%f,%f", &g_test_tp.pos[0], &g_test_tp.pos[1], &g_test_tp.pos[2]) == 3;
-        g_test_tp.at = at ? atof(at + 1) : 10;
-        const char *h = strchr(s, '~');   // ~<seconds>: hold him there that long (default 1), so a far area can load
-        g_test_tp.hold = h ? atof(h + 1) : 1;  // first (else the game finds no ground and returns him: fell-out rescue)
-    }
+    test_tp_leg(cfg_get("TOTK_COOP_TP"));
+    const char *s;
     // TASK-117: the world's test switches act in the world reference's game (world_ref_tick), which a joined game may become
     s = cfg_get("TOTK_COOP_BLOOD");
     if (s && *s == '@') g_test_blood.on = 1, g_test_blood.at = atof(s + 1);
@@ -1284,6 +1288,11 @@ static void parse_tests(void) {
         const char *at = strchr(s, '@'), *tl = strchr(s, '~');
         size_t len = at ? (size_t)(at - s) : strlen(s);
         snprintf(ts->name, sizeof ts->name, "%.*s", (int)len, s);
+        char *plus = strchr(ts->name, '+');   // "+Bow=<actor>", "+Weapon=<actor>": what it holds
+        if (plus) {
+            sscanf(plus, "+%39[^=]=%39[^+]+%39[^=]=%39s", ts->hands[0][0], ts->hands[0][1], ts->hands[1][0], ts->hands[1][1]);
+            *plus = 0;
+        }
         ts->after_guest = at && at[1] == 'g';   // "@g<s>": that long after the guest connects
         ts->at = at ? atof(at + 1 + ts->after_guest) : 40, ts->by_guest = tl && tl[1] == 'p';   // ~p<m>: that far east of the other player
         ts->dist = tl ? atof(tl + 1 + ts->by_guest) : 3;
@@ -3237,7 +3246,7 @@ static void objects_line(const char *line) {
         int to = -1;
         char nm[48] = "";
         int got = sscanf(line, "J %llx %llx %f %f %f %d %47s", &ph, &uid, &v[0], &v[1], &v[2], &to, nm);
-        if (got < 5) return;
+        if (got < 5 || !sane3(v, 3, 1000)) return;
         if (!ph && (got < 7 || !uid || to != my_id())) return;   // a thing with no placement: only its author applies it
         plat_mutex_lock(&g_lock);
         if (g_nimp < IMP_MAX) g_imp[g_nimp].ph = ph, g_imp[g_nimp].uid = ph ? 0 : uid, memcpy(g_imp[g_nimp].v, v, 12), g_imp[g_nimp].set = 0,
@@ -3268,6 +3277,7 @@ static void objects_line(const char *line) {
         if (got < 13 || !ph) return;
         if (got < 16) owner = -2;
     }
+    if (!sane3(p, 3, WORLD_M) || !sane3(r, 9, 100) || !isfinite(held_s) || owner >= COOP_PLAYERS) return;
     int in_set = build != 0;
     double t = now_s();
     plat_mutex_lock(&g_lock);
@@ -5667,7 +5677,7 @@ static void breaks_line(const char *line) {
     float d[3] = {0, 0, 0};
     if (breaks_on() && kb_on() && line[1] == ' ' && (line[2] == 'k' || line[2] == 'g') && line[3] == ' ') {   // TASK-097
         int kind = 0;
-        if (line[2] == 'k' && sscanf(line, "b k %llx %d %d %f %f %f", &ph, &reason, &kind, &d[0], &d[1], &d[2]) == 6 && ph) {
+        if (line[2] == 'k' && sscanf(line, "b k %llx %d %d %f %f %f", &ph, &reason, &kind, &d[0], &d[1], &d[2]) == 6 && ph && sane3(d, 3, 1000)) {
             plat_mutex_lock(&g_lock);
             kb_put(ph, reason, kind, d, brecv_has(ph), 1);   // broken here too if we applied its live break; else checked once
             plat_mutex_unlock(&g_lock);
@@ -5697,7 +5707,7 @@ static void breaks_line(const char *line) {
         return;
     }
     int got = breaks_on() ? sscanf(line, "b %llx %d %c %f %f %f", &ph, &reason, &p, &d[0], &d[1], &d[2]) : 0;
-    if (got < 2 || !ph) return;
+    if (got < 2 || !ph || !sane3(d, 3, 1000)) return;
     plat_mutex_lock(&g_lock);
     if (p == 'p') {   // TASK-171: "b <ph> <reason> p <type>"; without a type an older list's entry (classified here, breaks_tick)
         unsigned rtype = 0;
@@ -6341,7 +6351,8 @@ static void items_line(const char *line) {
     if (op == 's') {   // TASK-134: a player shot an arrow: our figure of them fires it (items_tick -> figure_shoot)
         float sp[3], sd[3];
         char m[48] = "";
-        if (author != me && sscanf(line, "i s %*d %*x %f %f %f %f %f %f %47s", &sp[0], &sp[1], &sp[2], &sd[0], &sd[1], &sd[2], m) >= 6) {
+        if (author != me && sscanf(line, "i s %*d %*x %f %f %f %f %f %f %47s", &sp[0], &sp[1], &sp[2], &sd[0], &sd[1], &sd[2], m) >= 6 &&
+            sane3(sp, 3, WORLD_M) && sane3(sd, 3, 1000)) {
             int k = 0, fr = -1;
             for (; k < ITEMS_MAX && !(g_icopy[k].author == author && g_icopy[k].id == id && g_icopy[k].seen > 0); k++)
                 if (fr < 0 && g_icopy[k].seen <= 0) fr = k;
@@ -6362,7 +6373,8 @@ static void items_line(const char *line) {
         memset(&h, 0, sizeof h);
         if (author != me && (int)id == me &&
             sscanf(line, "i h %*d %*x %d %d %d %d %f %f %llx %x %f %f %f %f %f %f", &h.type, &h.intensity, &h.knock, &h.power, &h.factor,
-                   &h.impulse, &attr, &h.elem, &h.from[0], &h.from[1], &h.from[2], &h.vel[0], &h.vel[1], &h.vel[2]) == 14) {
+                   &h.impulse, &attr, &h.elem, &h.from[0], &h.from[1], &h.from[2], &h.vel[0], &h.vel[1], &h.vel[2]) == 14 &&
+            h.power >= 0 && h.power < 10000 && sane3(&h.factor, 1, 100) && sane3(&h.impulse, 1, 1e5f) && sane3(h.from, 3, WORLD_M) && sane3(h.vel, 3, 1000)) {
             h.attr = attr;
             int ok = hit_hook_record(&h);
             rt_log("coop: hits: player %d's arrow hit us (DamageType %d, power %d x %.2f, elements %#x): %s", author, h.type, h.power, h.factor,
@@ -6371,7 +6383,7 @@ static void items_line(const char *line) {
         plat_mutex_unlock(&g_lock);
         return;
     }
-    if (op == 'p' && author != me && sscanf(line, "i p %*d %*x %f %f %f %d", &p[0], &p[1], &p[2], &pwhy) == 4) {   // PROP-010: its shot ended
+    if (op == 'p' && author != me && sscanf(line, "i p %*d %*x %f %f %f %d", &p[0], &p[1], &p[2], &pwhy) == 4 && sane3(p, 3, WORLD_M)) {   // PROP-010: its shot ended
         for (int k = 0; k < ITEMS_MAX; k++)
             if (g_icopy[k].author == author && g_icopy[k].id == id && g_icopy[k].seen > 0)
                 g_icopy[k].pend_why = pwhy > 0 ? pwhy : 9, memcpy(g_icopy[k].pend_pos, p, 12), memcpy(g_icopy[k].pos, p, 12);
@@ -6380,7 +6392,7 @@ static void items_line(const char *line) {
                            snprintf(g_fburst[g_nfburst].name, sizeof g_fburst[g_nfburst].name, "%s", name), g_nfburst++;
     } else if ((op == 'o' || op == 'w') && author != me &&
         sscanf(line + 4, "%*d %*x %39s %f %f %f %f %f %f %f %f %f %f %f %f", name, &p[0], &p[1], &p[2], &r[0], &r[1], &r[2], &r[3], &r[4],
-               &r[5], &r[6], &r[7], &r[8]) == 13) {
+               &r[5], &r[6], &r[7], &r[8]) == 13 && sane3(p, 3, WORLD_M) && sane3(r, 9, 100)) {
         int k = 0, fr = -1;
         for (; k < ITEMS_MAX && !(g_icopy[k].author == author && g_icopy[k].id == id && g_icopy[k].seen > 0); k++)
             if (fr < 0 && g_icopy[k].seen <= 0) fr = k;
@@ -6403,14 +6415,14 @@ static void items_line(const char *line) {
         }
     } else if (op == 'b' && author != me &&
                sscanf(line, "i b %*d %*x %39s %f %f %f %f %f %f %f %f %f %f %f %f", name, &p[0], &p[1], &p[2], &r[0], &r[1], &r[2], &r[3],
-                      &r[4], &r[5], &r[6], &r[7], &r[8]) == 13) {
+                      &r[4], &r[5], &r[6], &r[7], &r[8]) == 13 && sane3(p, 3, WORLD_M) && sane3(r, 9, 100)) {
         for (int k = 0; k < 16; k++)
             if (!g_ibud[k].state) {
                 snprintf(g_ibud[k].name, sizeof g_ibud[k].name, "%s", name), memcpy(g_ibud[k].pos, p, 12), memcpy(g_ibud[k].rot, r, 36);
                 g_ibud[k].state = 1, g_ibud[k].local = 0;
                 break;
             }
-    } else if (op == 'e' && author != me && sscanf(line, "i e %*d %*x %f %f %f %d", &p[0], &p[1], &p[2], &who) >= 3) {
+    } else if (op == 'e' && author != me && sscanf(line, "i e %*d %*x %f %f %f %d", &p[0], &p[1], &p[2], &who) >= 3 && sane3(p, 3, WORLD_M)) {
         int reason = who > 0 && who < 32 ? who : 16;
         for (int k = 0; k < ITEMS_MAX; k++) {
             if (!(g_icopy[k].author == author && g_icopy[k].id == id && g_icopy[k].seen > 0 && !g_icopy[k].burst_at)) continue;
@@ -7205,7 +7217,7 @@ static void others_tick(void) {
 static void coop_tick_body(Cpu *c) {
     others_tick();
     if (!g_role || !RT_V143) return;
-    coop_pause_watch();
+    g_world_stopped = coop_pause_watch();
     double t = now_s();
     coop_player_present();
     game_player_pose_note();   // TASK-179: where Link's model is, for the world-calc hooks' pose capture
@@ -7264,7 +7276,13 @@ static void coop_tick_body(Cpu *c) {
             rt_log("coop: teleport to %.1f %.1f %.1f done (the engine's set-transform, %d frames)", g_test_tp.pos[0], g_test_tp.pos[1],
                    g_test_tp.pos[2], g_test_tp.moved);
             g_test_tp.moved = 0;
+            test_tp_leg(g_test_tp_next);
         }
+    }
+    {   // TOTK_COOP_TEST_HEARTS=<quarters> (test runs): Link's life is that again each frame, so a scripted fight lasts
+        static int hearts = -1, life;
+        if (hearts < 0) hearts = cfg_get("TOTK_COOP_TEST_HEARTS") ? atoi(cfg_get("TOTK_COOP_TEST_HEARTS")) : 0;
+        if (hearts > 0 && game_player_life_loose(&life) && life > 0 && life < hearts) game_player_life_force(hearts);
     }
     save_point_tick();   // also with the game's own death: TOTK_LIFE_SET applies there
     solo_tick(t);   // TASK-169: which single-player areas are active, which builds hold a carry Korok (before every sender below)
@@ -7396,6 +7414,10 @@ static void coop_tick_body(Cpu *c) {
                     CoopTag tag[COOP_PLAYERS];
                     if (ts->by_guest && coop_player_tags(tag, COOP_PLAYERS))
                         at[0] = tag[0].feet[0] + (float)ts->dist, at[1] = tag[0].feet[1] + 0.5f, at[2] = tag[0].feet[2];
+                    for (int h = 0; h < 2; h++) {
+                        char slot[64];
+                        snprintf(slot, sizeof slot, "EquipmentUser_%s", ts->hands[h][0]), spawn_bb_str(slot, ts->hands[h][1]);
+                    }
                     ts->done = spawn(c, ts->name, at) != 0;
                     ts->at = t;
                 }
@@ -7514,7 +7536,7 @@ static void host_left(int id, int alive) {
 static void rest_request(int from, const char *line) {
     float target, before;
     int gen, id = -1;
-    if (sscanf(line, "r %f %f %d %d", &target, &before, &gen, &id) < 3 || !(target >= 0 && target < 86400)) return;
+    if (sscanf(line, "r %f %f %d %d", &target, &before, &gen, &id) < 3 || !(target >= 0 && target < 86400) || !sane3(&before, 1, 1e6f)) return;
     if (from < 0) from = id;   // on a server the relay passes it as it came: the sender's id is its last field
     plat_mutex_lock(&g_lock);
     int busy = g_rest_req.on, mine = g_ref_gen;
@@ -7672,7 +7694,7 @@ static void guest_line(char *line) {
     st_line(line[0]);   // the stutter report's count
     sy_in(line, strlen(line));
     if (line[0] == 'P' || line[0] == 'W') {
-        int id = atoi(line + 2);
+        int id = line[1] ? atoi(line + 2) : g_my_id;
         if (id != g_my_id) enemy_heard(id), coop_player_line(line);   // never this game's own Link (lines from before its id)
     } else if (line[0] == 'G' || line[0] == 'A' || line[0] == 'M' || line[0] == 'S' || line[0] == 'Q' || line[0] == 'N' || line[0] == 'q')
         coop_progress_line(line);   // q: TASK-121's quest rewards
@@ -7686,7 +7708,7 @@ static void guest_line(char *line) {
     else if (line[0] == 'w') sp_line(line);   // TASK-088
     else if (line[0] == 'g') {
         int id = -1;
-        if (sscanf(line, "g l %d", &id) == 1 && id != g_my_id) map_forget(id), enemy_player_left(id);   // that player left
+        if (sscanf(line, "g l %d", &id) == 1 && id != g_my_id) map_forget(id), enemy_player_left(id), coop_trg_player_left(id);   // that player left
         glue_line(line);   // PROP-011
     }
     else if (line[0] == 'v') dev2_line(line);   // devices on/off by key
@@ -7735,7 +7757,8 @@ static void guest_line(char *line) {
         Clock k;
         k.flags = 0;
         int bm = -1, gen = -1;   // TASK-111: the reference's Blood Moon count; TASK-117: its rest number
-        if (sscanf(line, "C %f %d %f %x %d %d", &k.secs, &k.block, &k.block_time, &k.flags, &bm, &gen) >= 3) {
+        if (sscanf(line, "C %f %d %f %x %d %d", &k.secs, &k.block, &k.block_time, &k.flags, &bm, &gen) >= 3 &&
+            sane3(&k.secs, 1, 1e6f) && sane3(&k.block_time, 1, 1e6f)) {
             plat_mutex_lock(&g_lock);
             if (gen >= 0) {
                 if (g_rest_hold >= 0 && gen != g_rest_hold)
@@ -7881,6 +7904,7 @@ static void net_thread(void *arg) {
         plat_mutex_unlock(&g_lock);
         g_joined = 0;
         hold_reset(-1);      // nobody holds anything any more, and what they moved falls here
+        for (int id = 0; id < COOP_PLAYERS; id++) coop_trg_player_left(id);   // nor stands on a switch: what they held open closes here too
         g_net_players = 0;   // TASK-142
         coop_dialogue_reset();
         coop_cutscene_reset();   // alone now: no votes to wait for
