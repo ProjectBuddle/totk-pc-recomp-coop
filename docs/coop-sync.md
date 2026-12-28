@@ -44,7 +44,7 @@ Rules: `runtime/coop_enemy.h` (no game, no network; `tests/coop_enemy_sim.c` run
 | Name | a placed enemy: its placement hash and a generation (one more each time it comes back, so late lines of the last life can't touch the next). Any other: a number of its maker's |
 | Owner | the higher (generation, epoch), then the lower player. The nearest player claims; within 60 m an owner keeps it; farther than that a player 5 m nearer for 3 s gets it. The owner hands it over with an offer that carries everything and keeps running it until the other's claim is heard. A game whose world stands still for 0.3 s (Game Over, a film, loading) gives its enemies away at once |
 | Life | a base less the damage each player's game has dealt in all. Totals only grow, the larger one counts, so a hit counts exactly once however often it is said and life never comes back up. Only the owner may raise the base (the game healed it), with a version |
-| Hits | an attack of a player's is played in every game that has the enemy, by the game's own damage step with no power (`E k`): it staggers, flies, freezes or burns there too. The damage goes by the totals. What isn't a player's attack (burning, falls, blows between enemies) counts only in the owner's game |
+| Hits | an attack of a player's is played in every game that has the enemy, by the game's own damage step with no power (`E k`): it staggers, flies, freezes or burns there too. The damage goes by the totals. What isn't a player's own attack (burning, falls, blows between enemies, a device, a barrel or a build, which every game has) counts only in the owner's game |
 | Shown | the owner's poses, 50 to 500 ms behind as the line needs, carried on for at most 150 ms when they are late, eased back after |
 | Ends | killed (`E x k`, repeated until every player confirmed), released (its game no longer has it: a player near it goes on with it, else the copy goes), dropped (it was another enemy's twin). An owner that is here but silent about it for 4 s has lost it |
 | Traffic | full state on change and once a second, else only poses while it moves: 30 a second within 30 m or in a fight, 15 within 80 m, 4 beyond, at most 48 kB/s, the longest waiting first. Only to players in range on the same map |
@@ -195,7 +195,7 @@ Ordered by what they did to play. *Read*: found and confirmed in the code. *Seen
 |---|---|---|---|
 | 1 | An enemy heals after a hit; two players' hits count once, or a late one kills the next enemy | hits were single amounts, unnumbered, dropped when a buffer was full, matched by address alone (seen) | totals per player, repeated until confirmed |
 | 2 | An enemy flies away on the attacker's screen and stands unmoved on the owner's, metres apart for seconds | the hit's knock-back, stagger and elements only happened where it was struck (seen, 1.5 to 5 m) | every game plays the hit, and a copy that went limp is moved as a whole to where its owner's lies |
-| 3 | Damage counted twice: an enemy's arrow or fire hurt other enemies in every game and each reported it | the gate that should stop copies' attacks covered only one of the game's two damage steps, the one most enemies don't use (seen) | both covered; only a player's own attacks count away from the owner |
+| 3 | Damage counted twice: an enemy's arrow or fire hurt other enemies in every game and each reported it | the gate that should stop copies' attacks covered only one of the game's two damage steps, the one most enemies don't use (seen); devices and barrels hit in every game too (read) | both covered; only a player's own attacks count away from the owner |
 | 4 | Everything freezes for seconds, then rushes | on a slow line both sides waited in a blocking send, with old poses queued before everything else (seen) | nothing waits on a socket; a new pose replaces the old one |
 | 5 | Enemies jump with three or more players | one clock for all senders, written by several threads (read) | a clock per player, under the lock |
 | 6 | A respawned enemy with the dead one's life, place or behaviour | an enemy was its address (read) | placement or number, with a generation |
@@ -219,6 +219,8 @@ whole (17). All were confirmed; the table now holds 256 enemies, a full one give
 
 - A knocked-down enemy is limp for a moment. Where it is comes from its owner, how it tumbles is each game's own physics.
 - Bosses: place, attacks and target differ between players (above).
+- A fire that burns only in one player's world (grass they lit) does not hurt an enemy another game runs. A burn's first tick within 0.7 s
+  of an own hit can count in both.
 - An enemy that lost or changed its weapon keeps the old one in games where its own twin was already loaded.
 - What a moved placed thing does when its area is unloaded and loaded again in its owner's game is the game's own: it can go back to its
   first place there. The next join, reload or move settles it.
