@@ -162,17 +162,17 @@ void coop_dialogue_line(const char *line, int my_id) {
     static _Thread_local Talk t;
     char mine[64];
     int id = -1;
-    uint64_t ms = plat_now_ms();
     if (!strncmp(line, "d e ", 4)) {
         if (sscanf(line + 4, "%d", &id) != 1 || id < 0 || id >= COOP_PLAYERS || id == my_id) return;
         plat_mutex_lock(&g_lock);
-        end_locked(id, ms);
+        end_locked(id, plat_now_ms());
         plat_mutex_unlock(&g_lock);
         return;
     }
     if (!talk_read(line, &t) || t.pid < 0 || t.pid >= COOP_PLAYERS || t.pid == my_id) return;
     if (coop_map_name(mine) && strcmp(mine, t.map)) return;   // said in another map
     plat_mutex_lock(&g_lock);
+    uint64_t ms = plat_now_ms();
     __typeof__(*g_peer) *p = &g_peer[t.pid];
     if (!p->on || p->gone) p->since_ms = ms;
     p->t = t, p->on = 1, p->gone = 0, p->at_ms = ms;
@@ -198,10 +198,10 @@ static float gap2(const float a[3], const float b[3]) {
 
 int coop_dialogue_boxes(CoopTalkBox *out, int max) {
     int n = 0;
-    uint64_t ms = plat_now_ms();
     float me[3];
     if (!on() || !game_player_pos(me)) return 0;
     plat_mutex_lock(&g_lock);
+    uint64_t ms = plat_now_ms();   // with the lock held: no line's time is later
     for (int i = 0; i < COOP_PLAYERS && n < max; i++) {
         __typeof__(*g_peer) *p = &g_peer[i];
         if (!p->on) continue;

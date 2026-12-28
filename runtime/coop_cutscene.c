@@ -355,6 +355,7 @@ void coop_cutscene_tick(Cpu *c, int my_id, int is_ref, int player_count) {
     uint32_t hash = flow[0] ? game_flag_hash(flow) : (ev ? (uint32_t)(ev ^ (ev >> 32)) : 0);
 
     plat_mutex_lock(&g_cs_lock);
+    now = plat_now_ms();   // again, with the lock held: the network threads store times of their own, and an older one here counts as ages later
     g_my_id = my_id;
     g_is_ref = is_ref;
 
@@ -636,8 +637,8 @@ int coop_cutscene_hud_state(CoopCutsceneHud *out) {
 
 int coop_cutscene_peer_video(int id, char name[64], int64_t *pts_ms, uint64_t *since_ms) {
     if (id < 0 || id >= COOP_PLAYERS) return 0;
-    uint64_t now = plat_now_ms();
     plat_mutex_lock(&g_cs_lock);
+    uint64_t now = plat_now_ms();
     const Video *v = &g_peer_vid[id];
     int on = v->on && id != g_my_id && now - v->at_ms <= MOVIE_SILENT_MS;
     if (on) {
