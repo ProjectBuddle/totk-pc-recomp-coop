@@ -55,9 +55,12 @@ def pair(own, copy):
     """one enemy, the rows one game had as its own and the rows another had as a copy: (delay, moving errors, still errors, snaps)"""
     ot = [r[0] for r in own]
     best = None
+    # an enemy that stands says nothing about the delay: only the rows around a movement choose it, if there are enough of them
+    ends = [(place(own, ot, r[0] - 1000), place(own, ot, r[0])) for r in copy]
+    near = [r for r, (p, q) in zip(copy, ends) if p and q and dist(p, q) > 0.3]
     for delay in range(0, 1001, 10):
         errs = []
-        for r in copy:
+        for r in near if len(near) >= 10 else copy:
             p = place(own, ot, r[0] - delay)
             if p:
                 errs.append(dist(p, r[3]))
