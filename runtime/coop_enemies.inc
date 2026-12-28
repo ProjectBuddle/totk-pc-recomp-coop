@@ -522,6 +522,41 @@ static void enemies_session(double t, uint64_t ms) {   // which session, which m
     }
 }
 static int no_enemy_body(void);   // a test switch (coop.c)
+// An enemy knocked down or thrown goes limp: its ragdoll's bodies fly by the physics, and its capsule and place follow them, so holding the
+// capsule alone holds nothing (up to 5 m off in two-game runs). The whole figure is moved instead, all bodies by the same way: how it
+// tumbles stays this game's, where it is comes from its owner. Found with a probe on a Soldier Construct in flight, 2026-12-28:
+//   character controller c = [[[actor+0x228]+0x50]+0x20]; ragdoll g = [[[c+0xd8]+0x18]+0x178], vtable main+0x3927348;
+//   [g+0x150] how many bodies, [g+0x158] their entries of 0x98 bytes, the rigid body at +0x28 (vtable main+0x392d8c8);
+//   [body+0x68] & 0xffff is 0x9408 while the physics moves it and 0 while the animation does.
+enum { RAG_BODIES = 32 };
+static int ragdoll_slots(uint64_t actor, uint64_t arr, int slot[RAG_BODIES]) {   // the bodies the physics moves now
+    uint64_t c = 0, g = 0, vt = 0, e = 0;
+    uint32_t n = 0;
+    int k = 0;
+    if (!rd64(actor + 0x228, &c) || !plausible(c) || !rd64(c + 0x50, &c) || !plausible(c) || !rd64(c + 0x20, &c) || !plausible(c) || !rd64(c + 0xd8, &g) ||
+        !plausible(g) || !rd64(g + 0x18, &g) || !plausible(g) || !rd64(g + 0x178, &g) || !plausible(g) || !rd64(g, &vt) || vt != kMain + 0x3927348 ||
+        !rd(g + 0x150, &n, 4) || !n || n > RAG_BODIES || !rd64(g + 0x158, &e) || !plausible(e))
+        return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t rb = 0;
+        uint32_t fl = 0;
+        if (!rd64(e + i * 0x98ull + 0x28, &rb) || !plausible(rb) || !rd64(rb, &vt) || vt != kMain + 0x392d8c8 || !rd(rb + 0x68, &fl, 4) || (fl & 0xffff) != 0x9408) continue;
+        if ((slot[k] = rb_slot(rb, arr)) >= 0) k++;
+    }
+    return k;
+}
+static int ragdoll_move(uint64_t actor, const float here[3], const float at[3]) {   // 0: it isn't limp
+    uint64_t arr = body_array();
+    int slot[RAG_BODIES], n = arr ? ragdoll_slots(actor, arr, slot) : 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t s = arr + (uint64_t)slot[i] * BODY_SLOT + BODY_POS;
+        double c[3];
+        if (!rd(s, c, 24)) return 0;
+        for (int k = 0; k < 3; k++) c[k] += (double)at[k] - here[k];
+        wr(s, c, 24);
+    }
+    return n;
+}
 static void enemy_copy_place(EnRec *r, EnHere *h, uint64_t a, double t, uint64_t ms) {
     float at[3], q[4], turn[9], here[3];
     if (!en_show(&g_en, r, ms, at, q)) { h->placed = 0; return; }
@@ -548,6 +583,7 @@ static void enemy_copy_place(EnRec *r, EnHere *h, uint64_t a, double t, uint64_t
         if (other) h->body.actor = 0, h->body_tried = 0;
         sy_error(r->owner, off);
     }
+    if (rd(a + POS_AT, here, 12) && dist3(here, at) > 0.002f) ragdoll_move(a, here, at);
     h->placed = 1, memcpy(h->last, at, 12);
     // Enemy copies stay on body_place: a copy's own AI and character controller drive its body every step, so it is never asleep and the
     // slot write holds it; placed through the engine's set-transform instead, its AI's velocity carried it 10-16 m off between frames.

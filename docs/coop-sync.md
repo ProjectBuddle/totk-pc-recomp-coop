@@ -50,7 +50,7 @@ Rules: `runtime/coop_enemy.h` (no game, no network; `tests/coop_enemy_sim.c` run
 | Traffic | full state on change and once a second, else only poses while it moves: 30 a second within 30 m or in a fight, 15 within 80 m, 4 beyond, at most 48 kB/s, the longest waiting first. Only to players in range on the same map |
 
 The copy's own brain keeps running: it is what plays the walking, the attack and the reactions. It takes its owner's verb and form, its
-body is held at the owner's place after every physics step, and what its weapon or arrow does counts only against this game's own Link.
+body (all of its ragdoll while it is limp) is held at the owner's place after every physics step, and what its weapon or arrow does counts only against this game's own Link.
 
 What happens when:
 
@@ -194,7 +194,7 @@ Ordered by what they did to play. *Read*: found and confirmed in the code. *Seen
 | | What players saw | Cause | Now |
 |---|---|---|---|
 | 1 | An enemy heals after a hit; two players' hits count once, or a late one kills the next enemy | hits were single amounts, unnumbered, dropped when a buffer was full, matched by address alone (seen) | totals per player, repeated until confirmed |
-| 2 | An enemy flies away on the attacker's screen and stands unmoved on the owner's, metres apart for seconds | the hit's knock-back, stagger and elements only happened where it was struck (seen, 1.5 to 5 m) | every game plays the hit |
+| 2 | An enemy flies away on the attacker's screen and stands unmoved on the owner's, metres apart for seconds | the hit's knock-back, stagger and elements only happened where it was struck (seen, 1.5 to 5 m) | every game plays the hit, and a copy that went limp is moved as a whole to where its owner's lies |
 | 3 | Damage counted twice: an enemy's arrow or fire hurt other enemies in every game and each reported it | the gate that should stop copies' attacks covered only one of the game's two damage steps, the one most enemies don't use (seen) | both covered; only a player's own attacks count away from the owner |
 | 4 | Everything freezes for seconds, then rushes | on a slow line both sides waited in a blocking send, with old poses queued before everything else (seen) | nothing waits on a socket; a new pose replaces the old one |
 | 5 | Enemies jump with three or more players | one clock for all senders, written by several threads (read) | a clock per player, under the lock |
@@ -217,8 +217,7 @@ whole (17). All were confirmed; the table now holds 256 enemies, a full one give
 
 ## Known limits
 
-- A knocked-down enemy is limp for a moment, moved by the physics of each game. It gets the same blow everywhere, but can come to lie
-  up to a few metres apart until it stands up. The log says "was .. m from where it was put a frame ago".
+- A knocked-down enemy is limp for a moment. Where it is comes from its owner, how it tumbles is each game's own physics.
 - Bosses: place, attacks and target differ between players (above).
 - An enemy that lost or changed its weapon keeps the old one in games where its own twin was already loaded.
 - What a moved placed thing does when its area is unloaded and loaded again in its owner's game is the game's own: it can go back to its

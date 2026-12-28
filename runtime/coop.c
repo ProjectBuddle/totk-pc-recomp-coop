@@ -302,11 +302,10 @@ static int body_find(uint64_t actor, Body *b, const char *what) {
 // ([body+0xB8] = rb back); motion id u32 [body+0x80]; slot = [W+0x150] + mid*0x80 (the 0x80-byte slots are Havok motions: their
 // position is the centre of mass, which for a 6 m log is far from the actor's origin, so the position search below missed it:
 // s44logsf "no slot within 1.5 m"). -1: not found this way (no body, motion 0 = static, another world than body_array()).
-static int body_slot_of(uint64_t actor, uint64_t arr) {
-    uint64_t comps = 0, pc = 0, body = 0, rb = 0, h = 0, id = 0, g = 0, w1 = 0, W = 0, bodies = 0, motions = 0, back = 0;
+static int rb_slot(uint64_t rb, uint64_t arr) {
+    uint64_t h = 0, id = 0, g = 0, w1 = 0, W = 0, bodies = 0, motions = 0, back = 0;
     uint32_t fl = 0, mid = 0;
-    if (!rd(actor + 0x228, &comps, 8) || !comps || !rd(comps + 0x50, &pc, 8) || !pc || !rd(pc + 0x20, &body, 8) || !body ||
-        !rd(body + 0x150, &rb, 8) || !rb || !rd(rb + 0x70, &h, 8) || !h || !rd(h + 8, &id, 8) || id == ~0ull || !rd(rb + 0x68, &fl, 4) ||
+    if (!rd(rb + 0x70, &h, 8) || !h || !rd(h + 8, &id, 8) || id == ~0ull || !rd(rb + 0x68, &fl, 4) ||
         !rd(0x7003ad27c8ull, &g, 8) || !g || !rd(g + 0xc8, &w1, 8) || !w1 ||
         !rd(w1 + 0xc0 + 8 * ((fl >> 5) & 1), &W, 8) || !W || !rd(W + 0xe0, &W, 8) || !W)
         return -1;
@@ -315,6 +314,12 @@ static int body_slot_of(uint64_t actor, uint64_t arr) {
     rec = bodies + (id & 0xffffff) * 0xC0;
     if (!rd(rec + 0xB8, &back, 8) || back != rb || !rd(rec + 0x80, &mid, 4) || !mid || mid >= BODY_SLOTS) return -1;
     return (int)mid;
+}
+static int body_slot_of(uint64_t actor, uint64_t arr) {
+    uint64_t comps = 0, pc = 0, body = 0, rb = 0;
+    if (!rd(actor + 0x228, &comps, 8) || !comps || !rd(comps + 0x50, &pc, 8) || !pc || !rd(pc + 0x20, &body, 8) || !body || !rd(body + 0x150, &rb, 8) || !rb)
+        return -1;
+    return rb_slot(rb, arr);
 }
 static int body_find_near(uint64_t actor, Body *b, const char *what, double radius, const double *pre) {
     memset(b, 0, sizeof *b);
