@@ -41,6 +41,7 @@
 #include "cpu.h"
 #include "host.h"
 #include "coop_game.h"
+#include "coop_math.h"
 #include "platform/platform.h"
 #include "coop_shared_flags.h"
 #include "coop_bundles.h"
@@ -629,6 +630,7 @@ static void pin_line(const char *line) {   // under lock
     float p[3];
     if (!P.synced || !pin_arrays(a) || sscanf(line, "Q %d", &i) != 1 || i < 0 || i >= PINS) return;
     if (sscanf(line, "Q %d %x %f %f %f", &i, &colour, &p[0], &p[1], &p[2]) == 5) {
+        if (!sane3(p, 3, WORLD_M)) return;
         for (int c = 0; c < 2; c++) {   // the place first, then the colour that makes it a placed pin
             uint64_t X = c ? a[1].saved : a[1].live, C = c ? a[0].saved : a[0].live;
             if (X && plat_mem_readable(X + 12ull * (uint64_t)i, 12)) memcpy((void *)(uintptr_t)(X + 12ull * (uint64_t)i), p, 12);
@@ -656,7 +658,7 @@ static void stamp_line(const char *line) {   // under lock
     float x, z;
     if (!P.synced || !stamp_arrays(a)) return;
     if (!P.stamps_known) stamps_poll(1);   // populate P.stamps from live arrays before searching for a free slot
-    if (sscanf(line, "M + %x %x %f %f", &layer, &type, &x, &z) == 4 && type != STAMP_INVALID) {
+    if (sscanf(line, "M + %x %x %f %f", &layer, &type, &x, &z) == 4 && type != STAMP_INVALID && sane3(&x, 1, WORLD_M) && sane3(&z, 1, WORLD_M)) {
         int free_slot = -1;
         for (int i = 0; i < STAMPS; i++) {
             if (P.stamps[i].type == type && near_xz(P.stamps[i].x, P.stamps[i].z, x, z)) return;   // there already
